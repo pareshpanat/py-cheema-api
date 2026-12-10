@@ -5,6 +5,22 @@
 - ASGI server: `uvicorn` (or equivalent)
 - Reverse proxy (Nginx/Traefik/Cloud LB) recommended
 
+## Running the app
+
+`cheema` is installed with the package; serving needs uvicorn (`pip install "py-cheema-api[server]"`).
+
+```bash
+cheema dev main:app                 # development: 127.0.0.1:8000, reload on file changes
+cheema run main:app --workers 4     # production: 0.0.0.0:8000, no reload
+python -m cheema run main:app       # same, without the console script
+```
+
+- The app argument is `module:attribute`; leave it out and `main.py`, `app.py` or `api.py` (attribute `app`) is used if it exists.
+- Options: `--host`, `--port`, `--workers`, `--log-level`, `--root-path`, `--proxy-headers/--no-proxy-headers`, `--app-dir`, `--factory`.
+- Reload is stdlib-only: a supervisor polls file changes and restarts the server process. Tune it with `--reload-dir`, `--reload-include` (default `*.py`), `--reload-exclude` and `--reload-interval` (seconds, default 0.5). If the app fails to start (for example a syntax error), the supervisor waits for the next change and tries again.
+- `--reload` can't be combined with `--workers`.
+- Running uvicorn directly (`uvicorn main:app`) still works the same as before.
+
 ## Production startup
 - Use multiple workers based on CPU and latency profile
 - Set explicit timeout/body/concurrency limits in `Cheema(...)`

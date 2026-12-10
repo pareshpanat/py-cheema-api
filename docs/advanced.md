@@ -6,6 +6,10 @@
 - Dependency scopes: app-level `Cheema(..., dependencies=[...])`, router-level `APIRouter(..., dependencies=[...])`, route-level `@app.get(..., dependencies=[...])`, and include-time `include_router(..., dependencies=[...])`
 - Mount sub-apps with `app.mount("/v2", other_app)`
 - Use host-based dispatch with `app.mount_host("*.example.com", app)`
+- Version an API with `app.include_version("v1", router, deprecated=..., sunset=...)` to serve `/v1` and `/v2` side by side
+- Build links from route names with `app.url_path_for(...)` / `request.url_for(...)` instead of hard-coding paths
+- Render HTML with the optional `Jinja2Templates` helper (`[templates]` extra)
+- Opt in to RFC 9457 problem-details errors with `Cheema(problem_details=True)`
 
 ## Data handling
 - Multipart form/file parsing with limits

@@ -41,9 +41,22 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 - Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers
 - Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
 - `response_class=` on route decorators (`@app.get(..., response_class=HTMLResponse)`), matching FastAPI's pattern for wrapping plain return values
+- `cheema dev` / `cheema run` command with stdlib-only file-polling reload (uvicorn via the `[server]` extra)
+- Reverse routing with `url_for()` / `url_path_for()` on the app and request, including static mounts and mounted sub-apps
+- Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
+- Opt-in RFC 9457 problem-details errors (`Cheema(problem_details=True)`, `application/problem+json`)
+- API versioning with `app.include_version("v1", router, ...)`, serving versions side by side with `Deprecation`/`Sunset` headers
 - SPA fallback routing on `mount_static(..., spa_fallback=True)`, serving `index.html` for extensionless client-side routes while still 404ing missing real assets
 
 ## What's New
+
+### Unreleased
+- `cheema dev main:app` / `cheema run main:app` (also `python -m cheema`): serve with uvicorn, with a stdlib-only reloader that polls for file changes and restarts the server. Install uvicorn with `pip install "py-cheema-api[server]"`.
+- `url_for()`: `app.url_path_for(name, **params)`, `request.url_for(...)` (absolute URL) and `request.url_path_for(...)`, plus `mount_static(..., name=)`, `mount(..., name=)` (`"mount:route"`) and `include_router(..., name_prefix=)`. Raises `NoMatchFound`.
+- `Jinja2Templates` (optional `[templates]` extra): `templates.TemplateResponse(request, "page.html", {...})`, with `url_for` available inside templates.
+- Problem details: `Cheema(problem_details=True)` (or `CHEEMA_PROBLEM_DETAILS=true`) returns RFC 9457 `application/problem+json` errors; off by default. `ProblemDetailsResponse` and `HTTPError(..., problem_type=...)` for custom problems.
+- API versioning: `app.include_version("v1", router, deprecated=date(...), sunset=date(...), link="...")` serves `/v1` and `/v2` side by side, namespaces route names and operation ids per version, and adds `Deprecation`, `Sunset` and `Link` headers to deprecated versions.
+- Fix: a handler function registered on two paths (for example shared by `/v1` and `/v2`) now serves both instead of 404ing on the first one.
 
 ### v1.0.1
 FastAPI migration parity fixes — see `MIGRATION.md` for the full guide:
@@ -74,6 +87,12 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 pip install py-cheema-api
 ```
 
+### Optional extras
+```bash
+pip install "py-cheema-api[server]"     # uvicorn, for `cheema dev` / `cheema run`
+pip install "py-cheema-api[templates]"  # Jinja2, for Jinja2Templates
+```
+
 ### Optional: Pydantic v2 compatibility
 ```bash
 pip install "py-cheema-api[pydantic]"
@@ -83,8 +102,11 @@ PyPI: https://pypi.org/project/py-cheema-api/
 
 ## Run example
 ```bash
-uvicorn app:app --reload
+pip install "py-cheema-api[server]"
+cheema dev app:app
 ```
+
+`cheema run app:app` uses production defaults (0.0.0.0, no reload); `uvicorn app:app --reload` still works too.
 
 Open:
 - http://127.0.0.1:8000/docs

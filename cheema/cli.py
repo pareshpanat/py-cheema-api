@@ -1,0 +1,230 @@
+"""``cheema`` command line: run an app with an ASGI server, optionally reloading on change.
+
+    cheema dev main:app            # 127.0.0.1:8000, reload on
+    cheema run main:app --workers 4
+
+Reload is stdlib-only: a supervisor process polls file modification times and restarts
+the server process when a watched file changes. Serving needs uvicorn
+(``pip install "py-cheema-api[server]"``).
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+import signal
+import subprocess
+import sys
+import time
+from typing import Callable, Iterable, Optional, Sequence
+
+DEFAULT_RELOAD_INCLUDES = ("*.py",)
+DEFAULT_RELOAD_EXCLUDES = (
+    ".*",
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    "*~",
+    "venv",
+    "env",
+    "node_modules",
+    "build",
+    "dist",
+    "*.egg-info",
+)
+_AUTO_DETECT = ("main", "app", "api")
+
+
+class FileWatcher:
+    """Poll a set of directories for created, modified and deleted files."""
+
+    def __init__(self, directories: Iterable[str], *, includes: Sequence[str] = DEFAULT_RELOAD_INCLUDES, excludes: Sequence[str] = DEFAULT_RELOAD_EXCLUDES):
+        self.directories = [os.path.abspath(d) for d in directories] or [os.getcwd()]
+        self.includes = tuple(includes) or DEFAULT_RELOAD_INCLUDES
+        self.excludes = tuple(excludes)
+        self._mtimes = self.snapshot()
+
+    def _excluded(self, name: str) -> bool:
+        return any(fnmatch.fnmatch(name, pattern) for pattern in self.excludes)
+
+    def _included(self, name: str) -> bool:
+        return any(fnmatch.fnmatch(name, pattern) for pattern in self.includes) and not self._excluded(name)
+
+    def snapshot(self) -> dict[str, tuple[int, int]]:
+        out: dict[str, tuple[int, int]] = {}
+        for root_dir in self.directories:
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = [d for d in dirnames if not self._excluded(d)]
+                for filename in filenames:
+                    if not self._included(filename):
+                        continue
+                    path = os.path.join(dirpath, filename)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    out[path] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    def changes(self) -> list[str]:
+        """Files changed since the last call (or since the watcher was created)."""
+        current = self.snapshot()
+        previous = self._mtimes
+        changed = [p for p, sig in current.items() if previous.get(p) != sig]
+        changed.extend(p for p in previous if p not in current)
+        self._mtimes = current
+        return sorted(changed)
+
+
+def _stop_process(proc: subprocess.Popen, timeout: float = 5.0):
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def run_with_reload(
+    command: Sequence[str],
+    watcher: FileWatcher,
+    *,
+    interval: float = 0.5,
+    popen: Callable[..., subprocess.Popen] = subprocess.Popen,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = lambda msg: print(msg, file=sys.stderr, flush=True),
+) -> int:
+    """Run ``command`` and restart it whenever ``watcher`` reports changes. Ctrl+C stops it."""
+    proc = popen(list(command))
+    exited_reported = False
+    try:
+        while True:
+            sleep(interval)
+            changed = watcher.changes()
+            if changed:
+                shown = ", ".join(os.path.relpath(p) for p in changed[:3])
+                more = f" and {len(changed) - 3} more" if len(changed) > 3 else ""
+                log(f"cheema: {shown}{more} changed, reloading")
+                _stop_process(proc)
+                proc = popen(list(command))
+                exited_reported = False
+                continue
+            code = proc.poll()
+            if code is not None and not exited_reported:
+                log(f"cheema: server exited with code {code}; waiting for file changes to restart")
+                exited_reported = True
+    except KeyboardInterrupt:
+        _stop_process(proc)
+        return 0
+
+
+def _stop_on_signals():
+    """Make SIGTERM (and SIGINT, even in a background job) stop the reload supervisor cleanly."""
+    def _raise(signum, frame):
+        raise KeyboardInterrupt
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _raise)
+        except (ValueError, OSError):  # pragma: no cover - not the main thread
+            pass
+
+
+def _detect_app(app_dir: str) -> Optional[str]:
+    for module in _AUTO_DETECT:
+        if os.path.isfile(os.path.join(app_dir, f"{module}.py")):
+            return f"{module}:app"
+    return None
+
+
+def _normalize_app_ref(ref: str) -> str:
+    ref = ref.strip()
+    module, _, attr = ref.partition(":")
+    if module.endswith(".py"):
+        module = module[:-3]
+    module = module.replace("\\", ".").replace("/", ".").strip(".")
+    return f"{module}:{attr or 'app'}"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="cheema", description="Run py-cheema-api apps.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text, host, reload_default in (
+        ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
+        ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
+    ):
+        p = sub.add_parser(name, help=help_text, description=help_text)
+        p.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
+        p.add_argument("--host", default=host, help=f"bind host (default: {host})")
+        p.add_argument("--port", type=int, default=8000, help="bind port (default: 8000)")
+        p.add_argument("--reload", action=argparse.BooleanOptionalAction, default=reload_default, help="restart the server when files change")
+        p.add_argument("--reload-dir", action="append", default=None, metavar="DIR", help="directory to watch (repeatable; default: the app directory)")
+        p.add_argument("--reload-include", action="append", default=None, metavar="GLOB", help="file name pattern to watch (repeatable; default: *.py)")
+        p.add_argument("--reload-exclude", action="append", default=None, metavar="GLOB", help="file or directory name pattern to ignore (repeatable)")
+        p.add_argument("--reload-interval", type=float, default=0.5, metavar="SECONDS", help="how often to check for changes (default: 0.5)")
+        p.add_argument("--workers", type=int, default=None, help="number of worker processes (not with --reload)")
+        p.add_argument("--log-level", default=None, choices=["critical", "error", "warning", "info", "debug", "trace"])
+        p.add_argument("--root-path", default="", help="ASGI root_path when served behind a proxy under a sub-path")
+        p.add_argument("--proxy-headers", action=argparse.BooleanOptionalAction, default=True, help="trust X-Forwarded-* headers (default: on)")
+        p.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
+        p.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    return parser
+
+
+def _server_argv(args: argparse.Namespace, app_ref: str) -> list[str]:
+    argv = [sys.executable, "-m", "cheema", "run", app_ref, "--no-reload", "--host", args.host, "--port", str(args.port), "--app-dir", args.app_dir]
+    if args.log_level:
+        argv += ["--log-level", args.log_level]
+    if args.root_path:
+        argv += ["--root-path", args.root_path]
+    if not args.proxy_headers:
+        argv.append("--no-proxy-headers")
+    if args.factory:
+        argv.append("--factory")
+    return argv
+
+
+def serve(args: argparse.Namespace, app_ref: str) -> int:
+    try:
+        import uvicorn
+    except ImportError:
+        print('cheema: serving needs uvicorn. Install it with: pip install "py-cheema-api[server]"', file=sys.stderr)
+        return 1
+    kwargs = {
+        "host": args.host,
+        "port": args.port,
+        "root_path": args.root_path,
+        "proxy_headers": args.proxy_headers,
+        "app_dir": args.app_dir,
+        "factory": args.factory,
+    }
+    if args.workers:
+        kwargs["workers"] = args.workers
+    if args.log_level:
+        kwargs["log_level"] = args.log_level
+    uvicorn.run(app_ref, **kwargs)
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    app_ref = _normalize_app_ref(args.app) if args.app else _detect_app(args.app_dir)
+    if app_ref is None:
+        parser.error("no app given and no main.py, app.py or api.py found; pass one like: cheema dev main:app")
+    if args.reload and args.workers and args.workers > 1:
+        parser.error("--reload and --workers can't be used together")
+    if args.reload:
+        watch_dirs = args.reload_dir or [args.app_dir]
+        excludes = (*DEFAULT_RELOAD_EXCLUDES, *(args.reload_exclude or ()))
+        watcher = FileWatcher(watch_dirs, includes=args.reload_include or DEFAULT_RELOAD_INCLUDES, excludes=excludes)
+        print(f"cheema: serving {app_ref} on http://{args.host}:{args.port} with reload (watching {', '.join(watcher.directories)})", file=sys.stderr, flush=True)
+        _stop_on_signals()
+        return run_with_reload(_server_argv(args, app_ref), watcher, interval=args.reload_interval)
+    return serve(args, app_ref)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

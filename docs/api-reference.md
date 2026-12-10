@@ -9,7 +9,8 @@ The package exports these symbols:
 - App and router: `Cheema`, `APIRouter`, `CheemaSettings`
 - Request and WebSocket: `Request`, `WebSocket`, `UploadFile`, `ConnectionManager`, `normalize_ws_close_code`, `ws_close_reason`
 - Responses: `Response`, `JSONResponse`, `TextResponse`, `HTMLResponse`, `RedirectResponse`, `StreamingResponse`, `EventSourceResponse`, `SSEEvent`, `encode_sse_event`, `negotiate_content_type`, `NegotiatedResponse`, `build_cache_control`, `with_cache_headers`, `FileResponse`, `BackgroundTask`, `register_json_encoder`
-- Errors: `HTTPError`
+- Errors: `HTTPError`, `HTTPException`, `NoMatchFound`, `ProblemDetailsResponse`
+- Templates (optional extra): `Jinja2Templates`
 - Dependencies and params: `Depends`, `Security`, `ClassDepends`, `DependencyGroup`, `dependency_group`, `Query`, `Header`, `Cookie`, `Form`, `File`, `Host`, `Body`
 - Lifespan helpers: `app_state_dependency`, `get_app_state`
 - Validation models: `Model`, `field`, `field_validator`, `model_validator`, `type_validator`
@@ -76,13 +77,17 @@ Cheema(
     operation_id_generator=None,
     shutdown_drain_timeout=10.0,
     dependencies=None,
+    problem_details=False,
 )
 ```
+
+`problem_details=True` switches error responses to RFC 9457 `application/problem+json` (see [Problem details](#problem-details)).
 
 Main methods:
 
 - Routing: `route`, `get`, `post`, `put`, `delete`, `patch`, `head`, `options`, `add_api_route`, `websocket`
-- Router composition: `include_router`
+- Router composition: `include_router`, `include_version`, `api_versions`
+- Reverse routing: `url_path_for`, `url_for`
 - Middleware: `use` (request/response middleware), `use_asgi` (ASGI middleware)
 - Mounting: `mount_static`, `mount`, `mount_host`
 - Lifespan resources: `add_state_resource`, `remove_state_resource`, `state_dependency`
@@ -131,7 +136,7 @@ Methods:
 - `route`, `get`, `post`, `put`, `delete`, `patch`, `head`, `options`
 - `add_api_route`
 
-`include_router(router, prefix="", tags=None, dependencies=None)` can add extra dependencies to all included routes.
+`include_router(router, prefix="", tags=None, dependencies=None, name_prefix="")` can add extra dependencies to all included routes. `name_prefix` is put in front of every included route name, for `url_for()`.
 
 Usage:
 
@@ -147,6 +152,81 @@ async def get_user(user_id: int):
 
 app.include_router(users, prefix="/v1")
 ```
+
+### Reverse routing: `url_for()`
+
+Build URLs from route names instead of hard-coding paths. A route's name is the `name=` you
+pass to the decorator, or the handler's function name.
+
+```python
+from cheema import Cheema, Request
+
+app = Cheema()
+app.mount_static("/static", "static", name="static")
+
+@app.get("/items/{item_id:int}")
+async def read_item(item_id: int):
+    return {"id": item_id}
+
+app.url_path_for("read_item", item_id=3)          # "/items/3"
+app.url_path_for("static", path="css/site.css")   # "/static/css/site.css"
+
+@app.get("/")
+async def index(req: Request):
+    return {"item": req.url_for("read_item", item_id=3)}  # "http://host/items/3"
+```
+
+- `app.url_path_for(name, **path_params)` and its alias `app.url_for(...)` return the path.
+- `request.url_for(name, **path_params)` returns an absolute URL (scheme, `Host` header and root path).
+- `request.url_path_for(name, **path_params)` returns the path including the root path (mount prefix).
+- `request.base_url` is the scheme, host and root path the app is served at.
+- Path params are URL-encoded and checked against the route's converter (`int`, `uuid`, ...). A `path` converter keeps its `/`.
+- Static mounts take one param, `path=`, and need `mount_static(..., name=...)`.
+- Apps mounted with `app.mount("/admin", admin_app, name="admin")` are reached with `"admin:<route name>"`.
+- Missing, extra or invalid params, or an unknown name, raise `NoMatchFound` (a `LookupError`).
+- If two routes share a name, the first one registered wins.
+
+### API versioning: `include_version()`
+
+Serve several versions of a router side by side and mark old ones as deprecated:
+
+```python
+from datetime import date
+from cheema import APIRouter, Cheema
+
+v1 = APIRouter()
+v2 = APIRouter()
+
+@v1.get("/items")
+async def list_items():
+    return [{"name": "a"}]
+
+@v2.get("/items")
+async def list_items_v2():
+    return {"items": [{"name": "a"}], "next": None}
+
+app = Cheema()
+app.include_version(
+    "v1",
+    v1,
+    deprecated=date(2026, 12, 1),
+    sunset=date(2027, 6, 30),
+    link="https://example.com/docs/migrate-to-v2",
+)
+app.include_version("v2", v2)
+```
+
+```python
+include_version(version, router, *, prefix=None, deprecated=False, sunset=None, link=None, tags=None, dependencies=None)
+```
+
+- `prefix` defaults to `/<version>`, so the routes above serve at `/v1/items` and `/v2/items`.
+- Route names become `"<version>:<name>"` (`app.url_path_for("v1:list_items")`) and operation ids get a `<version>_` prefix, so versions don't collide in OpenAPI.
+- `deprecated=True` marks the version's operations as deprecated in OpenAPI. Pass a `date` or `datetime` instead to also send an RFC 9745 `Deprecation: @<unix time>` header.
+- `sunset` (a `date`, `datetime` or HTTP-date string) adds an RFC 8594 `Sunset` header.
+- `link` adds `Link: <url>; rel="deprecation"` (or `rel="sunset"` when the version is only sunsetting).
+- Headers are added to the version's successful responses; error responses keep the app's normal error shape.
+- `app.api_versions` returns what was registered, per version.
 
 ### `CheemaSettings`
 
@@ -169,8 +249,11 @@ CheemaSettings(
     shutdown_drain_timeout=10.0,
     title="py-cheema-api",
     version="0.1.0",
+    problem_details=False,
 )
 ```
+
+`CHEEMA_PROBLEM_DETAILS=true` turns on problem-details errors from the environment.
 
 Methods:
 
@@ -195,9 +278,11 @@ Key properties:
 - `request_id`
 - `csrf_token`
 - `session`
+- `base_url`
 
 Methods:
 
+- `url_for(name, **path_params)` (absolute URL), `url_path_for(name, **path_params)` (path)
 - `stream(receive)`
 - `body(receive)`
 - `json(receive)`
@@ -285,6 +370,34 @@ Property:
 - `FileResponse(path, status=200, headers=None, filename=None, chunk_size=65536, background=None)`
 - `NegotiatedResponse(accept_header, variants, status=200, headers=None, default_media_type=None, background=None)`
 
+### Templates: `Jinja2Templates`
+
+Optional, needs `pip install "py-cheema-api[templates]"`. The core package stays dependency-free; Jinja2 is imported only when you create `Jinja2Templates`.
+
+```python
+from cheema import Cheema, Jinja2Templates, Request
+
+app = Cheema()
+app.mount_static("/static", "static", name="static")
+templates = Jinja2Templates(directory="templates")
+
+@app.get("/items/{item_id:int}")
+async def item_page(item_id: int, req: Request):
+    return templates.TemplateResponse(req, "item.html", {"item_id": item_id})
+```
+
+```html
+<link href="{{ url_for('static', path='site.css') }}" rel="stylesheet">
+<a href="{{ url_for('item_page', item_id=item_id) }}">Permalink</a>
+```
+
+- `Jinja2Templates(directory=None, *, env=None, context_processors=None, **env_options)`: pass a directory (or list of directories) or your own `jinja2.Environment`. Autoescaping is on for HTML by default.
+- `TemplateResponse(request, name, context=None, *, status_code=200, headers=None, media_type=None, background=None)` renders to an HTML response. The response keeps `.template` and `.context` for tests.
+- `await TemplateResponseAsync(...)` does the same for an `enable_async=True` environment.
+- `url_for()` (absolute URL) and `url_path_for()` (path) are available in every template; they need `request` in the context, which `TemplateResponse` adds.
+- `context_processors` are callables `fn(request) -> dict` merged into every context.
+- `render(name, context)` and `get_template(name)` are there for rendering outside a request.
+
 ### SSE helpers
 
 - `SSEEvent(data, event=None, id=None, retry=None, comment=None)`
@@ -310,10 +423,38 @@ Property:
 ### `HTTPError`
 
 ```python
-HTTPError(status, message="Error", detail=None)
+HTTPError(status, message="Error", detail=None, *, problem_type=None)
 ```
 
-Raised to return structured error responses (for example `raise HTTPError(404, "Not Found")`).
+Raised to return structured error responses (for example `raise HTTPError(404, "Not Found")`). By default the body is `{"error": message, "detail": detail}`.
+
+### Problem details
+
+`Cheema(problem_details=True)` (or `CHEEMA_PROBLEM_DETAILS=true`) sends errors as RFC 9457 `application/problem+json`. It is off by default, so existing clients see no change.
+
+```python
+app = Cheema(problem_details=True)
+
+@app.get("/items/{item_id:int}")
+async def read_item(item_id: int):
+    raise HTTPError(404, "Item not found", {"item_id": item_id}, problem_type="https://example.com/probs/no-item")
+```
+
+```json
+{"type": "https://example.com/probs/no-item", "title": "Not Found", "status": 404,
+ "detail": "Item not found", "instance": "/items/7", "item_id": 7}
+```
+
+- `title` is the status code's standard phrase; `HTTPError`'s message becomes `detail`; `instance` is the request path; `type` is `problem_type` or `about:blank`.
+- A dict `detail` is merged in as extension members (validation errors keep their `errors` list). A list becomes `errors`; anything else goes under `context`.
+- It covers `HTTPError`, validation errors, unmatched routes, static-file 403/404, timeouts (408), unhandled errors (500, with no internals), and the errors sent by `TrustedHostMiddleware`, `RateLimitMiddleware` and `CSRFMiddleware`.
+- Your own `@app.exception_handler(...)` handlers still take precedence.
+- OpenAPI's default 422/500 responses switch to `application/problem+json` with `ProblemDetails` and `HTTPValidationProblem` schemas.
+- `ProblemDetailsResponse(status, *, title=None, detail=None, type="about:blank", instance=None, headers=None, **extensions)` builds one yourself.
+
+### `NoMatchFound`
+
+Raised by `url_for()`/`url_path_for()` when a name or its params don't match a route. Subclass of `LookupError`.
 
 ### Dependency primitives
 

@@ -396,6 +396,19 @@ class ConnectionManager:
             if ws is not None:
                 self.remove(ws)
 
+def _origin_for_scope(scope: dict, host_header: Optional[str]) -> str:
+    scheme = str(scope.get("scheme") or "http")
+    host = (host_header or "").strip()
+    if not host:
+        server = scope.get("server")
+        if server:
+            server_host, server_port = server[0], server[1]
+            default_port = {"http": 80, "https": 443, "ws": 80, "wss": 443}.get(scheme)
+            host = str(server_host) if server_port in (None, default_port) else f"{server_host}:{server_port}"
+        else:
+            host = "localhost"
+    return f"{scheme}://{host}"
+
 @dataclass(slots=True)
 class Request:
     scope: dict
@@ -430,6 +443,22 @@ class Request:
                 setattr(wrapped, str(k), v)
         self.scope["state"] = wrapped
         return wrapped
+
+    @property
+    def base_url(self) -> str:
+        """Scheme, host and root path the app is served at, e.g. ``https://api.example.com/api``."""
+        return _origin_for_scope(self.scope, self.headers.get("host")) + str(self.scope.get("root_path") or "")
+
+    def url_path_for(self, name: str, /, **path_params: Any) -> str:
+        """Path of a named route, including the app's root path (mount prefix)."""
+        app = self.app
+        if app is None or not hasattr(app, "url_path_for"):
+            raise RuntimeError("url_path_for() needs the request to be served by a Cheema app")
+        return str(self.scope.get("root_path") or "") + app.url_path_for(name, **path_params)
+
+    def url_for(self, name: str, /, **path_params: Any) -> str:
+        """Absolute URL of a named route, e.g. ``request.url_for("read_item", item_id=3)``."""
+        return _origin_for_scope(self.scope, self.headers.get("host")) + self.url_path_for(name, **path_params)
 
     @property
     def request_id(self)->Optional[str]:

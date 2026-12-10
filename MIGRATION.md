@@ -48,6 +48,14 @@ if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
 ```
 
+Or use the bundled command, the counterpart of `fastapi dev` / `fastapi run`
+(needs `pip install "py-cheema-api[server]"` for uvicorn):
+
+```bash
+cheema dev main:app    # reload on, 127.0.0.1
+cheema run main:app    # production defaults, 0.0.0.0
+```
+
 No second "native runtime" step required — unlike frameworks with a compiled
 core, there's no `app.run()` fast-path you're leaving performance on the
 table by skipping. uvicorn *is* the intended production path here.
@@ -72,6 +80,11 @@ table by skipping. uvicorn *is* the intended production path here.
 | OpenAPI + Swagger UI + ReDoc | ✅ | ✅ | Same `/docs`, `/redoc`, `/openapi.json` |
 | Background job queue | 3rd-party (Celery, etc.) | ✅ built-in | `InMemoryJobQueue` + Celery/RQ/Redis adapters |
 | `TestClient` (`json=`, path query strings) | ✅ | ✅ | Both accepted directly, matching FastAPI's `TestClient`/httpx usage |
+| `fastapi dev` / `fastapi run` | ✅ | ✅ | `cheema dev` / `cheema run`; stdlib file-polling reload, needs `[server]` extra for uvicorn |
+| `url_for()` / `url_path_for()` | ✅ | ✅ | On `app` and `request`; static mounts with `name=`, sub-apps as `"mount:route"` |
+| `Jinja2Templates` | ✅ | ✅ (optional extra) | `pip install "py-cheema-api[templates]"`; `TemplateResponse(request, name, context)` and `url_for` in templates |
+| RFC 9457 problem details errors | 3rd-party | ✅ opt-in | `Cheema(problem_details=True)`; default error shape unchanged |
+| API versioning (`/v1`, `/v2` side by side) | 3rd-party | ✅ built-in | `app.include_version("v1", router, deprecated=..., sunset=...)` adds `Deprecation`/`Sunset`/`Link` headers |
 | GraphQL | 3rd-party | ❌ not planned | Stay narrow — use a dedicated GraphQL layer if needed |
 | Native compiled routing/validation | ❌ | ❌ | Neither compiles routes — see turboapi if you need that tradeoff |
 

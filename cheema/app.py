@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, is_dataclass
+from datetime import date, datetime, timezone
+from email.utils import format_datetime
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import quote
 
 from .deps import (
     DependencyGroup,
@@ -17,11 +21,12 @@ from .deps import (
     format_dependency_graph,
     resolve_dependencies,
 )
-from .errors import HTTPError
+from .errors import HTTPError, NoMatchFound
 from .extensions import setup_extension
 from .middleware import MiddlewareStack
 from .models import Model, compile_model_validator, compile_type_validator
 from .openapi import build_openapi
+from .problem import ProblemDetailsResponse, problem_from_error
 from .pydantic_compat import (
     dump_pydantic_model,
     is_pydantic_model_class,
@@ -30,7 +35,7 @@ from .pydantic_compat import (
 )
 from .request import Request, State, WebSocket
 from .response import FileResponse, HTMLResponse, JSONResponse, Response, TextResponse
-from .routing import Router
+from .routing import Router, _is_valid_converter_value, _parse_param_segment
 from .utils import call_callable, timeout
 
 Handler = Callable[..., Awaitable[Any]]
@@ -97,6 +102,7 @@ class Route:
     subprotocols: list[str] | None = None
     dependencies: list[Depends] | None = None
     response_class: Optional[type] = None
+    response_headers: list[tuple[bytes, bytes]] | None = None
 
 
 @dataclass(slots=True)
@@ -111,6 +117,7 @@ class StaticMount:
     root: str
     spa_fallback: bool = False
     index_file: str = "index.html"
+    name: Optional[str] = None
 
 class APIRouter:
     def __init__(self, *, prefix: str = "", tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
@@ -156,7 +163,7 @@ class APIRouter:
         return endpoint
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -213,6 +220,10 @@ class Cheema:
         self._extension_hooks: list[Callable[..., Any]] = []
         self._state_resources: list[StateResourceDef] = []
         self._state_resource_values: list[tuple[StateResourceDef, Any]] = []
+        self._problem_details = bool(problem_details)
+        self._route_name_index: Optional[dict[str, Route]] = None
+        self._mount_names: dict[str, tuple[str, Any]] = {}
+        self._api_versions: dict[str, dict[str, Any]] = {}
         self._install_openapi_and_docs()
 
     @classmethod
@@ -381,7 +392,6 @@ class Cheema:
     def route(self, method:str, path:str, *, name:Optional[str]=None, operation_id: Optional[str] = None, response_model:Optional[Any]=None, status_code: Optional[int] = None, include_in_schema: bool = True, internal:bool=False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
         method=method.upper()
         def deco(fn:Handler):
-            self.router.add(method, path, fn)
             specs,sig=compile_route_plan(fn, request_type=Request)
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
             if explicit_dependencies:
@@ -492,8 +502,10 @@ class Cheema:
                 dependencies=explicit_dependencies or None,
                 response_class=response_class,
             )
+            self.router.add(method, path, r)
             self._routes.append(r)
             self._route_by_handler[fn] = r
+            self._route_name_index = None
             self._openapi_cache = None
             return fn
         return deco
@@ -526,7 +538,6 @@ class Cheema:
 
     def websocket(self, path: str, *, name: Optional[str]=None, operation_id: Optional[str] = None, include_in_schema: bool = True, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, deprecated: bool = False, examples: Optional[dict[str, Any]] = None, openapi_extra: Optional[dict[str, Any]] = None, subprotocols: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
         def deco(fn: Handler):
-            self.router.add("WS", path, fn)
             specs,sig=compile_route_plan(fn, request_type=WebSocket)
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
             if explicit_dependencies:
@@ -567,8 +578,10 @@ class Cheema:
                 subprotocols=subprotocols,
                 dependencies=explicit_dependencies or None,
             )
+            self.router.add("WS", path, r)
             self._routes.append(r)
             self._route_by_handler[fn] = r
+            self._route_name_index = None
             self._openapi_cache = None
             return fn
         return deco
@@ -587,20 +600,100 @@ class Cheema:
         self._json_encoders[tp] = fn
         return fn
 
-    def mount_static(self, prefix: str, directory: str, *, spa_fallback: bool = False, index_file: str = "index.html"):
+    def mount_static(self, prefix: str, directory: str, *, spa_fallback: bool = False, index_file: str = "index.html", name: Optional[str] = None):
         if not prefix.startswith("/"):
             raise ValueError("static prefix must start with /")
-        self._static_mounts.append(StaticMount(prefix=prefix.rstrip("/"), root=os.path.realpath(directory), spa_fallback=spa_fallback, index_file=index_file))
+        self._static_mounts.append(StaticMount(prefix=prefix.rstrip("/"), root=os.path.realpath(directory), spa_fallback=spa_fallback, index_file=index_file, name=name))
 
-    def mount(self, prefix: str, app: Any):
+    def mount(self, prefix: str, app: Any, *, name: Optional[str] = None):
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
         self._subapps.append((prefix.rstrip("/"), app))
+        if name:
+            self._mount_names[name] = (prefix.rstrip("/"), app)
+
+    def _route_index(self) -> dict[str, Route]:
+        index = self._route_name_index
+        if index is None:
+            index = {}
+            for r in self._routes:
+                index.setdefault(r.name, r)
+            self._route_name_index = index
+        return index
+
+    def url_path_for(self, name: str, /, **path_params: Any) -> str:
+        """Build the path of a named route, static mount or mounted app.
+
+        ``name`` is a route name (``name=`` on the decorator, or the function name),
+        the ``name=`` of a ``mount_static()`` (pass ``path=``), or
+        ``"<mount name>:<route name>"`` for an app mounted with ``mount(..., name=...)``.
+        Raises ``NoMatchFound`` when nothing matches the name and params.
+        """
+        route = self._route_index().get(name)
+        if route is not None:
+            return _expand_route_path(name, route.path, path_params)
+        for mount in self._static_mounts:
+            if mount.name is not None and mount.name == name:
+                if set(path_params) != {"path"}:
+                    raise NoMatchFound(name, path_params, "static mounts take exactly one param, path=")
+                rel = str(path_params["path"]).lstrip("/")
+                return f"{mount.prefix}/{quote(rel, safe='/')}"
+        if ":" in name:
+            namespace, rest = name.split(":", 1)
+            mounted = self._mount_names.get(namespace)
+            if mounted is not None and hasattr(mounted[1], "url_path_for"):
+                return mounted[0] + mounted[1].url_path_for(rest, **path_params)
+        raise NoMatchFound(name, path_params)
+
+    def url_for(self, name: str, /, **path_params: Any) -> str:
+        """Alias of ``url_path_for()``. Use ``request.url_for()`` for an absolute URL."""
+        return self.url_path_for(name, **path_params)
+
+    def include_version(self, version: str, router: APIRouter, *, prefix: Optional[str] = None, deprecated: Any = False, sunset: Any = None, link: Optional[str] = None, tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
+        """Serve ``router`` under one API version, e.g. ``/v1``, alongside other versions.
+
+        Route names become ``"<version>:<name>"`` for ``url_for()`` and operation ids get a
+        ``<version>_`` prefix so versions don't collide in OpenAPI. Mark an old version with
+        ``deprecated=`` (``True`` or the deprecation date), ``sunset=`` (removal date) and
+        ``link=`` (migration docs); dates add RFC 9745 ``Deprecation`` and RFC 8594 ``Sunset``
+        headers to that version's responses.
+        """
+        version = str(version).strip()
+        if not version or "/" in version or ":" in version:
+            raise ValueError("version must be a non-empty string without '/' or ':'")
+        pfx = f"/{version}" if prefix is None else prefix
+        if pfx and not pfx.startswith("/"):
+            raise ValueError("version prefix must start with /")
+        is_deprecated = bool(deprecated) or isinstance(deprecated, (date, datetime))
+        headers = _version_headers(deprecated, sunset, link)
+        start = len(self._routes)
+        self.include_router(router, prefix=pfx, tags=tags, dependencies=dependencies, name_prefix=f"{version}:")
+        op_prefix = re.sub(r"[^0-9A-Za-z_]+", "_", version)
+        for r in self._routes[start:]:
+            r.operation_id = f"{op_prefix}_{r.operation_id}"
+            if is_deprecated:
+                r.deprecated = True
+            if headers:
+                r.response_headers = [*(r.response_headers or []), *headers]
+        self._api_versions[version] = {
+            "version": version,
+            "prefix": pfx.rstrip("/") if pfx not in ("", "/") else "",
+            "deprecated": is_deprecated,
+            "sunset": _http_date(sunset) if sunset is not None else None,
+            "link": link,
+        }
+        self._route_name_index = None
+        self._openapi_cache = None
+        return router
+
+    @property
+    def api_versions(self) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in self._api_versions.items()}
 
     def mount_host(self, host_pattern: str, app: Any):
         self._host_mounts.append((host_pattern.lower(), app))
 
-    def include_router(self, router: APIRouter, *, prefix: str = "", tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
+    def include_router(self, router: APIRouter, *, prefix: str = "", tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None, name_prefix: str = ""):
         base_prefix = prefix.rstrip("/") if prefix not in ("", "/") else ""
         extra_tags = list(tags or [])
         include_dependencies = _normalize_dependencies(dependencies)
@@ -609,7 +702,8 @@ class Cheema:
             path = f"{base_prefix}{route_path}" or "/"
             merged_tags = list(dict.fromkeys([*(rd.tags or []), *extra_tags])) or None
             merged_dependencies = [*list(rd.dependencies or []), *include_dependencies]
-            self.route(rd.method, path, name=rd.name, operation_id=rd.operation_id, response_model=rd.response_model, status_code=rd.status_code, include_in_schema=rd.include_in_schema, internal=rd.internal, tags=merged_tags, summary=rd.summary, description=rd.description, responses=rd.responses, security=rd.security, deprecated=rd.deprecated, callbacks=rd.callbacks, webhooks=rd.webhooks, examples=rd.examples, response_description=rd.response_description, openapi_extra=rd.openapi_extra, dependencies=merged_dependencies, response_class=rd.response_class)(rd.handler)
+            route_name = f"{name_prefix}{rd.name or rd.handler.__name__}" if name_prefix else rd.name
+            self.route(rd.method, path, name=route_name, operation_id=rd.operation_id, response_model=rd.response_model, status_code=rd.status_code, include_in_schema=rd.include_in_schema, internal=rd.internal, tags=merged_tags, summary=rd.summary, description=rd.description, responses=rd.responses, security=rd.security, deprecated=rd.deprecated, callbacks=rd.callbacks, webhooks=rd.webhooks, examples=rd.examples, response_description=rd.response_description, openapi_extra=rd.openapi_extra, dependencies=merged_dependencies, response_class=rd.response_class)(rd.handler)
 
     def on_event(self, event: str):
         if event not in ("startup", "shutdown"):
@@ -825,10 +919,18 @@ class Cheema:
             value = await call_callable(fn, req, exc)
             return self._to_response(value, req=req)
         if isinstance(exc, HTTPError):
+            if self._problem_details:
+                payload = problem_from_error(exc.status, exc.message, exc.detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
+                return ProblemDetailsResponse.from_payload(payload, encoders=self._json_encoders)
             return JSONResponse({"error":exc.message,"detail":exc.detail}, status=exc.status, encoders=self._json_encoders)
         if isinstance(exc, TimeoutError):
-            return JSONResponse({"error":"Request Timeout"}, status=408, encoders=self._json_encoders)
-        return JSONResponse({"error":"Internal Server Error"}, status=500, encoders=self._json_encoders)
+            return self._error_response(408, "Request Timeout", req.path)
+        return self._error_response(500, "Internal Server Error", req.path)
+
+    def _error_response(self, status: int, message: str, path: Optional[str] = None) -> Response:
+        if self._problem_details:
+            return ProblemDetailsResponse.from_payload(problem_from_error(status, message, instance=path), encoders=self._json_encoders)
+        return JSONResponse({"error": message}, status=status, encoders=self._json_encoders)
 
     async def _handle(self, req:Request, receive, send)->Response:
         static_res = self._serve_static(req.path, req=req)
@@ -855,12 +957,12 @@ class Cheema:
                         loc = alt + (("?" + q.decode("latin1")) if q else "")
                         return Response(status=self.redirect_status_code, headers=[(b"location", loc.encode("latin1")), (b"content-length", b"0")], body=b"")
             req.scope["cheema.route"] = "__unmatched__"
-            return JSONResponse({"error":"Not Found"}, status=404)
+            return self._error_response(404, "Not Found", req.path)
         req.path_params=m.params
-        route=self._route_by_handler.get(m.handler)
+        route=m.handler
         if route is not None and not route.path_param_names and req.path != route.path:
             req.scope["cheema.route"] = "__unmatched__"
-            return JSONResponse({"error":"Not Found"}, status=404)
+            return self._error_response(404, "Not Found", req.path)
         req.scope["cheema.route"] = route.path if route is not None else req.path
         total = 0
 
@@ -890,7 +992,10 @@ class Cheema:
             finally:
                 for cb in reversed(cleanups):
                     await call_callable(cb)
-        return self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=route.response_class if route is not None else None)
+        resp = self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=route.response_class if route is not None else None)
+        if route is not None and route.response_headers:
+            resp.headers = [*list(resp.headers or []), *route.response_headers]
+        return resp
 
     def _serve_static(self, path: str, req: Optional[Request] = None):
         for mount in self._static_mounts:
@@ -899,7 +1004,7 @@ class Cheema:
                 rel = path[len(prefix):].lstrip("/")
                 target = os.path.realpath(os.path.join(root, rel))
                 if not target.startswith(root):
-                    return JSONResponse({"error":"Forbidden"}, status=403, encoders=self._json_encoders)
+                    return self._error_response(403, "Forbidden", path)
                 if not os.path.isfile(target):
                     last_segment = rel.rsplit("/", 1)[-1]
                     if mount.spa_fallback and "." not in last_segment:
@@ -907,9 +1012,9 @@ class Cheema:
                         if index_target.startswith(root) and os.path.isfile(index_target):
                             target = index_target
                         else:
-                            return JSONResponse({"error":"Not Found"}, status=404, encoders=self._json_encoders)
+                            return self._error_response(404, "Not Found", path)
                     else:
-                        return JSONResponse({"error":"Not Found"}, status=404, encoders=self._json_encoders)
+                        return self._error_response(404, "Not Found", path)
                 fr = FileResponse(target)
                 if req is not None:
                     fr.prepare_for_request(req.headers, method=req.method)
@@ -935,6 +1040,7 @@ class Cheema:
         return JSONResponse({"ok":True,"result":result}, status=status, encoders=self._json_encoders)
 
     async def __call__(self, scope, receive, send):
+        scope["cheema.problem_details"] = self._problem_details
         await self._asgi_app(scope, receive, send)
 
     async def _drain_inflight_requests(self):
@@ -1023,7 +1129,7 @@ class Cheema:
             await ws.close(1000)
             return
         ws.path_params = m.params
-        route = self._route_by_handler.get(m.handler)
+        route = m.handler
         ws.scope["cheema.route"] = route.path if route is not None else ws.path
         if route is None:
             await call_callable(m.handler, ws)
@@ -1170,3 +1276,52 @@ def _dependency_specs(dependencies: list[Depends]) -> list[ParamSpec]:
     for idx, dep in enumerate(dependencies):
         out.append(ParamSpec(name=f"__dep_{idx}", kind="dep", annotation=inspect._empty, default=inspect._empty, dep=dep))
     return out
+
+
+def _expand_route_path(name: str, template: str, path_params: dict[str, Any]) -> str:
+    out: list[str] = []
+    used: set[str] = set()
+    for seg in template.split("/"):
+        if seg.startswith("{") and seg.endswith("}"):
+            pname, converter = _parse_param_segment(seg)
+            if pname not in path_params:
+                raise NoMatchFound(name, path_params, f"missing path param {pname!r}")
+            value = path_params[pname]
+            text = str(value).lower() if isinstance(value, bool) else str(value)
+            if not _is_valid_converter_value(converter, text):
+                raise NoMatchFound(name, path_params, f"{pname}={value!r} does not fit the {converter!r} converter")
+            out.append(quote(text, safe="/" if converter == "path" else ""))
+            used.add(pname)
+        else:
+            out.append(seg)
+    extra = set(path_params) - used
+    if extra:
+        raise NoMatchFound(name, path_params, "unexpected path params " + ", ".join(sorted(extra)))
+    return "/".join(out) or "/"
+
+
+def _as_utc_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    raise TypeError("expected a date or datetime")
+
+
+def _http_date(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    return format_datetime(_as_utc_datetime(value), usegmt=True)
+
+
+def _version_headers(deprecated: Any, sunset: Any, link: Optional[str]) -> list[tuple[bytes, bytes]]:
+    headers: list[tuple[bytes, bytes]] = []
+    if isinstance(deprecated, (date, datetime)):
+        stamp = int(_as_utc_datetime(deprecated).timestamp())
+        headers.append((b"deprecation", f"@{stamp}".encode("ascii")))
+    if sunset is not None:
+        headers.append((b"sunset", _http_date(sunset).encode("latin1")))
+    if link:
+        rel = "deprecation" if (deprecated or isinstance(deprecated, (date, datetime))) else "sunset"
+        headers.append((b"link", f'<{link}>; rel="{rel}"; type="text/html"'.encode("latin1")))
+    return headers
