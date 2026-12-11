@@ -50,7 +50,7 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 
 ## What's New
 
-### Unreleased
+### v1.0.3
 - `cheema dev main:app` / `cheema run main:app` (also `python -m cheema`): serve with uvicorn, with a stdlib-only reloader that polls for file changes and restarts the server. Install uvicorn with `pip install "py-cheema-api[server]"`.
 - `url_for()`: `app.url_path_for(name, **params)`, `request.url_for(...)` (absolute URL) and `request.url_path_for(...)`, plus `mount_static(..., name=)`, `mount(..., name=)` (`"mount:route"`) and `include_router(..., name_prefix=)`. Raises `NoMatchFound`.
 - `Jinja2Templates` (optional `[templates]` extra): `templates.TemplateResponse(request, "page.html", {...})`, with `url_for` available inside templates.
@@ -78,7 +78,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.0.1
+- Current status: v1.0.3
 
 ## Install
 
