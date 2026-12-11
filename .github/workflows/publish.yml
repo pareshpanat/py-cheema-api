@@ -163,3 +163,6 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
+          # Temporary: sigstore's Rekor log returned a 500 while attesting 1.0.3.
+          # Remove this line once 1.0.3 is on PyPI so later releases are attested again.
+          attestations: false
