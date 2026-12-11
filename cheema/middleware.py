@@ -14,6 +14,7 @@ import zlib
 from typing import Any, Awaitable, Callable, Optional
 
 from .cache import MemoryCache
+from .problem import raw_error_body
 
 HTTPMiddleware = Callable[..., Awaitable[Any]]
 ASGIApp = Callable[[dict, Callable, Callable], Awaitable[Any]]
@@ -462,7 +463,8 @@ class RateLimitMiddleware:
                 reset_at = now + self.window_seconds
             if count >= self.max_requests:
                 retry_after = max(0, int(reset_at - now))
-                headers = [(b"content-type", b"application/json; charset=utf-8")]
+                content_type, error_body = raw_error_body(scope, 429, "Too Many Requests")
+                headers = [(b"content-type", content_type)]
                 if self.include_headers:
                     headers.extend(
                         [
@@ -473,7 +475,7 @@ class RateLimitMiddleware:
                         ]
                     )
                 await send({"type": "http.response.start", "status": 429, "headers": headers})
-                await send({"type": "http.response.body", "body": b'{"error":"Too Many Requests"}'})
+                await send({"type": "http.response.body", "body": error_body})
                 return
             count += 1
             self._counters[key] = (count, reset_at)
@@ -607,14 +609,15 @@ class TrustedHostMiddleware:
                 if scope.get("type") == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
+                content_type, error_body = raw_error_body(scope, 400, "Invalid Host header")
                 await send(
                     {
                         "type": "http.response.start",
                         "status": 400,
-                        "headers": [(b"content-type", b"application/json; charset=utf-8")],
+                        "headers": [(b"content-type", content_type)],
                     }
                 )
-                await send({"type": "http.response.body", "body": b'{"error":"Invalid Host header"}'})
+                await send({"type": "http.response.body", "body": error_body})
                 return
 
             await app(scope, receive, send)
@@ -881,24 +884,26 @@ class CSRFMiddleware:
             if method not in self.safe_methods and path not in self.exempt_paths:
                 provided = (headers.get(self.header_name) or [""])[-1].strip()
                 if not provided:
+                    content_type, error_body = raw_error_body(scope, 403, "CSRF token missing")
                     await send(
                         {
                             "type": "http.response.start",
                             "status": 403,
-                            "headers": [(b"content-type", b"application/json; charset=utf-8")],
+                            "headers": [(b"content-type", content_type)],
                         }
                     )
-                    await send({"type": "http.response.body", "body": b'{"error":"CSRF token missing"}'})
+                    await send({"type": "http.response.body", "body": error_body})
                     return
                 if not hmac.compare_digest(provided, token):
+                    content_type, error_body = raw_error_body(scope, 403, "CSRF token invalid")
                     await send(
                         {
                             "type": "http.response.start",
                             "status": 403,
-                            "headers": [(b"content-type", b"application/json; charset=utf-8")],
+                            "headers": [(b"content-type", content_type)],
                         }
                     )
-                    await send({"type": "http.response.body", "body": b'{"error":"CSRF token invalid"}'})
+                    await send({"type": "http.response.body", "body": error_body})
                     return
 
             async def send_wrapper(msg):

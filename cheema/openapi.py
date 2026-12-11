@@ -14,6 +14,7 @@ from .request import UploadFile
 
 def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, Any]:
     reuse_params = bool(getattr(app, "_openapi_reuse_parameters", False))
+    problem_details = bool(getattr(app, "_problem_details", False))
     components = {"schemas": {}, "securitySchemes": {}, "parameters": {}}
     http_methods = {"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"}
     ws_docs: list[dict[str, Any]] = []
@@ -219,7 +220,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             for key, value in route.openapi_extra.items():
                 operation[key] = value
 
-        _attach_default_error_responses(operation)
+        _attach_default_error_responses(operation, problem_details=problem_details)
 
         path_item[route.method.lower()] = operation
 
@@ -228,7 +229,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 webhooks[key] = value
 
     ensure()
-    _install_error_schemas(components)
+    _install_error_schemas(components, problem_details=problem_details)
     if not components["parameters"]:
         components.pop("parameters", None)
     if not components["securitySchemes"]:
@@ -412,8 +413,11 @@ def _parameter_ref_or_inline(param_obj: dict[str, Any], components: dict[str, An
         params[name] = param_obj
     return {"$ref": f"#/components/parameters/{name}"}
 
-def _install_error_schemas(components: dict[str, Any]):
+def _install_error_schemas(components: dict[str, Any], *, problem_details: bool = False):
     schemas = components.setdefault("schemas", {})
+    if problem_details:
+        _install_problem_schemas(schemas)
+        return
     schemas.setdefault(
         "ErrorResponse",
         {
@@ -455,8 +459,67 @@ def _install_error_schemas(components: dict[str, Any]):
         },
     )
 
-def _attach_default_error_responses(operation: dict[str, Any]):
+def _install_problem_schemas(schemas: dict[str, Any]):
+    schemas.setdefault(
+        "ProblemDetails",
+        {
+            "type": "object",
+            "description": "RFC 9457 problem details",
+            "properties": {
+                "type": {"type": "string", "format": "uri-reference", "default": "about:blank"},
+                "title": {"type": "string"},
+                "status": {"type": "integer"},
+                "detail": {"type": "string"},
+                "instance": {"type": "string", "format": "uri-reference"},
+            },
+            "required": ["type", "title", "status"],
+            "additionalProperties": True,
+        },
+    )
+    schemas.setdefault(
+        "ValidationErrorItem",
+        {
+            "type": "object",
+            "properties": {
+                "loc": {"type": "array", "items": {"oneOf": [{"type": "string"}, {"type": "integer"}]}},
+                "msg": {"type": "string"},
+                "type": {"type": "string"},
+                "ctx": {"type": "object"},
+            },
+            "required": ["loc", "msg", "type"],
+        },
+    )
+    schemas.setdefault(
+        "HTTPValidationProblem",
+        {
+            "allOf": [
+                {"$ref": "#/components/schemas/ProblemDetails"},
+                {
+                    "type": "object",
+                    "properties": {"errors": {"type": "array", "items": {"$ref": "#/components/schemas/ValidationErrorItem"}}},
+                },
+            ]
+        },
+    )
+
+def _attach_default_error_responses(operation: dict[str, Any], *, problem_details: bool = False):
     responses = operation.setdefault("responses", {})
+    if problem_details:
+        responses.setdefault(
+            "422",
+            {
+                "description": "Validation Error",
+                "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/HTTPValidationProblem"}}},
+            },
+        )
+        responses.setdefault(
+            "500",
+            {
+                "description": "Internal Server Error",
+                "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/ProblemDetails"}}},
+            },
+        )
+        return
     responses.setdefault(
         "422",
         {

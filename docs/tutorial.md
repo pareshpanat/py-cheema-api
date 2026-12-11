@@ -5,7 +5,7 @@ This is the shortest production-ready path from `pip install py-cheema-api` to a
 ## 1. Install and run
 
 ```bash
-pip install py-cheema-api uvicorn
+pip install "py-cheema-api[server]"
 ```
 
 Create `app.py`:
@@ -20,11 +20,13 @@ async def ping():
     return {"ok": True}
 ```
 
-Start server:
+Start server (reloads when you save a file):
 
 ```bash
-uvicorn app:app --reload
+cheema dev app:app
 ```
+
+`uvicorn app:app --reload` works too.
 
 Open:
 

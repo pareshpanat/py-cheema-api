@@ -33,6 +33,7 @@ class CheemaSettings:
     shutdown_drain_timeout: float = 10.0
     title: str = "py-cheema-api"
     version: str = "0.1.0"
+    problem_details: bool = False
 
     @classmethod
     def from_env(cls, *, prefix: str = "CHEEMA_"):
@@ -63,6 +64,7 @@ class CheemaSettings:
             shutdown_drain_timeout=float(get("SHUTDOWN_DRAIN_TIMEOUT") or 10.0),
             title=get("TITLE") or "py-cheema-api",
             version=get("VERSION") or "0.1.0",
+            problem_details=_parse_bool(get("PROBLEM_DETAILS"), False),
         )
 
     def to_cheema_kwargs(self) -> dict:
@@ -82,4 +84,5 @@ class CheemaSettings:
             "shutdown_drain_timeout": self.shutdown_drain_timeout,
             "title": self.title,
             "version": self.version,
+            "problem_details": self.problem_details,
         }

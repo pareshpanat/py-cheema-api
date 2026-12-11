@@ -92,5 +92,8 @@
   "websocket_jwt_auth",
   "websocket_token_auth",
   "with_cache_headers",
-  "ws_close_reason"
+  "ws_close_reason",
+  "Jinja2Templates",
+  "NoMatchFound",
+  "ProblemDetailsResponse"
 ]
