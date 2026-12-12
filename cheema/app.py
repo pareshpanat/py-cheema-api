@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import os
 import re
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, is_dataclass
@@ -12,6 +13,7 @@ from email.utils import format_datetime
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote
 
+from .annotations import signature
 from .deps import (
     DependencyGroup,
     Depends,
@@ -19,7 +21,9 @@ from .deps import (
     build_dependency_graph,
     compile_route_plan,
     format_dependency_graph,
+    prepare_annotations,
     resolve_dependencies,
+    warn_unresolved,
 )
 from .errors import HTTPError, NoMatchFound
 from .extensions import setup_extension
@@ -132,6 +136,8 @@ class APIRouter:
         def deco(fn: Handler):
             merged_tags = list(dict.fromkeys([*self.tags, *(tags or [])]))
             merged_dependencies = [*self.dependencies, *_normalize_dependencies(dependencies)]
+            # include_router() runs elsewhere, so resolve while these names are in scope.
+            prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in merged_dependencies)], types_=[response_model])
             self._routes.append(RouteDef(method=method.upper(), path=path, handler=fn, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=merged_tags or None, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=merged_dependencies or None, response_class=response_class))
             return fn
         return deco
@@ -392,8 +398,10 @@ class Cheema:
     def route(self, method:str, path:str, *, name:Optional[str]=None, operation_id: Optional[str] = None, response_model:Optional[Any]=None, status_code: Optional[int] = None, include_in_schema: bool = True, internal:bool=False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
         method=method.upper()
         def deco(fn:Handler):
-            specs,sig=compile_route_plan(fn, request_type=Request)
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
+            prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in explicit_dependencies)], types_=[response_model])
+            specs,sig=compile_route_plan(fn, request_type=Request)
+            warn_unresolved(fn, specs)
             if explicit_dependencies:
                 specs = [*_dependency_specs(explicit_dependencies), *specs]
             path_params=_path_param_names(path)
@@ -538,8 +546,10 @@ class Cheema:
 
     def websocket(self, path: str, *, name: Optional[str]=None, operation_id: Optional[str] = None, include_in_schema: bool = True, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, deprecated: bool = False, examples: Optional[dict[str, Any]] = None, openapi_extra: Optional[dict[str, Any]] = None, subprotocols: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
         def deco(fn: Handler):
-            specs,sig=compile_route_plan(fn, request_type=WebSocket)
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
+            prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in explicit_dependencies)])
+            specs,sig=compile_route_plan(fn, request_type=WebSocket)
+            warn_unresolved(fn, specs)
             if explicit_dependencies:
                 specs = [*_dependency_specs(explicit_dependencies), *specs]
             path_params=_path_param_names(path)
@@ -866,7 +876,7 @@ class Cheema:
 
     async def _invoke_resource_factory(self, fn: Callable[..., Any]):
         try:
-            sig = inspect.signature(fn)
+            sig = signature(fn)
             if len(sig.parameters) == 0:
                 return await call_callable(fn)
             return await call_callable(fn, self)
@@ -875,7 +885,7 @@ class Cheema:
 
     async def _invoke_resource_cleanup(self, fn: Callable[..., Any], value: Any):
         try:
-            sig = inspect.signature(fn)
+            sig = signature(fn)
             n = len(sig.parameters)
             if n <= 1:
                 return await call_callable(fn, value)
@@ -1186,7 +1196,7 @@ def _extract_security(specs: list[ParamSpec]):
             if isinstance(name, str) and isinstance(scheme, dict):
                 schemes[name] = scheme
         try:
-            sig = inspect.signature(dep)
+            sig = signature(dep)
         except (TypeError, ValueError):
             return
         for p in sig.parameters.values():

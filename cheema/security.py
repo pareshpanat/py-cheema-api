@@ -60,10 +60,13 @@ def bearer_auth(*, scheme_name: str = "BearerAuth", bearer_format: Optional[str]
         scheme["bearerFormat"] = bearer_format
     return _mark_security(_dep, scheme_name=scheme_name, scheme=scheme)
 
+_URLSAFE_TO_STANDARD = bytes.maketrans(b"-_", b"+/")
+
 def _b64url_decode(value: str) -> bytes:
     pad = "=" * (-len(value) % 4)
     raw = (value + pad).encode("ascii", "strict")
-    return base64.b64decode(raw, altchars=b"-_", validate=True)
+    # Translate here: b64decode(altchars=..., validate=True) is deprecated for input with "+" or "/".
+    return base64.b64decode(raw.translate(_URLSAFE_TO_STANDARD), validate=True)
 
 def _claim_int(payload: dict[str, Any], name: str) -> Optional[int]:
     value = payload.get(name)
@@ -411,9 +414,9 @@ def websocket_jwt_auth(
         token = await token_dep(req)
         if token is None:
             return None
-        if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
-            return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
         try:
+            if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
+                return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
             return _decode_jwt_with_pyjwt(
                 token,
                 algorithms=list(algorithms or ["HS256"]),

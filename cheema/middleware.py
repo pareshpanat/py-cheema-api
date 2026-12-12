@@ -13,6 +13,7 @@ import time
 import zlib
 from typing import Any, Awaitable, Callable, Optional
 
+from .annotations import signature
 from .cache import MemoryCache
 from .problem import raw_error_body
 
@@ -946,7 +947,7 @@ class MiddlewareStack:
         app = final_app
         for mw in reversed(self._asgi_mws):
             try:
-                param_count = len(inspect.signature(mw).parameters)
+                param_count = len(signature(mw).parameters)
             except (TypeError, ValueError):
                 param_count = 1
             if param_count == 1:
