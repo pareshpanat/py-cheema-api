@@ -2,14 +2,27 @@ from __future__ import annotations
 
 import re
 import types
+from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Annotated, Any, Dict, Literal, Optional, Union, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    Literal,
+    NotRequired,
+    Optional,
+    Required,
+    Union,
+    get_args,
+    get_origin,
+)
 from uuid import UUID
 
+from .annotations import class_annotations, inherited_annotations
 from .errors import HTTPError
 from .pydantic_compat import is_pydantic_model_class, validate_pydantic_model
 
@@ -247,7 +260,7 @@ def _build_fast_model(model_cls: type[Model]):
         return None
     populate_by_name = _get_populate_by_name(model_cls)
     steps = []
-    for name, tp in getattr(model_cls, "__annotations__", {}).items():
+    for name, tp in class_annotations(model_cls).items():
         base_tp, ann_fi = _split_annotated(tp)
         dv = getattr(model_cls, name, _MISSING)
         fi = None
@@ -446,7 +459,7 @@ def compile_model_validator(model_cls: type[Model]):
     if model_cls in _VALIDATOR_CACHE:
         return _VALIDATOR_CACHE[model_cls]
 
-    annotations = getattr(model_cls, "__annotations__", {})
+    annotations = class_annotations(model_cls)
     populate_by_name = _get_populate_by_name(model_cls)
     field_validators = _collect_field_validators(model_cls)
     model_validators = _collect_model_validators(model_cls)
@@ -585,13 +598,13 @@ def _validate_literal(val: Any, tp: Any, loc: list[Any]):
 def _discriminator_tags_for_arg(arg: Any, discriminator: str) -> list[Any]:
     annotation = None
     if isinstance(arg, type) and issubclass(arg, Model):
-        annotation = getattr(arg, "__annotations__", {}).get(discriminator)
+        annotation = class_annotations(arg).get(discriminator)
     elif _is_typed_dict_class(arg):
-        annotation = getattr(arg, "__annotations__", {}).get(discriminator)
+        annotation = class_annotations(arg).get(discriminator)
     elif isinstance(arg, type) and is_dataclass(arg):
         for f in dataclass_fields(arg):
             if f.name == discriminator:
-                annotation = f.type
+                annotation = inherited_annotations(arg).get(f.name, f.type)
                 break
     if annotation is None:
         return []
@@ -840,8 +853,23 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
     return out
 
 
+# Classes whose schema is being built, to stop self-referential types recursing.
+_SCHEMA_STACK: ContextVar[tuple[type, ...]] = ContextVar("cheema_schema_stack", default=())
+
+
 def model_to_json_schema(model_cls: type[Model]) -> Dict[str, Any]:
-    annotations = getattr(model_cls, "__annotations__", {})
+    stack = _SCHEMA_STACK.get()
+    if model_cls in stack:
+        return {"$ref": f"#/components/schemas/{model_cls.__name__}"}
+    token = _SCHEMA_STACK.set((*stack, model_cls))
+    try:
+        return _model_schema(model_cls)
+    finally:
+        _SCHEMA_STACK.reset(token)
+
+
+def _model_schema(model_cls: type[Model]) -> Dict[str, Any]:
+    annotations = class_annotations(model_cls)
     required = []
     props = {}
     schema_by_alias = _get_schema_by_alias(model_cls)
@@ -866,10 +894,15 @@ def type_to_schema(tp: Any, fi: Optional[FieldInfo]) -> Dict[str, Any]:
     fi = ann_fi or fi
     if isinstance(tp, type) and issubclass(tp, Model):
         return model_to_json_schema(tp)
-    if _is_typed_dict_class(tp):
-        return _typed_dict_to_schema(tp)
-    if isinstance(tp, type) and is_dataclass(tp):
-        return _dataclass_to_schema(tp)
+    if _is_typed_dict_class(tp) or (isinstance(tp, type) and is_dataclass(tp)):
+        stack = _SCHEMA_STACK.get()
+        if tp in stack:
+            return {"type": "object"}
+        token = _SCHEMA_STACK.set((*stack, tp))
+        try:
+            return _typed_dict_to_schema(tp) if _is_typed_dict_class(tp) else _dataclass_to_schema(tp)
+        finally:
+            _SCHEMA_STACK.reset(token)
     if _union_args(tp):
         members = [a for a in _union_args(tp) if a is not type(None)]
         schema = {"oneOf": [type_to_schema(a, None) for a in members]}
@@ -979,11 +1012,24 @@ def _is_typed_dict_class(tp: Any):
     return isinstance(tp, type) and issubclass(tp, dict) and hasattr(tp, "__annotations__") and (hasattr(tp, "__required_keys__") or hasattr(tp, "__optional_keys__"))
 
 
+def _typed_dict_required(tp: Any, annotations: dict[str, Any]) -> set[str]:
+    required = set(getattr(tp, "__required_keys__", set(annotations.keys())))
+    # Python < 3.14 cannot see Required/NotRequired inside a string annotation.
+    for key, ann in annotations.items():
+        if get_origin(ann) is Annotated:
+            ann = get_args(ann)[0]
+        if get_origin(ann) is NotRequired:
+            required.discard(key)
+        elif get_origin(ann) is Required:
+            required.add(key)
+    return required
+
+
 def _validate_typed_dict(val: Any, tp: Any, loc: list[Any]):
     if not isinstance(val, dict):
         _validation_error(loc, "Input should be an object", "type_error.object")
-    annotations = getattr(tp, "__annotations__", {})
-    required = set(getattr(tp, "__required_keys__", set(annotations.keys())))
+    annotations = class_annotations(tp)
+    required = _typed_dict_required(tp, annotations)
     out = {}
     for k, ann in annotations.items():
         if k not in val:
@@ -995,8 +1041,8 @@ def _validate_typed_dict(val: Any, tp: Any, loc: list[Any]):
 
 
 def _typed_dict_to_schema(tp: Any):
-    annotations = getattr(tp, "__annotations__", {})
-    required = list(getattr(tp, "__required_keys__", set()))
+    annotations = class_annotations(tp)
+    required = [k for k in annotations if k in _typed_dict_required(tp, annotations)]
     props = {k: type_to_schema(v, None) for k, v in annotations.items()}
     schema: dict[str, Any] = {"type": "object", "properties": props}
     if required:
@@ -1008,6 +1054,7 @@ def _validate_dataclass(val: Any, tp: Any, loc: list[Any]):
     if not isinstance(val, dict):
         _validation_error(loc, "Input should be an object", "type_error.object")
     kwargs: dict[str, Any] = {}
+    hints = inherited_annotations(tp)
     for f in dataclass_fields(tp):
         if f.name not in val:
             if f.default is not MISSING:
@@ -1017,15 +1064,16 @@ def _validate_dataclass(val: Any, tp: Any, loc: list[Any]):
                 kwargs[f.name] = f.default_factory()
                 continue
             _validation_error([*loc, f.name], "Field required", "value_error.missing")
-        kwargs[f.name] = validate_value(f.name, val[f.name], f.type, None, loc=[*loc, f.name])
+        kwargs[f.name] = validate_value(f.name, val[f.name], hints.get(f.name, f.type), None, loc=[*loc, f.name])
     return tp(**kwargs)
 
 
 def _dataclass_to_schema(tp: Any):
     props: dict[str, Any] = {}
     required: list[str] = []
+    hints = inherited_annotations(tp)
     for f in dataclass_fields(tp):
-        props[f.name] = type_to_schema(f.type, None)
+        props[f.name] = type_to_schema(hints.get(f.name, f.type), None)
         if f.default is MISSING and f.default_factory is MISSING:
             required.append(f.name)
     schema: dict[str, Any] = {"type": "object", "properties": props}

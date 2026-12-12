@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import random
 import time
@@ -10,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional, Protocol
 
+from .annotations import signature
 from .utils import call_callable
 
 
@@ -61,7 +61,7 @@ def _run_at_timestamp(*, delay_seconds: float | None = None, run_at: datetime | 
 async def _call_job_handler(handler: Callable[..., Any], payload: Any, *, job: JobRecord, queue: "InMemoryJobQueue"):
     kwargs = {"payload": payload, "job": job, "queue": queue}
     try:
-        sig = inspect.signature(handler)
+        sig = signature(handler)
         params = sig.parameters
         if "payload" in params:
             return await call_callable(handler, **kwargs)

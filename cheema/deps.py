@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import inspect
 import types
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Union, get_args, get_origin
 
+from .annotations import class_annotations, is_unresolved, resolved_signature, signature
 from .errors import HTTPError
 from .request import Request, UploadFile, WebSocket
 from .utils import call_callable, run_sync
@@ -115,8 +117,61 @@ def _list_inner_type(ann: Any):
 def _as_header_key(name: str):
     return name.lower().replace("_", "-")
 
+def prepare_annotations(localns, *, calls=(), types_=()):
+    """Resolve annotations while the registering scope's local names are known.
+
+    Walks dependencies and nested models, so that names local to a function
+    (an app factory, a test) are resolved now and cached for later requests.
+    """
+    seen: set[int] = set()
+
+    def walk_type(tp: Any):
+        if id(tp) in seen:
+            return
+        seen.add(id(tp))
+        if isinstance(tp, type):
+            if tp.__module__ in ("builtins", "typing"):
+                return
+            for base in tp.__mro__[:-1]:
+                if base.__module__ in ("builtins", "typing"):
+                    continue
+                for ann in class_annotations(base, localns).values():
+                    walk_type(ann)
+            return
+        for arg in get_args(tp):
+            walk_type(arg)
+
+    def walk_call(fn: Any):
+        if id(fn) in seen:
+            return
+        seen.add(id(fn))
+        try:
+            params = resolved_signature(fn, localns).parameters.values()
+        except (TypeError, ValueError):
+            return
+        for p in params:
+            if isinstance(p.default, Depends):
+                walk_call(p.default.call)
+            else:
+                walk_type(p.annotation)
+
+    for fn in calls:
+        walk_call(fn)
+    for tp in types_:
+        walk_type(tp)
+
+def warn_unresolved(handler: Callable, specs):
+    for s in specs:
+        if s.kind in ("auto", "param") and is_unresolved(s.annotation):
+            warnings.warn(
+                f"{getattr(handler, '__qualname__', handler)}: cannot resolve the annotation "
+                f"{s.annotation!r} of parameter {s.name!r}; it will not be validated. "
+                "Import the type at runtime (not only under TYPE_CHECKING).",
+                stacklevel=3,
+            )
+
 def compile_route_plan(handler: Callable, *, request_type):
-    sig = inspect.signature(handler)
+    sig = resolved_signature(handler)
     specs = []
     for name, p in sig.parameters.items():
         ann = p.annotation
@@ -305,7 +360,7 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
 async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path: Dict[str, str], receive, path_param_names: set[str], dep_cache: Dict[Callable, Any], cleanups: list[Callable[[], Any]], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     overrides = dependency_overrides or {}
     fn = overrides.get(fn, fn)
-    sig = inspect.signature(fn)
+    sig = resolved_signature(fn)
     kwargs: dict[str, Any] = {}
     body_cache_ref = {"value": None}
     for name, p in sig.parameters.items():
@@ -378,7 +433,7 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
             return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "cycle": True, "deps": []}
         seen.add(fn)
         try:
-            sig = inspect.signature(fn)
+            sig = signature(fn)
             params = sig.parameters
         except (TypeError, ValueError):
             params = {}

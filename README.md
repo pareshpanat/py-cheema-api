@@ -50,6 +50,53 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 
 ## What's New
 
+### v1.0.4
+- Fix: `from __future__ import annotations` (and quoted annotations) now works in modules that define routes, dependencies or request models. Before, body models returned `422`, and `int`/`bool`/`float` query and dependency parameters arrived as strings.
+- Fix: self-referencing models (`children: list["Node"]`) are validated and appear in OpenAPI as a `$ref`.
+- A route parameter whose annotation cannot be resolved (for example imported only under `TYPE_CHECKING`) now emits a `UserWarning`.
+- Python 3.15 is supported and tested in CI.
+
+#### Upgrading from 1.0.3 or earlier
+
+If none of your annotations are strings, you don't need to change anything.
+
+Check your code if a module uses `from __future__ import annotations`, or has quoted annotations such as `list["Line"]`. Earlier releases silently skipped conversion and validation for these; 1.0.4 applies them.
+
+| Case | Before | 1.0.4 | What you may need to change |
+|---|---|---|---|
+| `n: int` query or dependency parameter (future import) | `str` | `int` | Remove string handling such as `n.isdigit()` |
+| `date`, `datetime` or `UUID` field in a model used with `Body()` (future import) | `str` | parsed object | Remove manual parsing |
+| Invalid data sent to a `Body()` model (future import) | accepted | `422` | Fix the client, or relax the model |
+| Invalid data returned for a `response_model` defined with string annotations | accepted | `422` | Fix what the handler returns |
+| Invalid data in a quoted forward reference such as `list["Line"]` (with or without the future import) | accepted | `422` | Fix the client, or relax the model |
+
+For example, manual parsing of a date field now fails because the value is already a `date`:
+
+```python
+from __future__ import annotations
+
+from datetime import date
+
+from cheema import Body, Cheema, Model
+
+app = Cheema()
+
+
+class Booking(Model):
+    day: date
+
+
+@app.post("/bookings")
+def book(body: Booking = Body()):
+    # Before 1.0.4: body["day"] was a str, so this was needed:
+    #     day = date.fromisoformat(body["day"])
+    # 1.0.4: the value is already a date (and body.day works too).
+    day = body["day"]
+    return {"year": day.year}
+```
+
+If you removed `from __future__ import annotations` to work around this bug, you can add it back once you are on 1.0.4.
+
 ### v1.0.3
 - `cheema dev main:app` / `cheema run main:app` (also `python -m cheema`): serve with uvicorn, with a stdlib-only reloader that polls for file changes and restarts the server. Install uvicorn with `pip install "py-cheema-api[server]"`.
 - `url_for()`: `app.url_path_for(name, **params)`, `request.url_for(...)` (absolute URL) and `request.url_path_for(...)`, plus `mount_static(..., name=)`, `mount(..., name=)` (`"mount:route"`) and `include_router(..., name_prefix=)`. Raises `NoMatchFound`.
@@ -78,7 +125,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.0.3
+- Current status: v1.0.4
 
 ## Install
 

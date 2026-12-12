@@ -6,6 +6,7 @@ import json
 import types
 from typing import Any, Dict, Set, Union, get_args, get_origin
 
+from .annotations import class_annotations
 from .deps import Param
 from .models import Model, model_to_json_schema, type_to_schema
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
@@ -46,7 +47,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             done.add(model)
             if isinstance(model, type) and issubclass(model, Model):
                 components["schemas"][model.__name__] = model_to_json_schema(model)
-                for _, tp in getattr(model, "__annotations__", {}).items():
+                for _, tp in class_annotations(model).items():
                     for nested in _find_models(tp):
                         if nested not in done:
                             seen.add(nested)
