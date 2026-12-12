@@ -414,9 +414,9 @@ def websocket_jwt_auth(
         token = await token_dep(req)
         if token is None:
             return None
-        if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
-            return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
         try:
+            if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
+                return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
             return _decode_jwt_with_pyjwt(
                 token,
                 algorithms=list(algorithms or ["HS256"]),

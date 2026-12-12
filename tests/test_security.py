@@ -234,3 +234,20 @@ def test_bearer_header_too_large_rejected():
     status, body = asyncio.run(run_http(app, path="/secure-bearer-big", headers=[(b"authorization", huge.encode("utf-8"))]))
     assert status == 401
     assert body["error"] == "Authorization header too large"
+
+
+def test_websocket_jwt_auth_rejects_malformed_tokens_with_401():
+    from cheema import Cheema, Depends, TestClient, websocket_jwt_auth
+
+    app = Cheema()
+
+    @app.get("/me")
+    def me(claims=Depends(websocket_jwt_auth(secret="s"))):
+        return claims
+
+    client = TestClient(app)
+    # A signature of impossible base64 length, then a header that is a JSON list.
+    for token in ("eyJhbGciOiJIUzI1NiJ9.e30.a", "WzFd.e30.e30"):
+        res = client.get(f"/me?token={token}")
+        assert res.status_code == 401
+        assert res.json()["error"] == "Invalid JWT token"

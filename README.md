@@ -54,6 +54,7 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 - Fix: `from __future__ import annotations` (and quoted annotations) now works in modules that define routes, dependencies or request models. Before, body models returned `422`, and `int`/`bool`/`float` query and dependency parameters arrived as strings.
 - Fix: self-referencing models (`children: list["Node"]`) are validated and appear in OpenAPI as a `$ref`.
 - A route parameter whose annotation cannot be resolved (for example imported only under `TYPE_CHECKING`) now emits a `UserWarning`.
+- Fix: `websocket_jwt_auth` returned `500` for some malformed tokens; it now returns `401`, like `jwt_auth`.
 - Python 3.15 is supported and tested in CI.
 
 #### Upgrading from 1.0.3 or earlier
