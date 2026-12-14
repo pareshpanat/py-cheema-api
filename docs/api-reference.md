@@ -11,7 +11,8 @@ The package exports these symbols:
 - Responses: `Response`, `JSONResponse`, `TextResponse`, `HTMLResponse`, `RedirectResponse`, `StreamingResponse`, `EventSourceResponse`, `SSEEvent`, `encode_sse_event`, `negotiate_content_type`, `NegotiatedResponse`, `build_cache_control`, `with_cache_headers`, `FileResponse`, `BackgroundTask`, `register_json_encoder`
 - Errors: `HTTPError`, `HTTPException`, `NoMatchFound`, `ProblemDetailsResponse`
 - Templates (optional extra): `Jinja2Templates`
-- Dependencies and params: `Depends`, `Security`, `ClassDepends`, `DependencyGroup`, `dependency_group`, `Query`, `Header`, `Cookie`, `Form`, `File`, `Host`, `Body`
+- Dependencies and params: `Depends`, `Security`, `ClassDepends`, `DependencyGroup`, `dependency_group`, `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, `Host`, `Body`
+- HTTP and WebSocket status codes: the `status` module (`status.HTTP_201_CREATED`, `status.WS_1008_POLICY_VIOLATION`, ...)
 - Lifespan helpers: `app_state_dependency`, `get_app_state`
 - Validation models: `Model`, `field`, `field_validator`, `model_validator`, `type_validator`
 - Security helpers: `api_key_auth`, `bearer_auth`, `jwt_auth`, `oauth2_bearer`, `oauth2_authorization_code`, `oauth2_client_credentials`, `csrf_token`, `csrf_protect`, `JWKSCache`, `websocket_token_auth`, `websocket_jwt_auth`
@@ -78,8 +79,36 @@ Cheema(
     shutdown_drain_timeout=10.0,
     dependencies=None,
     problem_details=False,
+    lifespan=None,
+    description=None,
+    summary=None,
+    terms_of_service=None,
+    contact=None,
+    license_info=None,
+    openapi_tags=None,
+    servers=None,
 )
 ```
+
+`lifespan` takes a function that receives the app and returns an async context manager (`@asynccontextmanager`), a sync context manager, or is an async or sync generator that yields once. Code before the `yield` runs at startup and code after it at shutdown. It may yield a dict; each key is set on `app.state` until shutdown:
+
+```python
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def lifespan(app):
+    pool = await create_pool()
+    yield {"pool": pool}      # request.app.state.pool
+    await pool.close()
+
+app = Cheema(lifespan=lifespan)
+```
+
+Startup order: `add_state_resource()` factories, then `lifespan`, then `on_event("startup")` handlers, then mounted apps. Shutdown runs in reverse. If a startup step fails, the steps already started are shut down and the server is told that startup failed.
+
+`description`, `summary`, `terms_of_service`, `contact`, `license_info`, `openapi_tags` and `servers` fill the OpenAPI document's `info`, `tags` and `servers`. OpenAPI 3.0.3 has no `info.summary`, so `summary` is published as `info.x-summary`.
+
+`app.openapi()` returns the OpenAPI document (built once and cached). Set `app.openapi_schema` to serve a document of your own at `/openapi.json`.
 
 `problem_details=True` switches error responses to RFC 9457 `application/problem+json` (see [Problem details](#problem-details)).
 
@@ -89,7 +118,7 @@ Main methods:
 - Router composition: `include_router`, `include_version`, `api_versions`
 - Reverse routing: `url_path_for`, `url_for`
 - Middleware: `use` (request/response middleware), `use_asgi` (ASGI middleware)
-- Mounting: `mount_static`, `mount`, `mount_host`
+- Mounting: `mount_static`, `mount(prefix, app, *, name=None, lifespan=None, full_path=None)`, `mount_host(host_pattern, app, *, lifespan=None)`
 - Lifespan resources: `add_state_resource`, `remove_state_resource`, `state_dependency`
 - OpenAPI customization: `set_openapi_transform`, `openapi_transform`, `set_openapi_extension`, `remove_openapi_extension`, `set_operation_id_generator`, `set_openapi_servers`, `add_openapi_server`, `clear_openapi_servers`, `set_openapi_security`, `add_openapi_security_requirement`, `clear_openapi_security`, `set_openapi_reuse_parameters`, `enable_docs_self_host`
 - Docs protection: `set_docs_auth`, `docs_auth`
@@ -110,7 +139,14 @@ Route decorator extras are available on HTTP methods and `route(...)`:
 - `responses`, `security`, `deprecated`
 - `callbacks`, `webhooks`, `examples`
 - `response_description`, `openapi_extra`
-- `dependencies` (list of `Depends(...)` or callables, executed before handler)
+- `dependencies` (list of `Depends(...)`, `Annotated[..., Depends(...)]` aliases or callables, executed before handler)
+
+### Mounting other ASGI apps
+
+`app.mount("/ui", other_app)` serves another ASGI app under a prefix.
+
+- **Lifespan:** the app's startup and shutdown are passed on to mounted Cheema apps and apps built on Starlette (FastAPI, NiceGUI, ...), so their own startup code and `lifespan` run. A mounted app's lifespan state (a Starlette `lifespan` that yields a dict) reaches its requests as `request.state`. Pass `lifespan=True` to forward it to another ASGI app, or `lifespan=False` to turn it off. A mounted app whose startup fails makes the whole app's startup fail.
+- **Paths:** Starlette-based apps expect the mount prefix to stay in `scope["path"]`, with `scope["root_path"]` naming it; that is how they build asset, redirect and `url_for` URLs. Cheema apps expect the prefix removed from `path`. `full_path=None` picks the Starlette style for Starlette-based apps and the Cheema style for everything else; pass `True` or `False` to choose.
 
 WebSocket decorator extras on `websocket(...)`:
 
@@ -465,13 +501,56 @@ Raised by `url_for()`/`url_path_for()` when a name or its params don't match a r
 
 ### Parameter markers
 
-- `Query(alias=None, required=True, description=None, example=None, examples=None, deprecated=False, schema=None)`
-- `Header(alias=None, required=True, description=None, example=None, examples=None, deprecated=False, schema=None)`
-- `Cookie(alias=None, required=True, description=None, example=None, examples=None, deprecated=False, schema=None)`
-- `Form(alias=None, required=True, description=None, example=None, examples=None, deprecated=False, schema=None)`
-- `File(alias=None, required=True, description=None, example=None, examples=None, deprecated=False, schema=None)`
-- `Host(alias=None, required=True, description=None, example=None, examples=None, deprecated=False, schema=None)`
-- `Body(alias=None, required=True, media_type=None, embed=None, description=None, example=None, examples=None, schema=None)`
+- `Query(alias=None, required=None, default=..., description=None, example=None, examples=None, deprecated=False, schema=None, gt=None, ge=None, lt=None, le=None, min_length=None, max_length=None, pattern=None)`
+- `Path(alias=None, description=None, example=None, examples=None, deprecated=False, schema=None, gt=None, ge=None, lt=None, le=None, min_length=None, max_length=None, pattern=None)` (always required)
+- `Header(...)`, `Cookie(...)`, `Form(...)`, `Host(...)` take the same arguments as `Query`
+- `File(alias=None, required=None, default=..., description=None, example=None, examples=None, deprecated=False, schema=None)`
+- `Body(alias=None, required=None, default=..., media_type=None, embed=None, description=None, example=None, examples=None, schema=None, ...)`
+
+Constraints: `gt`, `ge`, `lt`, `le` bound numbers; `min_length` and `max_length` bound the length of a string, or the number of items of a list parameter; `pattern` is a regular expression a string must contain a match for (use `^...$` to match the whole value). For a list parameter the number bounds and the pattern apply to each item. A value that breaks a constraint is a `422` with the error types `value_error.number.not_gt` / `not_ge` / `not_lt` / `not_le`, `value_error.min_length`, `value_error.max_length` or `value_error.string.pattern`. Constraints appear in the OpenAPI parameter schema (`minimum`, `exclusiveMinimum`, `maxLength`, `pattern`, `minItems`, ...). They are compiled when the route is registered; parameters without constraints add no work per request.
+
+#### `Annotated` style
+
+Every marker and `Depends` can also go in `Annotated[...]`, with the parameter's default as the Python default:
+
+```python
+from typing import Annotated
+from cheema import Cheema, Depends, Header, Path, Query
+
+app = Cheema()
+
+async def get_user(authorization: Annotated[str, Header()]):
+    return await load_user(authorization)
+
+CurrentUser = Annotated[User, Depends(get_user)]   # reusable alias
+
+@app.get("/items/{item_id}")
+async def read_item(
+    item_id: Annotated[int, Path(ge=1)],
+    user: CurrentUser,
+    q: Annotated[str | None, Query(max_length=50)] = None,
+):
+    return {"item_id": item_id, "q": q}
+```
+
+`Annotated[Pager, Depends()]` (no callable) uses the annotated class as the dependency. If `Annotated` holds more than one marker, the last one is used.
+
+#### Setting headers, cookies and the status from a handler
+
+Declare a parameter typed `Response` to change the response a handler's return value becomes. It works in dependencies too.
+
+```python
+from cheema import Response, status
+
+@app.post("/items")
+async def create(response: Response):
+    response.status_code = status.HTTP_201_CREATED
+    response.headers["location"] = "/items/1"
+    response.set_cookie("seen", "1", max_age=3600, httponly=True)
+    return {"id": 1}
+```
+
+Headers and cookies set this way are added to the response even when the handler returns a `Response` of its own; the status is used only when it returns plain data. If the handler raises, they are dropped. `Response` also has `set_cookie(...)`, `delete_cookie(...)` and a `status_code` alias for `status`.
 
 Example:
 
@@ -566,7 +645,8 @@ Add middleware via `app.use(...)` or `app.use_asgi(...)`.
 - `GZipMiddleware(minimum_size=500)`
 - `CompressionMiddleware(minimum_size=500, prefer=None, brotli_quality=5, gzip_level=6, deflate_level=6)`
 - `RateLimitMiddleware(max_requests=60, window_seconds=60, key_fn=None, include_headers=True)`
-- `ResponseCacheMiddleware(ttl_seconds=5, max_entries=512, methods=None, cache_statuses=None, key_fn=None, vary_headers=None)`
+- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None)`
+- `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None)` and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size` and `max_entries`.
 - `TrustedHostMiddleware(allowed_hosts)`
 - `SessionMiddleware(secret_key, cookie_name="session", max_age=1209600, same_site="Lax", https_only=False, path="/", domain=None, http_only=True, partitioned=False, signer_salt="cheema.session", signer_digest="sha256", secret_key_fallbacks=None, backend=None, session_id_bytes=24)`
 - `CSRFMiddleware(cookie_name="csrftoken", header_name="x-csrf-token", safe_methods=None, exempt_paths=None, use_session=True, session_key="csrf_token", same_site="Lax", https_only=False, path="/", domain=None)`
@@ -581,7 +661,7 @@ Add middleware via `app.use(...)` or `app.use_asgi(...)`.
 - `MetricsMiddleware(hooks)`
 - `PrometheusMiddleware(endpoint="/metrics", duration_buckets=None, include_process_label=True, multiprocess_dir=None, aggregate_workers=True)`
 - `TracingMiddleware(hook)`
-- `OpenTelemetryTracingHook(tracer=None, name="cheema.request")`
+- `OpenTelemetryTracingHook(tracer=None, name="cheema.request", propagator=None)`: opens a server span per request that continues the caller's trace. Incoming `traceparent`/`tracestate` headers (and whatever else the propagator reads, such as `baggage`) are extracted with OpenTelemetry's global propagator, or with `propagator` (an object with `extract(carrier)`, or a callable). `propagator=False` always starts a new trace.
 
 Events:
 
@@ -690,7 +770,7 @@ In-process async queue for background jobs.
 - SQLAlchemy:
   - `create_sqlalchemy_engine(url, **kwargs)`
   - `register_sqlalchemy(app, url, ...)`
-  - `make_sqlalchemy_session_dependency(...)`
+  - `make_sqlalchemy_session_dependency(*, session_factory_key="db_session_factory", commit_on_exit=False, offload=None)`: yields a session; on the way out it rolls back if the handler or dependency failed, commits when `commit_on_exit` is set (rolling back if the commit fails), and always closes the session. Those blocking calls run in a worker thread so they don't stall the event loop. `offload=False` keeps them on the loop thread; by default they stay there only for an engine that keeps one connection per thread, such as SQLite `:memory:`. Async sessions are awaited.
 - Auth starter helpers:
   - `AuthContext`
   - `build_bearer_guard(...)`

@@ -2,6 +2,8 @@
 
     cheema dev main:app            # 127.0.0.1:8000, reload on
     cheema run main:app --workers 4
+    cheema openapi main:app > openapi.json
+    cheema --version
 
 Reload is stdlib-only: a supervisor process polls file modification times and restarts
 the server process when a watched file changes. Serving needs uvicorn
@@ -11,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib
+import json
 import os
 import signal
 import subprocess
@@ -150,7 +154,14 @@ def _normalize_app_ref(ref: str) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cheema", description="Run py-cheema-api apps.")
+    parser.add_argument("--version", action="version", version=f"py-cheema-api {_package_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
+    o = sub.add_parser("openapi", help="print the app's OpenAPI document as JSON", description="print the app's OpenAPI document as JSON")
+    o.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
+    o.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
+    o.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    o.add_argument("--output", "-o", default=None, metavar="FILE", help="write to FILE instead of standard output")
+    o.add_argument("--indent", type=int, default=2, help="JSON indent (default: 2; 0 for compact)")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -171,6 +182,44 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
         p.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
     return parser
+
+
+def _package_version() -> str:
+    from . import __version__
+
+    return __version__
+
+
+def load_app(app_ref: str, *, app_dir: str = ".", factory: bool = False):
+    """Import ``module:attr`` from ``app_dir`` and return the app (calling it when ``factory``)."""
+    module_name, _, attr = app_ref.partition(":")
+    path = os.path.abspath(app_dir)
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    module = importlib.import_module(module_name)
+    obj = module
+    for part in (attr or "app").split("."):
+        obj = getattr(obj, part)
+    return obj() if factory else obj
+
+
+def write_openapi(args: argparse.Namespace, app_ref: str) -> int:
+    try:
+        app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    except (ImportError, AttributeError) as exc:
+        print(f"cheema: could not load {app_ref}: {exc}", file=sys.stderr)
+        return 1
+    openapi = getattr(app, "openapi", None)
+    if not callable(openapi):
+        print(f"cheema: {app_ref} is not a Cheema app (it has no openapi() method)", file=sys.stderr)
+        return 1
+    text = json.dumps(openapi(), indent=args.indent or None, ensure_ascii=False)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+    else:
+        sys.stdout.write(text + "\n")
+    return 0
 
 
 def _server_argv(args: argparse.Namespace, app_ref: str) -> list[str]:
@@ -214,6 +263,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     app_ref = _normalize_app_ref(args.app) if args.app else _detect_app(args.app_dir)
     if app_ref is None:
         parser.error("no app given and no main.py, app.py or api.py found; pass one like: cheema dev main:app")
+    if args.command == "openapi":
+        return write_openapi(args, app_ref)
     if args.reload and args.workers and args.workers > 1:
         parser.error("--reload and --workers can't be used together")
     if args.reload:

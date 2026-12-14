@@ -53,15 +53,35 @@ class TestClient:
         self._cookies: dict[str, str] = {}
         self._entered = False
         self._override_stack: list[dict] = []
+        self._runner: asyncio.Runner | None = None
+
+    def _run(self, coro):
+        # Inside `with TestClient(app)` every call shares one event loop, as under a real
+        # server, so tasks and connections created at startup (a lifespan, a mounted app)
+        # keep working across requests. Outside it, each call gets a fresh loop.
+        if self._runner is not None:
+            return self._runner.run(coro)
+        return asyncio.run(coro)
 
     def __enter__(self):
-        asyncio.run(self._lifespan_startup())
+        self._runner = asyncio.Runner()
+        try:
+            self._runner.run(self._lifespan_startup())
+        except BaseException:
+            self._runner.close()
+            self._runner = None
+            raise
         self._entered = True
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        asyncio.run(self._lifespan_shutdown())
-        self._entered = False
+        try:
+            self._run(self._lifespan_shutdown())
+        finally:
+            if self._runner is not None:
+                self._runner.close()
+                self._runner = None
+            self._entered = False
 
     async def _lifespan_startup(self):
         sent = []
@@ -116,7 +136,7 @@ class TestClient:
             if json_body is not None:
                 raise TypeError("pass either 'json' or 'json_body', not both")
             json_body = json
-        return asyncio.run(self._request(method, path, headers=headers, params=params, json_body=json_body, data=data, content=content))
+        return self._run(self._request(method, path, headers=headers, params=params, json_body=json_body, data=data, content=content))
 
     async def _request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, data=None, content: bytes | str | None = None) -> TestResponse:
         hdrs = {k.lower(): v for k, v in (headers or {}).items()}

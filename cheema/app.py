@@ -10,7 +10,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, is_dataclass
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
-from typing import Any, Awaitable, Callable, Optional
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Awaitable,
+    Callable,
+    Mapping,
+    Optional,
+    TypedDict,
+    get_args,
+    get_origin,
+)
 from urllib.parse import quote
 
 from .annotations import signature
@@ -21,6 +32,7 @@ from .deps import (
     build_dependency_graph,
     compile_route_plan,
     format_dependency_graph,
+    iter_dependency_markers,
     prepare_annotations,
     resolve_dependencies,
     warn_unresolved,
@@ -29,6 +41,7 @@ from .errors import HTTPError, NoMatchFound
 from .extensions import setup_extension
 from .middleware import MiddlewareStack
 from .models import Model, compile_model_validator, compile_type_validator
+from .mounts import MountedLifespan, is_starlette_app
 from .openapi import build_openapi
 from .problem import ProblemDetailsResponse, problem_from_error
 from .pydantic_compat import (
@@ -42,8 +55,34 @@ from .response import FileResponse, HTMLResponse, JSONResponse, Response, TextRe
 from .routing import Router, _is_valid_converter_value, _parse_param_segment
 from .utils import call_callable, timeout
 
+if TYPE_CHECKING:
+    from typing import Unpack
+
 Handler = Callable[..., Awaitable[Any]]
 _STATE_MISSING = object()
+
+
+class RouteOptions(TypedDict, total=False):
+    """Keyword arguments accepted by the route decorators (``get``, ``post``, ``patch`` ...)."""
+    name: Optional[str]
+    operation_id: Optional[str]
+    response_model: Optional[Any]
+    status_code: Optional[int]
+    include_in_schema: bool
+    internal: bool
+    tags: Optional[list[str]]
+    summary: Optional[str]
+    description: Optional[str]
+    responses: Optional[dict[Any, Any]]
+    security: Optional[list[dict[str, list[str]]]]
+    deprecated: bool
+    callbacks: Optional[dict[str, Any]]
+    webhooks: Optional[dict[str, Any]]
+    examples: Optional[dict[str, Any]]
+    response_description: Optional[str]
+    openapi_extra: Optional[dict[str, Any]]
+    dependencies: Optional[list[Any]]
+    response_class: Optional[type]
 
 @dataclass(slots=True)
 class RouteDef:
@@ -154,22 +193,22 @@ class APIRouter:
     def delete(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
         return self.route("DELETE", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class)
 
-    def patch(self, path: str, **kwargs):
+    def patch(self, path: str, **kwargs: Unpack[RouteOptions]):
         return self.route("PATCH", path, **kwargs)
 
-    def head(self, path: str, **kwargs):
+    def head(self, path: str, **kwargs: Unpack[RouteOptions]):
         return self.route("HEAD", path, **kwargs)
 
-    def options(self, path: str, **kwargs):
+    def options(self, path: str, **kwargs: Unpack[RouteOptions]):
         return self.route("OPTIONS", path, **kwargs)
 
-    def add_api_route(self, path: str, endpoint: Handler, *, methods: list[str], **kwargs):
+    def add_api_route(self, path: str, endpoint: Handler, *, methods: list[str], **kwargs: Unpack[RouteOptions]):
         for method in methods:
             self.route(method, path, **kwargs)(endpoint)
         return endpoint
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -215,7 +254,14 @@ class Cheema:
         self._asgi_app = self.middleware.build_asgi(self._dispatch_asgi)
         self._openapi_transform: Optional[Callable[[dict[str, Any]], Optional[dict[str, Any]]]] = None
         self._openapi_vendor_extensions: dict[str, Any] = {}
-        self._openapi_servers: list[dict[str, Any]] = []
+        self._openapi_servers: list[dict[str, Any]] = [dict(x) for x in (servers or [])]
+        self.description = description
+        self.summary = summary
+        self.terms_of_service = terms_of_service
+        self.contact = dict(contact) if contact else None
+        self.license_info = dict(license_info) if license_info else None
+        self.openapi_tags = [dict(t) for t in openapi_tags] if openapi_tags else None
+        self.openapi_schema: Optional[dict[str, Any]] = None
         self._openapi_security_requirements: list[dict[str, list[str]]] = []
         self._openapi_reuse_parameters: bool = False
         self._dependencies = _normalize_dependencies(dependencies)
@@ -230,6 +276,13 @@ class Cheema:
         self._route_name_index: Optional[dict[str, Route]] = None
         self._mount_names: dict[str, tuple[str, Any]] = {}
         self._api_versions: dict[str, dict[str, Any]] = {}
+        self._lifespan = lifespan
+        self._lifespan_exit: Optional[Callable[[], Awaitable[Any]]] = None
+        self._lifespan_state_keys: list[str] = []
+        self._mount_full_path: dict[int, bool] = {}
+        self._mount_lifespans: dict[int, MountedLifespan] = {}
+        self._mount_lifespan_order: list[MountedLifespan] = []
+        self._started_mounts: list[MountedLifespan] = []
         self._install_openapi_and_docs()
 
     @classmethod
@@ -253,9 +306,7 @@ class Cheema:
             @self.get(self._openapi_url, internal=True, include_in_schema=False)
             async def _openapi(req: Request):
                 await self._authorize_docs(req)
-                if self._openapi_cache is None:
-                    self._openapi_cache = self._build_openapi_document()
-                return self._openapi_cache
+                return self.openapi()
 
         if self._docs_url:
             @self.get(self._docs_url, internal=True, include_in_schema=False)
@@ -319,8 +370,46 @@ class Cheema:
                 return str(self._operation_id_generator(method, path, fn))
         return self._default_operation_id(method, path, getattr(fn, "__name__", "operation"))
 
+    def openapi(self) -> dict[str, Any]:
+        """The OpenAPI document served at ``openapi_url``, built once and cached.
+
+        Use it to export the schema (``cheema openapi main:app``) or in tests. To
+        customise the document, set ``app.openapi_schema`` or use ``openapi_transform``.
+        """
+        if self.openapi_schema is not None:
+            return self.openapi_schema
+        if self._openapi_cache is None:
+            self._openapi_cache = self._build_openapi_document()
+        return self._openapi_cache
+
+    @property
+    def title(self) -> str:
+        return self._title
+
+    @property
+    def version(self) -> str:
+        return self._version
+
+    def _openapi_info(self) -> dict[str, Any]:
+        info: dict[str, Any] = {"title": self._title, "version": self._version}
+        if self.summary:
+            # OpenAPI 3.0.3 has no info.summary (3.1 does), so it goes in an extension.
+            info["x-summary"] = self.summary
+        if self.description:
+            info["description"] = self.description
+        if self.terms_of_service:
+            info["termsOfService"] = self.terms_of_service
+        if self.contact:
+            info["contact"] = dict(self.contact)
+        if self.license_info:
+            info["license"] = dict(self.license_info)
+        return info
+
     def _build_openapi_document(self):
         doc = build_openapi(self, title=self._title, version=self._version)
+        doc["info"] = self._openapi_info()
+        if self.openapi_tags:
+            doc["tags"] = [dict(t) for t in self.openapi_tags]
         if self._openapi_servers:
             doc["servers"] = list(self._openapi_servers)
         if self._openapi_security_requirements:
@@ -518,28 +607,28 @@ class Cheema:
             return fn
         return deco
 
-    def get(self, path:str, **kwargs):
+    def get(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("GET", path, **kwargs)
 
-    def post(self, path:str, **kwargs):
+    def post(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("POST", path, **kwargs)
 
-    def put(self, path:str, **kwargs):
+    def put(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("PUT", path, **kwargs)
 
-    def delete(self, path:str, **kwargs):
+    def delete(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("DELETE", path, **kwargs)
 
-    def patch(self, path:str, **kwargs):
+    def patch(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("PATCH", path, **kwargs)
 
-    def head(self, path:str, **kwargs):
+    def head(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("HEAD", path, **kwargs)
 
-    def options(self, path:str, **kwargs):
+    def options(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("OPTIONS", path, **kwargs)
 
-    def add_api_route(self, path: str, endpoint: Handler, *, methods: list[str], **kwargs):
+    def add_api_route(self, path: str, endpoint: Handler, *, methods: list[str], **kwargs: Unpack[RouteOptions]):
         for method in methods:
             self.route(method, path, **kwargs)(endpoint)
         return endpoint
@@ -615,12 +704,39 @@ class Cheema:
             raise ValueError("static prefix must start with /")
         self._static_mounts.append(StaticMount(prefix=prefix.rstrip("/"), root=os.path.realpath(directory), spa_fallback=spa_fallback, index_file=index_file, name=name))
 
-    def mount(self, prefix: str, app: Any, *, name: Optional[str] = None):
+    def mount(self, prefix: str, app: Any, *, name: Optional[str] = None, lifespan: Optional[bool] = None, full_path: Optional[bool] = None):
+        """Serve another ASGI app under ``prefix``.
+
+        ``lifespan`` forwards this app's startup and shutdown to the mounted app, so a
+        mounted FastAPI, NiceGUI or Cheema app runs its own startup code. The default,
+        ``None``, forwards it to Cheema apps and apps built on Starlette only; pass
+        ``True`` for any other ASGI app that handles the lifespan scope. ``full_path``
+        chooses how the prefix is passed on: ``True`` keeps it in ``scope["path"]`` and sets
+        ``scope["root_path"]`` (what Starlette-based apps expect), ``False`` strips it from
+        ``path`` (what Cheema apps expect). The default, ``None``, picks ``True`` for apps
+        built on Starlette and ``False`` for everything else.
+        """
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
         self._subapps.append((prefix.rstrip("/"), app))
+        self._mount_full_path[id(app)] = is_starlette_app(app) if full_path is None else bool(full_path)
+        if self._forwards_lifespan(app, lifespan):
+            self._register_mount_lifespan(app)
         if name:
             self._mount_names[name] = (prefix.rstrip("/"), app)
+
+    @staticmethod
+    def _forwards_lifespan(app: Any, lifespan: Optional[bool]) -> bool:
+        if lifespan is not None:
+            return bool(lifespan)
+        return isinstance(app, Cheema) or is_starlette_app(app)
+
+    def _register_mount_lifespan(self, app: Any):
+        if app is self or id(app) in self._mount_lifespans:
+            return
+        handle = MountedLifespan(app)
+        self._mount_lifespans[id(app)] = handle
+        self._mount_lifespan_order.append(handle)
 
     def _route_index(self) -> dict[str, Route]:
         index = self._route_name_index
@@ -700,8 +816,10 @@ class Cheema:
     def api_versions(self) -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in self._api_versions.items()}
 
-    def mount_host(self, host_pattern: str, app: Any):
+    def mount_host(self, host_pattern: str, app: Any, *, lifespan: Optional[bool] = None):
         self._host_mounts.append((host_pattern.lower(), app))
+        if self._forwards_lifespan(app, lifespan):
+            self._register_mount_lifespan(app)
 
     def include_router(self, router: APIRouter, *, prefix: str = "", tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None, name_prefix: str = ""):
         base_prefix = prefix.rstrip("/") if prefix not in ("", "/") else ""
@@ -874,6 +992,114 @@ class Cheema:
         for fn in handlers:
             await call_callable(fn)
 
+    async def _enter_lifespan(self):
+        if self._lifespan is None:
+            return
+        ctx = self._lifespan(self)
+        if hasattr(ctx, "__aenter__"):
+            value = await ctx.__aenter__()
+
+            async def _exit():
+                await ctx.__aexit__(None, None, None)
+        elif hasattr(ctx, "__enter__"):
+            value = ctx.__enter__()
+
+            async def _exit():
+                ctx.__exit__(None, None, None)
+        elif inspect.isasyncgen(ctx):
+            value = await anext(ctx)
+
+            async def _exit():
+                try:
+                    await anext(ctx)
+                except StopAsyncIteration:
+                    return
+                raise RuntimeError("lifespan generator must yield only once")
+        elif inspect.isgenerator(ctx):
+            value = next(ctx)
+
+            async def _exit():
+                try:
+                    next(ctx)
+                except StopIteration:
+                    return
+                raise RuntimeError("lifespan generator must yield only once")
+        else:
+            raise TypeError("lifespan must return an async context manager (use @asynccontextmanager), or be a generator that yields once")
+        self._lifespan_exit = _exit
+        if value is not None:
+            if not isinstance(value, Mapping):
+                await self._exit_lifespan()
+                raise TypeError("lifespan may yield a dict of state values, or nothing")
+            for key, item in value.items():
+                setattr(self.state, str(key), item)
+                self._lifespan_state_keys.append(str(key))
+
+    async def _exit_lifespan(self):
+        exit_fn, self._lifespan_exit = self._lifespan_exit, None
+        try:
+            if exit_fn is not None:
+                await exit_fn()
+        finally:
+            for key in self._lifespan_state_keys:
+                try:
+                    delattr(self.state, key)
+                except Exception:
+                    pass
+            self._lifespan_state_keys = []
+
+    async def _startup_mounts(self):
+        self._started_mounts = []
+        for handle in self._mount_lifespan_order:
+            await handle.startup()
+            if handle.supported:
+                self._started_mounts.append(handle)
+
+    async def _shutdown_mounts(self):
+        first_exc: Exception | None = None
+        for handle in reversed(self._started_mounts):
+            try:
+                await handle.shutdown()
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+        self._started_mounts = []
+        if first_exc is not None:
+            raise first_exc
+
+    async def _run_startup(self):
+        """State resources, then ``lifespan=``, then ``on_event("startup")`` handlers, then mounted apps."""
+        await self._startup_state_resources()
+        try:
+            await self._enter_lifespan()
+            try:
+                await self._run_event_handlers(self._startup_handlers)
+                await self._startup_mounts()
+            except BaseException:
+                try:
+                    await self._shutdown_mounts()
+                finally:
+                    await self._exit_lifespan()
+                raise
+        except BaseException:
+            try:
+                await self._shutdown_state_resources()
+            except Exception:
+                pass
+            raise
+
+    async def _run_shutdown(self):
+        """The reverse of startup. Every step runs; the first error is raised at the end."""
+        primary_exc: Exception | None = None
+        for step in (self._shutdown_mounts, lambda: self._run_event_handlers(self._shutdown_handlers), self._exit_lifespan, self._shutdown_state_resources):
+            try:
+                await step()
+            except Exception as exc:
+                if primary_exc is None:
+                    primary_exc = exc
+        if primary_exc is not None:
+            raise primary_exc
+
     async def _invoke_resource_factory(self, fn: Callable[..., Any]):
         try:
             sig = signature(fn)
@@ -999,12 +1225,23 @@ class Cheema:
                     if isinstance(res, Response):
                         raise HTTPError(500,"response_model cannot be used with raw Response objects")
                     res=route.validate_response_fn(res)
+            except BaseException as exc:
+                # Generator dependencies are closed, not thrown into; this lets them see the error.
+                req.scope["cheema.handler_error"] = exc
+                raise
             finally:
                 for cb in reversed(cleanups):
                     await call_callable(cb)
         resp = self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=route.response_class if route is not None else None)
         if route is not None and route.response_headers:
             resp.headers = [*list(resp.headers or []), *route.response_headers]
+        sub = req.scope.get("cheema.response")
+        if sub is not None:
+            # A handler or dependency declared `response: Response` to set headers, cookies or the status.
+            if sub.status is not None and not isinstance(res, Response):
+                resp.status = int(sub.status)
+            if sub.headers:
+                resp.headers = [*list(resp.headers or []), *list(sub.headers)]
         return resp
 
     def _serve_static(self, path: str, req: Optional[Request] = None):
@@ -1073,30 +1310,15 @@ class Cheema:
                 msg_type = msg.get("type")
                 if msg_type == "lifespan.startup":
                     try:
-                        await self._startup_state_resources()
-                        await self._run_event_handlers(self._startup_handlers)
+                        await self._run_startup()
                         await send({"type": "lifespan.startup.complete"})
                     except Exception as exc:
-                        try:
-                            await self._shutdown_state_resources()
-                        except Exception:
-                            pass
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
+                        return  # the server stops after a failed startup; no shutdown follows
                 elif msg_type == "lifespan.shutdown":
                     try:
                         await self._drain_inflight_requests()
-                        primary_exc: Exception | None = None
-                        try:
-                            await self._run_event_handlers(self._shutdown_handlers)
-                        except Exception as exc:
-                            primary_exc = exc
-                        try:
-                            await self._shutdown_state_resources()
-                        except Exception as exc:
-                            if primary_exc is None:
-                                primary_exc = exc
-                        if primary_exc is not None:
-                            raise primary_exc
+                        await self._run_shutdown()
                         await send({"type": "lifespan.shutdown.complete"})
                     except Exception as exc:
                         await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
@@ -1151,9 +1373,11 @@ class Cheema:
         try:
             call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
             await call_callable(route.handler, **call_kwargs)
-        except HTTPError:
+        except HTTPError as exc:
+            ws.scope["cheema.handler_error"] = exc
             await ws.close(1008)
-        except Exception:
+        except Exception as exc:
+            ws.scope["cheema.handler_error"] = exc
             await ws.close(1011)
         finally:
             for cb in reversed(cleanups):
@@ -1165,13 +1389,24 @@ class Cheema:
         host = _scope_host(scope)
         for pattern, app in self._host_mounts:
             if _host_matches(pattern, host):
-                return app, dict(scope)
+                child_scope = dict(scope)
+                handle = self._mount_lifespans.get(id(app))
+                if handle is not None and handle.state:
+                    child_scope["state"] = dict(handle.state)
+                return app, child_scope
         path = scope.get("path", "")
         for prefix, app in self._subapps:
             if path == prefix or path.startswith(prefix + "/"):
                 child_scope = dict(scope)
-                child_scope["path"] = path[len(prefix):] or "/"
-                child_scope["root_path"] = (scope.get("root_path", "") + prefix)
+                root_path = scope.get("root_path", "")
+                if self._mount_full_path.get(id(app)):
+                    child_scope["path"] = root_path + path
+                else:
+                    child_scope["path"] = path[len(prefix):] or "/"
+                child_scope["root_path"] = root_path + prefix
+                handle = self._mount_lifespans.get(id(app))
+                if handle is not None and handle.state:
+                    child_scope["state"] = dict(handle.state)
                 return app, child_scope
         return None
 
@@ -1195,14 +1430,8 @@ def _extract_security(specs: list[ParamSpec]):
             name, scheme = sch
             if isinstance(name, str) and isinstance(scheme, dict):
                 schemes[name] = scheme
-        try:
-            sig = signature(dep)
-        except (TypeError, ValueError):
-            return
-        for p in sig.parameters.values():
-            default = p.default
-            if isinstance(default, Depends):
-                collect_from_call(default.call, default.scopes)
+        for _p, default in iter_dependency_markers(dep):
+            collect_from_call(default.call, default.scopes)
 
     for spec in specs:
         if spec.kind != "dep" or spec.dep is None:
@@ -1270,7 +1499,15 @@ def _alternate_slash_path(path: str):
 def _normalize_dependencies(dependencies: Optional[list[Any]]) -> list[Depends]:
     out: list[Depends] = []
     for dep in dependencies or []:
+        if get_origin(dep) is Annotated:
+            # A reusable alias such as CurrentUser = Annotated[User, Depends(get_user)].
+            marker = next((m for m in reversed(get_args(dep)[1:]) if isinstance(m, Depends)), None)
+            if marker is None:
+                raise TypeError("an Annotated entry in dependencies must contain Depends(...)")
+            dep = marker if marker.call is not None else Depends(get_args(dep)[0], cache=marker.cache, scopes=marker.scopes)
         if isinstance(dep, Depends):
+            if dep.call is None:
+                raise TypeError("Depends() in dependencies needs a callable")
             out.append(dep)
         elif isinstance(dep, DependencyGroup):
             out.extend(list(dep.dependencies))

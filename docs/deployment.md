@@ -20,6 +20,7 @@ python -m cheema run main:app       # same, without the console script
 - Reload is stdlib-only: a supervisor polls file changes and restarts the server process. Tune it with `--reload-dir`, `--reload-include` (default `*.py`), `--reload-exclude` and `--reload-interval` (seconds, default 0.5). If the app fails to start (for example a syntax error), the supervisor waits for the next change and tries again.
 - `--reload` can't be combined with `--workers`.
 - Running uvicorn directly (`uvicorn main:app`) still works the same as before.
+- `cheema openapi main:app > openapi.json` writes the OpenAPI document without starting a server (options: `--app-dir`, `--factory`, `--output`/`-o`, `--indent`; `0` for compact JSON). `cheema --version` prints the installed version.
 
 ## Production startup
 - Use multiple workers based on CPU and latency profile

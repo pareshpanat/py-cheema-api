@@ -8,8 +8,10 @@ import os
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from email.utils import formatdate
+from email.utils import format_datetime, formatdate
 from enum import Enum
+from http.cookies import SimpleCookie
+from time import time as time_module
 from typing import Any, Callable, Iterable, Optional, Tuple, Union
 from uuid import UUID
 
@@ -61,6 +63,91 @@ def to_jsonable(value: Any, *, encoders: Optional[dict[type, Encoder]] = None):
 def dumps_json(data: Any, *, encoders: Optional[dict[type, Encoder]] = None):
     return json.dumps(to_jsonable(data, encoders=encoders), separators=(",", ":"), ensure_ascii=False)
 
+class MutableHeaders(list):
+    """A list of ``(name, value)`` byte pairs that can also be used like a dict of strings.
+
+    ``headers["x-total"] = "3"`` replaces any existing header of that name, ``headers["x-total"]``
+    reads the last one, and ``append()`` adds another, which is how repeated headers such as
+    ``set-cookie`` are kept. Names are case-insensitive.
+    """
+
+    @staticmethod
+    def _key(name: Any) -> bytes:
+        return (name.encode("latin-1") if isinstance(name, str) else bytes(name)).lower()
+
+    @staticmethod
+    def _value(value: Any) -> bytes:
+        return value.encode("latin-1") if isinstance(value, str) else bytes(value)
+
+    def __getitem__(self, key):
+        if isinstance(key, (str, bytes)):
+            k = self._key(key)
+            for name, value in reversed(self):
+                if name.lower() == k:
+                    return value.decode("latin-1")
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def __setitem__(self, key, value):
+        if isinstance(key, (str, bytes)):
+            k = self._key(key)
+            self[:] = [(n, v) for n, v in self if n.lower() != k]
+            super().append((k, self._value(value)))
+            return
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        if isinstance(key, (str, bytes)):
+            k = self._key(key)
+            kept = [(n, v) for n, v in self if n.lower() != k]
+            if len(kept) == len(self):
+                raise KeyError(key)
+            self[:] = kept
+            return
+        super().__delitem__(key)
+
+    def __contains__(self, key):
+        if isinstance(key, (str, bytes)):
+            k = self._key(key)
+            return any(n.lower() == k for n, _v in self)
+        return super().__contains__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def build_set_cookie(key: str, value: str = "", *, max_age: Optional[int] = None, expires: Any = None, path: Optional[str] = "/", domain: Optional[str] = None, secure: bool = False, httponly: bool = False, samesite: Optional[str] = "lax") -> bytes:
+    """Encode one ``Set-Cookie`` header value. ``expires`` takes a datetime, seconds from now, or a preformatted string."""
+    cookie: SimpleCookie = SimpleCookie()
+    cookie[key] = value
+    morsel = cookie[key]
+    if max_age is not None:
+        morsel["max-age"] = int(max_age)
+    if expires is not None:
+        if isinstance(expires, datetime):
+            morsel["expires"] = format_datetime(expires, usegmt=True)
+        elif isinstance(expires, (int, float)):
+            morsel["expires"] = formatdate(time_module() + float(expires), usegmt=True)
+        else:
+            morsel["expires"] = str(expires)
+    if path is not None:
+        morsel["path"] = path
+    if domain is not None:
+        morsel["domain"] = domain
+    if secure:
+        morsel["secure"] = True
+    if httponly:
+        morsel["httponly"] = True
+    if samesite is not None:
+        if samesite.lower() not in ("strict", "lax", "none"):
+            raise ValueError("samesite must be 'strict', 'lax' or 'none'")
+        morsel["samesite"] = samesite.capitalize()
+    return morsel.OutputString().encode("latin-1")
+
+
 class Response:
     status: int = 200
     headers: Optional[Headers] = None
@@ -72,6 +159,28 @@ class Response:
         self.headers = headers
         self.body = body
         self.background = background
+
+    @property
+    def status_code(self) -> int:
+        """Alias of ``status``, matching FastAPI and Starlette."""
+        return self.status
+
+    @status_code.setter
+    def status_code(self, value: int) -> None:
+        self.status = int(value)
+
+    def _header_list(self) -> list:
+        if not isinstance(self.headers, list):
+            self.headers = list(self.headers or [])
+        return self.headers
+
+    def set_cookie(self, key: str, value: str = "", *, max_age: Optional[int] = None, expires: Any = None, path: Optional[str] = "/", domain: Optional[str] = None, secure: bool = False, httponly: bool = False, samesite: Optional[str] = "lax") -> None:
+        """Add a ``Set-Cookie`` header."""
+        self._header_list().append((b"set-cookie", build_set_cookie(key, value, max_age=max_age, expires=expires, path=path, domain=domain, secure=secure, httponly=httponly, samesite=samesite)))
+
+    def delete_cookie(self, key: str, *, path: Optional[str] = "/", domain: Optional[str] = None, secure: bool = False, httponly: bool = False, samesite: Optional[str] = "lax") -> None:
+        """Add a ``Set-Cookie`` header that removes the cookie."""
+        self.set_cookie(key, "", max_age=0, expires="Thu, 01 Jan 1970 00:00:00 GMT", path=path, domain=domain, secure=secure, httponly=httponly, samesite=samesite)
 
     async def _run_background(self):
         if self.background is None:
