@@ -7,7 +7,10 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 - `APIRouter` composition with prefixes/tags via `include_router()`
 - Compiled route plans (signature inspection happens at route registration, not per request)
 - Dependency injection with `Depends()` including nested and yield-based dependencies
-- Parameter source markers: `Query`, `Header`, `Cookie`, `Form`, `File`
+- Parameter source markers: `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, with `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` constraints shown in OpenAPI
+- `Annotated` style for every marker and `Depends`, including reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]`
+- `Cheema(lifespan=...)` async context manager, `response: Response` parameters for headers, cookies and status, and a `status` module of named codes
+- Typed package (`py.typed`), with route options typed on every verb helper
 - Built-in validation with `Model` + `field()` (supports `Annotated`, `Literal`, `Enum`, `datetime`, `UUID`, `Decimal`)
 - Optional Pydantic v2 compatibility (request/response models + OpenAPI schema integration when installed)
 - Multipart/form-data parsing with `UploadFile`
@@ -16,14 +19,14 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 - Response primitives: `RedirectResponse`, `NegotiatedResponse`, cache header helpers, and `EventSourceResponse` for SSE
 - File hardening: `ETag`/`If-None-Match` + byte range (`206`/`416`) support
 - WebSocket route support via `@app.websocket(...)`
-- Sub-app mounting via `app.mount("/prefix", sub_app)` and host routing via `app.mount_host("*.example.com", app)`
+- Sub-app mounting via `app.mount("/prefix", sub_app)` and host routing via `app.mount_host("*.example.com", app)`; mounted FastAPI, NiceGUI and other Starlette-based apps get their lifespan and the paths they expect
 - WebSocket auth helpers (`websocket_token_auth`, `websocket_jwt_auth`) and OpenAPI WS extension docs (`x-cheema-websockets`)
 - Security primitives: `api_key_auth()`, `bearer_auth()`, `jwt_auth()`, OAuth2 password/auth-code/client-credentials helpers with OpenAPI security schemas
 - Session + CSRF protection primitives (`SessionMiddleware`, `CSRFMiddleware`, CSRF helpers)
 - Testing utilities: sync `TestClient` and async `AsyncTestClient` with WebSocket test sessions
 - OpenAPI at `/openapi.json`
 - Swagger UI at `/docs` and ReDoc at `/redoc`
-- Lifespan startup/shutdown handlers
+- Lifespan startup/shutdown handlers, and `Cheema(lifespan=...)`
 - Lifespan state resources with cleanup guarantees (`app.add_state_resource(...)`)
 - App-state dependency helpers (`app.state_dependency(...)`, `app_state_dependency(...)`, `get_app_state(...)`)
 - Custom exception handlers with `@app.exception_handler(...)`
@@ -49,6 +52,42 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 - SPA fallback routing on `mount_static(..., spa_fallback=True)`, serving `index.html` for extensionless client-side routes while still 404ing missing real assets
 
 ## What's New
+
+### Unreleased (planned as the next release)
+
+Closer FastAPI parity:
+
+- `Annotated` parameters and dependencies: `item_id: Annotated[int, Path(ge=1)]`, `q: Annotated[str | None, Query(max_length=50)] = None`, and reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]` (also accepted in `dependencies=[...]`). `Annotated[Pager, Depends()]` uses the class itself.
+- `Cheema(lifespan=...)`: an `@asynccontextmanager` (or a generator) run at startup and shutdown. It may yield a dict that becomes `app.state` values. `on_event()` and `add_state_resource()` keep working; the order is state resources, lifespan, startup handlers, mounted apps.
+- `Path()` marker, and `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` on `Query`, `Path`, `Header`, `Cookie`, `Form` and `Host`. They return `422` when broken and show in the OpenAPI schema. Routes without constraints are as fast as before.
+- `response: Response` parameters (in handlers and dependencies) to set headers, cookies (`set_cookie`, `delete_cookie`) and the status code. `Response.status_code` is an alias of `status`.
+- `from cheema import status`: `status.HTTP_201_CREATED`, `status.WS_1008_POLICY_VIOLATION` and the rest.
+- `py.typed` ships with the package, and `get`/`post`/`patch`/`head`/`options`/... list their route options for type checkers and editors.
+- App metadata in `Cheema(...)`: `description`, `summary`, `terms_of_service`, `contact`, `license_info`, `openapi_tags`, `servers`. `app.openapi()` is public, and `app.openapi_schema` overrides the served document.
+- `cheema openapi main:app > openapi.json` and `cheema --version`.
+
+Fixes:
+
+- Mounted apps: Cheema apps and Starlette-based apps (FastAPI, NiceGUI, ...) mounted with `app.mount()` now get startup and shutdown, and Starlette-based apps get the full path plus `root_path`, so their links, assets and `url_for` work. Options: `mount(..., lifespan=None, full_path=None)`.
+- `OpenTelemetryTracingHook` continues the caller's trace from the incoming `traceparent` header (server span), instead of starting a new trace for every request.
+- `MemoryCache` evicts the least recently used entry, removes expired entries without scanning the whole cache, runs a `get_or_set` factory only once per key under concurrent requests, and has `sweep()`, `sweep_interval=` and `stats()`.
+- The SQLAlchemy session dependency commits, rolls back and closes in a worker thread instead of blocking the event loop, rolls back (and no longer commits) when the handler raises, and always closes the session even if the commit fails.
+- `list[str] | None` (`Optional[list[...]]`) query, header and form parameters now collect every value instead of only the first.
+- After a failed startup the app returns from the lifespan scope, as the ASGI spec asks.
+
+#### Upgrading
+
+Nothing changes for apps that don't use the features below.
+
+| Case | Before | Now | What you may need to change |
+|---|---|---|---|
+| A Cheema or Starlette-based app mounted with `app.mount()` / `mount_host()` | its startup and shutdown never ran | they run with the parent's | Remove any code that started the mounted app by hand, or pass `lifespan=False` |
+| A Starlette-based app mounted with `app.mount()` | `scope["path"]` had the prefix removed | `scope["path"]` keeps the prefix and `root_path` names it, as Starlette expects | Pass `full_path=False` to keep the old paths |
+| `MemoryCache` (or `ResponseCacheMiddleware`) is full | evicted the entry closest to expiring | evicts expired entries, then the least recently used | Nothing, unless you relied on the old order |
+| SQLAlchemy session dependency with `commit_on_exit=True`, handler raises | committed, then closed | rolls back, then closes | Nothing; commit explicitly if you meant to keep the writes |
+| `q: list[str] \| None = Query(default=None)` | got only the first value, as a string | gets a list of every value | Remove code that worked around it |
+
+The versioning policy in `API_COMPATIBILITY.md` asks for a minor version (1.1.0) when features are added; the version number has not been chosen yet.
 
 ### v1.0.4
 - Fix: `from __future__ import annotations` (and quoted annotations) now works in modules that define routes, dependencies or request models. Before, body models returned `422`, and `int`/`bool`/`float` query and dependency parameters arrived as strings.

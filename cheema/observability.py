@@ -510,16 +510,51 @@ class TracingMiddleware:
 
 
 class OpenTelemetryTracingHook:
-    def __init__(self, tracer: Any = None, *, name: str = "cheema.request"):
+    """Tracing hook that opens an OpenTelemetry server span for each request.
+
+    The span continues the caller's trace: incoming ``traceparent``/``tracestate`` (and
+    any other headers your configured propagator reads, such as ``baggage``) are
+    extracted with OpenTelemetry's global propagator, or with ``propagator`` if given
+    (an object with ``extract(carrier)`` or a plain callable). Pass ``propagator=False``
+    to always start a new trace.
+    """
+
+    def __init__(self, tracer: Any = None, *, name: str = "cheema.request", propagator: Any = None):
         if tracer is None:
             from opentelemetry import trace as otel_trace
 
             tracer = otel_trace.get_tracer("py-cheema-api")
         self.tracer = tracer
         self.name = name
+        self._extract: Optional[Callable[[dict[str, str]], Any]] = None
+        if propagator is None:
+            try:
+                from opentelemetry import propagate
+            except ImportError:
+                pass
+            else:
+                self._extract = propagate.extract
+        elif propagator is not False:
+            self._extract = propagator.extract if hasattr(propagator, "extract") else propagator
+        try:
+            from opentelemetry.trace import SpanKind
+        except ImportError:
+            self._kind: Any = None
+        else:
+            self._kind = SpanKind.SERVER
 
     def on_request_start(self, scope: dict, attributes: dict[str, Any]):
-        cm = self.tracer.start_as_current_span(self.name)
+        kwargs: dict[str, Any] = {}
+        if self._extract is not None:
+            kwargs["context"] = self._extract(_header_map(scope.get("headers")))
+        if self._kind is not None:
+            kwargs["kind"] = self._kind
+        try:
+            cm = self.tracer.start_as_current_span(self.name, **kwargs)
+        except TypeError:
+            if not kwargs:
+                raise
+            cm = self.tracer.start_as_current_span(self.name)  # a tracer that takes only a name
         span = cm.__enter__()
         for key, value in attributes.items():
             if value is not None:

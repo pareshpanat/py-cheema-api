@@ -95,5 +95,7 @@
   "ws_close_reason",
   "Jinja2Templates",
   "NoMatchFound",
-  "ProblemDetailsResponse"
+  "ProblemDetailsResponse",
+  "Path",
+  "status"
 ]

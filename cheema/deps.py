@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import dataclasses
 import inspect
+import re
 import types
 import warnings
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Union, get_args, get_origin
+from typing import Annotated, Any, Callable, Dict, Optional, Union, get_args, get_origin
 
-from .annotations import class_annotations, is_unresolved, resolved_signature, signature
+from .annotations import class_annotations, is_unresolved, resolved_signature
 from .errors import HTTPError
 from .request import Request, UploadFile, WebSocket
+from .response import MutableHeaders, Response
 from .utils import call_callable, run_sync
 
 
@@ -22,7 +25,12 @@ def _param_error(source: str, name: str, msg: str, typ: str, ctx: Optional[dict[
 
 @dataclass(frozen=True, slots=True)
 class Depends:
-    call: Callable[..., Any]
+    """Declare a dependency.
+
+    ``call`` may be left out when the dependency is a class used as the parameter's
+    type, e.g. ``db: Annotated[Database, Depends()]`` or ``db: Database = Depends()``.
+    """
+    call: Optional[Callable[..., Any]] = None
     cache: bool = True
     scopes: Optional[list[str]] = None
 
@@ -66,30 +74,45 @@ class Param:
     examples: Optional[dict[str, Any]] = None
     deprecated: bool = False
     schema: Optional[dict[str, Any]] = None
+    gt: Optional[float] = None
+    ge: Optional[float] = None
+    lt: Optional[float] = None
+    le: Optional[float] = None
+    min_length: Optional[int] = None
+    max_length: Optional[int] = None
+    pattern: Optional[str] = None
+
+    @property
+    def has_constraints(self) -> bool:
+        return any(v is not None for v in (self.gt, self.ge, self.lt, self.le, self.min_length, self.max_length, self.pattern))
 
 def _resolve_required(required: Optional[bool], default: Any):
     return (default is _UNSET) if required is None else required
 
-def Query(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None):
-    return Param(source="query", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema)
+def Query(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    return Param(source="query", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
 
-def Header(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None):
-    return Param(source="header", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema)
+def Path(*, alias: Optional[str] = None, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    """A path parameter, e.g. ``item_id: Annotated[int, Path(ge=1)]``. Path parameters are always required."""
+    return Param(source="path", alias=alias, required=True, default=None, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
 
-def Cookie(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None):
-    return Param(source="cookie", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema)
+def Header(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    return Param(source="header", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
 
-def Form(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None):
-    return Param(source="form", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema)
+def Cookie(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    return Param(source="cookie", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
+
+def Form(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    return Param(source="form", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
 
 def File(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None):
     return Param(source="file", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema)
 
-def Host(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None):
-    return Param(source="host", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema)
+def Host(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, deprecated: bool = False, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    return Param(source="host", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, description=description, example=example, examples=examples, deprecated=deprecated, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
 
-def Body(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, media_type: Optional[str] = None, embed: Optional[bool] = None, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, schema: Optional[dict[str, Any]] = None):
-    return Param(source="body", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, media_type=media_type, embed=embed, description=description, example=example, examples=examples, schema=schema)
+def Body(*, alias: Optional[str] = None, required: Optional[bool] = None, default: Any = _UNSET, media_type: Optional[str] = None, embed: Optional[bool] = None, description: Optional[str] = None, example: Any = None, examples: Optional[dict[str, Any]] = None, schema: Optional[dict[str, Any]] = None, gt: Optional[float] = None, ge: Optional[float] = None, lt: Optional[float] = None, le: Optional[float] = None, min_length: Optional[int] = None, max_length: Optional[int] = None, pattern: Optional[str] = None):
+    return Param(source="body", alias=alias, required=_resolve_required(required, default), default=None if default is _UNSET else default, media_type=media_type, embed=embed, description=description, example=example, examples=examples, schema=schema, gt=gt, ge=ge, lt=lt, le=le, min_length=min_length, max_length=max_length, pattern=pattern)
 
 @dataclass(slots=True)
 class ParamSpec:
@@ -99,6 +122,7 @@ class ParamSpec:
     default: Any
     dep: Optional[Depends]=None
     param: Optional[Param]=None
+    check: Optional[Callable[[Any], None]]=None
 
 def unwrap_optional(tp):
     o=get_origin(tp)
@@ -108,14 +132,132 @@ def unwrap_optional(tp):
     return tp
 
 def _is_list_annotation(ann: Any):
-    return get_origin(ann) is list
+    return get_origin(unwrap_optional(ann)) is list
 
 def _list_inner_type(ann: Any):
-    args = get_args(ann)
+    args = get_args(unwrap_optional(ann))
     return args[0] if args else str
 
 def _as_header_key(name: str):
     return name.lower().replace("_", "-")
+
+def _strip_annotated(tp: Any) -> Any:
+    return get_args(tp)[0] if get_origin(tp) is Annotated else tp
+
+def _dependency_target(annotation: Any) -> Any:
+    """The class that ``Depends()`` without a callable stands for."""
+    target = unwrap_optional(_strip_annotated(annotation))
+    if target is inspect._empty or not callable(target):
+        raise TypeError("Depends() without a callable needs a class as the parameter type")
+    return target
+
+def normalize_parameter(annotation: Any, default: Any) -> tuple[Any, Any]:
+    """Move a ``Query()``/``Depends()``-style marker out of ``Annotated[...]`` metadata.
+
+    ``x: Annotated[int, Query(ge=1)] = 5`` becomes ``(int, Query(ge=1, default=5))``, so the
+    rest of the planner only has to handle the older ``x: int = Query(...)`` style. Done
+    once per route at registration (and cached for dependencies), never per request.
+    """
+    if get_origin(annotation) is Annotated:
+        args = get_args(annotation)
+        base, meta = args[0], args[1:]
+        marker = next((m for m in reversed(meta) if isinstance(m, (Param, Depends))), None)
+        if marker is not None:
+            rest = tuple(m for m in meta if m is not marker)
+            if isinstance(marker, Param) and marker.source != "body":
+                annotation = base  # scalar sources cast from strings; constraints live on the marker
+            else:
+                annotation = Annotated[(base, *rest)] if rest else base
+            if not isinstance(default, (Param, Depends)):
+                if isinstance(marker, Param) and default is not inspect._empty:
+                    marker = dataclasses.replace(marker, required=False, default=default)
+                default = marker
+    if isinstance(default, Depends) and default.call is None:
+        default = dataclasses.replace(default, call=_dependency_target(annotation))
+    return annotation, default
+
+def iter_dependency_markers(fn: Any):
+    """Yield the ``Depends`` declared by the parameters of ``fn``, in either style."""
+    try:
+        params = resolved_signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return
+    for p in params:
+        try:
+            _ann, default = normalize_parameter(p.annotation, p.default)
+        except TypeError:
+            continue
+        if isinstance(default, Depends):
+            yield p, default
+
+def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], None]]:
+    """Build the check for ``gt``/``ge``/``lt``/``le``/``min_length``/``max_length``/``pattern``.
+
+    Returns ``None`` when the marker declares no constraints, so unconstrained parameters
+    cost nothing per request. Length limits apply to a list itself; number limits and the
+    pattern apply to each item.
+    """
+    if not param.has_constraints:
+        return None
+    source = "header" if param.source == "host" else param.source
+    alias = "host" if param.source == "host" else (param.alias or name)
+    gt, ge, lt, le = param.gt, param.ge, param.lt, param.le
+    min_length, max_length = param.min_length, param.max_length
+    regex = re.compile(param.pattern) if param.pattern is not None else None
+
+    def check_length(value: Any):
+        n = len(value)
+        if min_length is not None and n < min_length:
+            _param_error(source, alias, "Too short", "value_error.min_length", {"min_length": min_length}, input_value=value)
+        if max_length is not None and n > max_length:
+            _param_error(source, alias, "Too long", "value_error.max_length", {"max_length": max_length}, input_value=value)
+
+    def check_item(value: Any):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if gt is not None and not value > gt:
+                _param_error(source, alias, "Value too small", "value_error.number.not_gt", {"gt": gt}, input_value=value)
+            if ge is not None and not value >= ge:
+                _param_error(source, alias, "Value too small", "value_error.number.not_ge", {"ge": ge}, input_value=value)
+            if lt is not None and not value < lt:
+                _param_error(source, alias, "Value too large", "value_error.number.not_lt", {"lt": lt}, input_value=value)
+            if le is not None and not value <= le:
+                _param_error(source, alias, "Value too large", "value_error.number.not_le", {"le": le}, input_value=value)
+        elif isinstance(value, str):
+            if regex is not None and regex.search(value) is None:
+                _param_error(source, alias, "String does not match pattern", "value_error.string.pattern", {"pattern": regex.pattern}, input_value=value)
+
+    def check(value: Any):
+        if isinstance(value, (list, tuple)):
+            check_length(value)
+            for item in value:
+                check_item(item)
+            return
+        if isinstance(value, (str, bytes)):
+            check_length(value)
+        check_item(value)
+
+    return check
+
+def _plan_parameter(name: str, annotation: Any, default: Any, *, request_types: tuple[Any, ...]) -> ParamSpec:
+    if annotation in request_types or (isinstance(annotation, str) and annotation in {t.__name__ for t in request_types}):
+        return ParamSpec(name, "request", annotation, default)
+    annotation, default = normalize_parameter(annotation, default)
+    if annotation is Response:
+        return ParamSpec(name, "response", annotation, default)
+    if isinstance(default, Depends):
+        return ParamSpec(name, "dep", annotation, default, default)
+    if isinstance(default, Param):
+        return ParamSpec(name, "param", annotation, default, param=default, check=compile_constraints(default, name))
+    return ParamSpec(name, "auto", annotation, default)
+
+def get_sub_response(req: Any) -> Response:
+    """The ``Response`` injected into handlers and dependencies that declare ``response: Response``."""
+    scope = req.scope
+    sub = scope.get("cheema.response")
+    if sub is None:
+        sub = Response(status=None, headers=MutableHeaders())  # type: ignore[arg-type]
+        scope["cheema.response"] = sub
+    return sub
 
 def prepare_annotations(localns, *, calls=(), types_=()):
     """Resolve annotations while the registering scope's local names are known.
@@ -150,10 +292,14 @@ def prepare_annotations(localns, *, calls=(), types_=()):
         except (TypeError, ValueError):
             return
         for p in params:
-            if isinstance(p.default, Depends):
-                walk_call(p.default.call)
+            try:
+                ann, default = normalize_parameter(p.annotation, p.default)
+            except TypeError:
+                continue
+            if isinstance(default, Depends):
+                walk_call(default.call)
             else:
-                walk_type(p.annotation)
+                walk_type(ann)
 
     for fn in calls:
         walk_call(fn)
@@ -172,20 +318,7 @@ def warn_unresolved(handler: Callable, specs):
 
 def compile_route_plan(handler: Callable, *, request_type):
     sig = resolved_signature(handler)
-    specs = []
-    for name, p in sig.parameters.items():
-        ann = p.annotation
-        default = p.default
-        if ann is request_type or ann == request_type.__name__:
-            specs.append(ParamSpec(name,"request",ann,default))
-            continue
-        if isinstance(default, Depends):
-            specs.append(ParamSpec(name,"dep",ann,default,default))
-            continue
-        if isinstance(default, Param):
-            specs.append(ParamSpec(name, "param", ann, default, param=default))
-            continue
-        specs.append(ParamSpec(name,"auto",ann,default))
+    specs = [_plan_parameter(name, p.annotation, p.default, request_types=(request_type,)) for name, p in sig.parameters.items()]
     return specs, sig
 
 def _cast_single(raw: str, ann):
@@ -326,6 +459,25 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
         return body
     raise HTTPError(500, "Unsupported parameter source", {"source": source})
 
+_CALL_PLANS: dict[Any, list[ParamSpec]] = {}
+_CALL_PLANS_LIMIT = 4096
+
+def callable_plan(fn: Callable[..., Any]) -> list[ParamSpec]:
+    """The parameter plan of a dependency, built once and cached like route plans."""
+    try:
+        return _CALL_PLANS[fn]
+    except KeyError:
+        cacheable = True
+    except TypeError:  # unhashable callable
+        cacheable = False
+    sig = resolved_signature(fn)
+    plan = [_plan_parameter(name, p.annotation, p.default, request_types=(Request, WebSocket)) for name, p in sig.parameters.items()]
+    if cacheable and not any(is_unresolved(p.annotation) for p in sig.parameters.values()):
+        if len(_CALL_PLANS) >= _CALL_PLANS_LIMIT:
+            _CALL_PLANS.clear()
+        _CALL_PLANS[fn] = plan
+    return plan
+
 async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], dep_cache:Dict[Callable,Any], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     out={}
     query_multi=req.query_params_multi
@@ -354,22 +506,30 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
         if s.kind=="dep":
             out[s.name] = await resolve_dep_call(s.dep)
             continue
-        out[s.name] = await _read_param_value(s, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=validate_body_fn, body_param_name=body_param_name, body_param_names=body_param_names, body_cache_ref=body_cache_ref)
+        if s.kind=="response":
+            out[s.name] = get_sub_response(req)
+            continue
+        value = await _read_param_value(s, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=validate_body_fn, body_param_name=body_param_name, body_param_names=body_param_names, body_cache_ref=body_cache_ref)
+        if s.check is not None and value is not None:
+            s.check(value)
+        out[s.name] = value
     return out, cleanups
 
 async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path: Dict[str, str], receive, path_param_names: set[str], dep_cache: Dict[Callable, Any], cleanups: list[Callable[[], Any]], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     overrides = dependency_overrides or {}
     fn = overrides.get(fn, fn)
-    sig = resolved_signature(fn)
     kwargs: dict[str, Any] = {}
     body_cache_ref = {"value": None}
-    for name, p in sig.parameters.items():
-        ann = p.annotation
-        default = p.default
-        if ann in (Request, WebSocket) or ann in ("Request", "WebSocket"):
+    for spec in callable_plan(fn):
+        name = spec.name
+        if spec.kind == "request":
             kwargs[name] = req
             continue
-        if isinstance(default, Depends):
+        if spec.kind == "response":
+            kwargs[name] = get_sub_response(req)
+            continue
+        if spec.kind == "dep":
+            default = spec.dep
             dep_fn = overrides.get(default.call, default.call)
             if default.cache and dep_fn in dep_cache:
                 kwargs[name] = dep_cache[dep_fn]
@@ -380,8 +540,10 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
                 dep_cache[dep_fn] = dep_val
             kwargs[name] = dep_val
             continue
-        spec = ParamSpec(name=name, kind="param" if isinstance(default, Param) else "auto", annotation=ann, default=default, param=default if isinstance(default, Param) else None)
-        kwargs[name] = await _read_param_value(spec, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, body_cache_ref=body_cache_ref)
+        value = await _read_param_value(spec, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, body_cache_ref=body_cache_ref)
+        if spec.check is not None and value is not None:
+            spec.check(value)
+        kwargs[name] = value
 
     result = await call_callable(fn, **kwargs)
     if inspect.isasyncgen(result):
@@ -433,7 +595,7 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
             return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "cycle": True, "deps": []}
         seen.add(fn)
         try:
-            sig = signature(fn)
+            sig = resolved_signature(fn)
             params = sig.parameters
         except (TypeError, ValueError):
             params = {}
@@ -444,7 +606,10 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
             "params": [],
         }
         for p in params.values():
-            default = p.default
+            try:
+                _ann, default = normalize_parameter(p.annotation, p.default)
+            except TypeError:
+                default = p.default
             if isinstance(default, Depends):
                 child = walk(default.call, depth + 1)
                 child["scopes"] = list(default.scopes or [])

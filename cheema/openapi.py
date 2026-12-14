@@ -118,6 +118,8 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 schema = _schema_for_param(ann, components, seen)
                 if p.kind == "param" and p.param is not None and p.param.schema:
                     schema = dict(p.param.schema)
+                elif p.kind == "param" and p.param is not None:
+                    schema = _apply_param_constraints(schema, p.param)
                 if kind == "file":
                     has_files = True
                 form_props[param_name] = schema
@@ -144,6 +146,8 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             schema = model_ref_any(ann)
             if p.kind == "param" and p.param is not None and p.param.schema:
                 schema = dict(p.param.schema)
+            elif p.kind == "param" and p.param is not None:
+                schema = _apply_param_constraints(schema, p.param)
             in_kind = "header" if kind == "host" else kind
             pname = "host" if kind == "host" else param_name
             param_obj = {"name": pname, "in": in_kind, "required": (kind == "path") or (p.default is inspect._empty), "schema": schema}
@@ -302,6 +306,45 @@ def _schema_for_param_impl(tp: Any, components: dict[str, Any], seen: set[type])
 
 def _schema_for_param(tp: Any, components: dict[str, Any], seen: set[type]):
     return _schema_for_param_impl(tp, components, seen)
+
+
+_NUMBER_KEYS = (("gt", "exclusiveMinimum"), ("ge", "minimum"), ("lt", "exclusiveMaximum"), ("le", "maximum"))
+
+
+def _apply_param_constraints(schema: dict[str, Any], param: Param) -> dict[str, Any]:
+    """Show a marker's gt/ge/lt/le/min_length/max_length/pattern in the parameter schema.
+
+    Bounds use the same keywords as model fields (``exclusiveMinimum: <value>``).
+    For a list parameter the length applies to the list and the rest to each item.
+    """
+    if not param.has_constraints or "$ref" in schema:
+        return schema
+    if isinstance(schema.get("oneOf"), list):
+        variants = [_apply_param_constraints(v, param) if isinstance(v, dict) else v for v in schema["oneOf"]]
+        if len(variants) == 1:
+            return variants[0]
+        return {**schema, "oneOf": variants}
+    out = dict(schema)
+    target = out
+    if out.get("type") == "array" and isinstance(out.get("items"), dict):
+        target = dict(out["items"])
+        out["items"] = target
+        if param.min_length is not None:
+            out["minItems"] = param.min_length
+        if param.max_length is not None:
+            out["maxItems"] = param.max_length
+    else:
+        if param.min_length is not None:
+            out["minLength"] = param.min_length
+        if param.max_length is not None:
+            out["maxLength"] = param.max_length
+    for attr, key in _NUMBER_KEYS:
+        value = getattr(param, attr)
+        if value is not None:
+            target[key] = value
+    if param.pattern is not None:
+        target["pattern"] = param.pattern
+    return out
 
 
 def _apply_route_examples(operation: dict[str, Any], examples: dict[str, Any] | None, request_media_type: str | None):

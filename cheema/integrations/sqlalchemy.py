@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+import asyncio
+import inspect
+from typing import Any, Callable, Optional
 
 from ..deps import Depends
 from ..request import Request
@@ -12,25 +14,72 @@ def create_sqlalchemy_engine(url: str, **kwargs):
     return create_engine(url, **kwargs)
 
 
-def make_sqlalchemy_session_dependency(*, session_factory_key: str = "db_session_factory", commit_on_exit: bool = False):
+def _runs_in_any_thread(session: Any) -> bool:
+    """False when the session's engine keeps one connection per thread (SQLite ``:memory:``)."""
+    get_bind = getattr(session, "get_bind", None)
+    if not callable(get_bind):
+        return True
+    try:
+        bind = get_bind()
+    except Exception:
+        return True
+    pool = getattr(getattr(bind, "engine", bind), "pool", None)
+    return type(pool).__name__ != "SingletonThreadPool"
+
+
+async def _call(session: Any, method: str, offload: bool):
+    fn = getattr(session, method, None)
+    if fn is None:
+        return
+    if inspect.iscoroutinefunction(fn):
+        await fn()
+    elif offload:
+        await asyncio.to_thread(fn)
+    else:
+        result = fn()
+        if inspect.isawaitable(result):
+            await result
+
+
+def make_sqlalchemy_session_dependency(*, session_factory_key: str = "db_session_factory", commit_on_exit: bool = False, offload: Optional[bool] = None):
+    """Dependency that yields a session from ``app.state.<session_factory_key>``.
+
+    On the way out it rolls back after an error, commits when ``commit_on_exit`` is set
+    (rolling back if the commit fails), and always closes the session. Those blocking
+    calls run in a worker thread so they don't stall the event loop; ``offload=False``
+    keeps them on the loop thread. By default they stay on the loop thread only for an
+    engine that keeps one connection per thread, such as SQLite ``:memory:``. Async
+    sessions are awaited directly.
+    """
+
     async def _dep(req: Request):
         factory = req.app.state.get(session_factory_key)
         if factory is None:
             raise RuntimeError(f"Missing app.state.{session_factory_key}")
         session = factory()
+        use_thread = _runs_in_any_thread(session) if offload is None else offload
         failed = False
         try:
             yield session
         except Exception:
             failed = True
-            if hasattr(session, "rollback"):
-                session.rollback()
+            await _call(session, "rollback", use_thread)
             raise
         finally:
-            if commit_on_exit and not failed and hasattr(session, "commit"):
-                session.commit()
-            if hasattr(session, "close"):
-                session.close()
+            # Cheema finishes the dependency with aclose(), so a normal exit and a handler
+            # error both arrive here; the handler's error is recorded in the request scope.
+            if not failed and req.scope.get("cheema.handler_error") is not None:
+                failed = True
+                await _call(session, "rollback", use_thread)
+            try:
+                if commit_on_exit and not failed:
+                    try:
+                        await _call(session, "commit", use_thread)
+                    except Exception:
+                        await _call(session, "rollback", use_thread)
+                        raise
+            finally:
+                await _call(session, "close", use_thread)
 
     return Depends(_dep)
 

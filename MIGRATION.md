@@ -67,7 +67,13 @@ table by skipping. uvicorn *is* the intended production path here.
 | Route decorators (`@app.get`, etc.) | ✅ | ✅ | Direct match |
 | Path params with type coercion | ✅ | ✅ | Direct match |
 | Query params, incl. `Query(default=...)` | ✅ | ✅ | Direct match |
+| `Annotated[int, Query(ge=1)]` style, `Annotated[User, Depends(...)]` aliases | ✅ | ✅ | Direct match, including `Depends()` with no callable |
+| `Path()`, `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` | ✅ | ✅ | Shown in OpenAPI; error body uses py-cheema-api's shape |
 | `Depends()` incl. nested/yield deps | ✅ | ✅ | Direct match |
+| `FastAPI(lifespan=...)` | ✅ | ✅ | `Cheema(lifespan=...)`; a yielded dict becomes `app.state` values (FastAPI puts it on `request.state`) |
+| `response: Response` to set headers, cookies, status | ✅ | ✅ | Direct match |
+| `from fastapi import status` | ✅ | ✅ | `from cheema import status` |
+| App metadata (`description`, `contact`, `license_info`, `openapi_tags`, `servers`) and `app.openapi()` | ✅ | ✅ | Direct match; `summary` is published as `info.x-summary` (OpenAPI 3.0.3) |
 | Pydantic v2 models | ✅ | ✅ (optional extra) | Native `Model`/`field()` if you drop the dependency |
 | `APIRouter` + `include_router()` | ✅ | ✅ | Same prefix/tag semantics |
 | Background tasks | ✅ | ✅ | `BackgroundTask` |
@@ -76,11 +82,12 @@ table by skipping. uvicorn *is* the intended production path here.
 | WebSockets | ✅ | ✅ | `@app.websocket(...)` — production-ready, not "in progress" |
 | Multipart/form/file upload | ✅ | ✅ | Includes spooling + per-field limits FastAPI doesn't have by default |
 | Session + CSRF | Manual/3rd-party | ✅ built-in | `SessionMiddleware`, `CSRFMiddleware` |
-| Sub-app mounting + host routing | ✅ | ✅ | `app.mount()`, `app.mount_host()` |
+| Sub-app mounting + host routing | ✅ | ✅ | `app.mount()`, `app.mount_host()`; mounted FastAPI/NiceGUI apps get their lifespan and full paths |
 | OpenAPI + Swagger UI + ReDoc | ✅ | ✅ | Same `/docs`, `/redoc`, `/openapi.json` |
 | Background job queue | 3rd-party (Celery, etc.) | ✅ built-in | `InMemoryJobQueue` + Celery/RQ/Redis adapters |
 | `TestClient` (`json=`, path query strings) | ✅ | ✅ | Both accepted directly, matching FastAPI's `TestClient`/httpx usage |
 | `fastapi dev` / `fastapi run` | ✅ | ✅ | `cheema dev` / `cheema run`; stdlib file-polling reload, needs `[server]` extra for uvicorn |
+| Export the OpenAPI document from the command line | 3rd-party | ✅ | `cheema openapi main:app > openapi.json` |
 | `url_for()` / `url_path_for()` | ✅ | ✅ | On `app` and `request`; static mounts with `name=`, sub-apps as `"mount:route"` |
 | `Jinja2Templates` | ✅ | ✅ (optional extra) | `pip install "py-cheema-api[templates]"`; `TemplateResponse(request, name, context)` and `url_for` in templates |
 | RFC 9457 problem details errors | 3rd-party | ✅ opt-in | `Cheema(problem_details=True)`; default error shape unchanged |
@@ -102,6 +109,14 @@ from cheema import Header
 def read_headers(authorization: str = Header(default="missing")):
     return {"authorization": authorization}
 ```
+
+**Constraint errors.** `Query(ge=1)`, `Path(max_length=8)` and the other
+constraints reject bad values with `422`, as in FastAPI, but the error types
+follow py-cheema-api's names (`value_error.number.not_ge`,
+`value_error.max_length`, `value_error.string.pattern`, ...).
+
+**Lifespan state.** A dict yielded from `lifespan` is set on `app.state`, so
+read it as `request.app.state.pool`, not `request.state.pool`.
 
 **Validation error shape.** If you use the native `Model`/`field()` path
 instead of Pydantic, error responses follow py-cheema-api's own schema, not
