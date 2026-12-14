@@ -53,7 +53,7 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 
 ## What's New
 
-### Unreleased (planned as the next release)
+### v1.0.5
 
 Closer FastAPI parity:
 
@@ -75,19 +75,17 @@ Fixes:
 - `list[str] | None` (`Optional[list[...]]`) query, header and form parameters now collect every value instead of only the first.
 - After a failed startup the app returns from the lifespan scope, as the ASGI spec asks.
 
-#### Upgrading
+#### Upgrading from 1.0.4 or earlier
 
 Nothing changes for apps that don't use the features below.
 
-| Case | Before | Now | What you may need to change |
+| Case | Before | 1.0.5 | What you may need to change |
 |---|---|---|---|
 | A Cheema or Starlette-based app mounted with `app.mount()` / `mount_host()` | its startup and shutdown never ran | they run with the parent's | Remove any code that started the mounted app by hand, or pass `lifespan=False` |
 | A Starlette-based app mounted with `app.mount()` | `scope["path"]` had the prefix removed | `scope["path"]` keeps the prefix and `root_path` names it, as Starlette expects | Pass `full_path=False` to keep the old paths |
 | `MemoryCache` (or `ResponseCacheMiddleware`) is full | evicted the entry closest to expiring | evicts expired entries, then the least recently used | Nothing, unless you relied on the old order |
 | SQLAlchemy session dependency with `commit_on_exit=True`, handler raises | committed, then closed | rolls back, then closes | Nothing; commit explicitly if you meant to keep the writes |
 | `q: list[str] \| None = Query(default=None)` | got only the first value, as a string | gets a list of every value | Remove code that worked around it |
-
-The versioning policy in `API_COMPATIBILITY.md` asks for a minor version (1.1.0) when features are added; the version number has not been chosen yet.
 
 ### v1.0.4
 - Fix: `from __future__ import annotations` (and quoted annotations) now works in modules that define routes, dependencies or request models. Before, body models returned `422`, and `int`/`bool`/`float` query and dependency parameters arrived as strings.
@@ -165,7 +163,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.0.4
+- Current status: v1.0.5
 
 ## Install
 
