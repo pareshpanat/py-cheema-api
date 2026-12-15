@@ -749,6 +749,12 @@ Guide: [Databases](databases.md).
 - `Database`: protocol for your own backends. `cheema.databases` also has `BaseDatabase`, `DatabaseStats` and `check_database(db, timeout=2.0)`.
 - Loggers: `cheema.db` (slow queries with `event="db.slow_query"`, failed pings); `cheema.events` gets `db.connected` at startup.
 
+### Actuator
+- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator")`: Spring Boot Actuator-style endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `status` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env` and `threaddump` are never public. See [Actuator](actuator.md).
+- `app.availability` -> `{"liveness": "CORRECT" | "BROKEN", "readiness": "ACCEPTING_TRAFFIC" | "REFUSING_TRAFFIC"}`; `app.set_availability(*, liveness=None, readiness=None)`. Readiness turns to `REFUSING_TRAFFIC` when shutdown begins.
+- `app.startup_info` -> `{"started_at", "ready_at", "startup_seconds", "steps": [{"step", "seconds"}]}`.
+- `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
+
 ## 9. Testing Helpers
 
 ### `TestClient`

@@ -85,6 +85,7 @@ table by skipping. uvicorn *is* the intended production path here.
 | Sub-app mounting + host routing | ✅ | ✅ | `app.mount()`, `app.mount_host()`; mounted FastAPI/NiceGUI apps get their lifespan and full paths; `auth=` gates a mounted app |
 | OpenAPI + Swagger UI + ReDoc | ✅ | ✅ | Same `/docs`, `/redoc`, `/openapi.json` |
 | Background job queue | 3rd-party (Celery, etc.) | ✅ built-in | `InMemoryJobQueue` + Celery/RQ/Redis adapters |
+| Actuator-style ops endpoints | 3rd-party | ✅ built-in | `app.add_actuator()`: health groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup, admin port |
 | `TestClient` (`json=`, path query strings) | ✅ | ✅ | Both accepted directly, matching FastAPI's `TestClient`/httpx usage |
 | `fastapi dev` / `fastapi run` | ✅ | ✅ | `cheema dev` / `cheema run`; stdlib file-polling reload, needs `[server]` extra for uvicorn |
 | Export the OpenAPI document from the command line | 3rd-party | ✅ | `cheema openapi main:app > openapi.json` |

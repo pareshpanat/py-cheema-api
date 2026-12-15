@@ -1,0 +1,711 @@
+"""Ops endpoints in the manner of Spring Boot Actuator: ``app.add_actuator()``.
+
+Everything here uses the standard library only. The endpoints reuse what the app already
+knows (databases, job queues, brokers, the status payload, ``PrometheusMiddleware``) and add
+what it didn't report: build and runtime info, log levels that can be changed while the app
+runs, the environment with secrets masked, a thread and task dump, the route list and how
+long startup took.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import inspect
+import logging
+import os
+import platform
+import re
+import shutil
+import sys
+import threading
+import time
+import traceback
+from typing import Any, Callable, Iterable, Optional
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+from .deps import Body
+from .errors import HTTPError
+from .request import Request
+from .response import JSONResponse, Response
+from .utils import call_callable
+
+ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "status")
+NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump"})
+LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
+_LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
+_SECRET_KEY = re.compile(r"(secret|passw|pwd|token|key|credential|auth|private|signature|cookie|session|dsn|salt)", re.I)
+MASK = "******"
+_NO_STORE = [(b"cache-control", b"no-store")]
+
+
+def _json(data: Any, status: int = 200) -> JSONResponse:
+    return JSONResponse(data, status=status, headers=list(_NO_STORE))
+
+
+def _names(value: Any, *, allowed: Iterable[str], what: str) -> list[str]:
+    allowed = tuple(allowed)
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    out: list[str] = []
+    for item in value:
+        item = str(item).strip().lower()
+        if item == "*":
+            out.extend(allowed)
+            continue
+        if item not in allowed:
+            raise ValueError(f"unknown actuator {what} {item!r}; choose from {', '.join(allowed)}")
+        out.append(item)
+    return list(dict.fromkeys(out))
+
+
+def mask_value(key: str, value: str, *, extra: Iterable[str] = ()) -> str:
+    """Hide a value whose key looks secret, and the password inside a URL with credentials."""
+    lowered = key.lower()
+    if _SECRET_KEY.search(key) or any(word.lower() in lowered for word in extra):
+        return MASK if value else value
+    if "://" in value and "@" in value:
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            return MASK
+        if parts.password:
+            netloc = parts.netloc.replace(":" + parts.password + "@", ":" + MASK + "@", 1)
+            return urlunsplit(parts._replace(netloc=netloc))
+    return value
+
+
+def _level_name(level: int) -> str:
+    name = logging.getLevelName(level)
+    return name if isinstance(name, str) else str(level)
+
+
+def _logger_entry(logger: logging.Logger) -> dict[str, Any]:
+    return {
+        "configuredLevel": _level_name(logger.level) if logger.level else None,
+        "effectiveLevel": _level_name(logger.getEffectiveLevel()),
+    }
+
+
+def _get_logger(name: str) -> logging.Logger:
+    return logging.getLogger() if name.upper() == "ROOT" else logging.getLogger(name)
+
+
+def process_metrics() -> dict[str, Any]:
+    """CPU time, memory, threads, open files and garbage collection for this process."""
+    times = os.times()
+    data: dict[str, Any] = {
+        "pid": os.getpid(),
+        "cpu_user_seconds": round(times.user, 3),
+        "cpu_system_seconds": round(times.system, 3),
+        "threads": threading.active_count(),
+        "gc": {"counts": list(gc.get_count()), "collections": [s.get("collections", 0) for s in gc.get_stats()]},
+    }
+    try:
+        import resource
+
+        maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        data["max_rss_bytes"] = int(maxrss) if sys.platform == "darwin" else int(maxrss) * 1024
+    except (ImportError, OSError):  # pragma: no cover - Windows
+        pass
+    try:
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            pages = int(fh.read().split()[1])
+        data["rss_bytes"] = pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError, IndexError):  # pragma: no cover - not Linux
+        pass
+    try:
+        data["open_fds"] = len(os.listdir("/proc/self/fd"))
+    except OSError:  # pragma: no cover - not Linux
+        pass
+    return data
+
+
+def thread_dump() -> dict[str, Any]:
+    """The stack of every thread, and of every task on the running event loop."""
+    frames = sys._current_frames()
+    threads = []
+    for thread in threading.enumerate():
+        frame = frames.get(thread.ident) if thread.ident is not None else None
+        threads.append({
+            "name": thread.name,
+            "id": thread.ident,
+            "daemon": thread.daemon,
+            "alive": thread.is_alive(),
+            "stack": traceback.format_stack(frame) if frame is not None else [],
+        })
+    tasks = []
+    try:
+        loop_tasks = asyncio.all_tasks()
+    except RuntimeError:  # pragma: no cover - no running loop
+        loop_tasks = set()
+    for task in loop_tasks:
+        stack = []
+        for frame in task.get_stack(limit=20):
+            stack.extend(traceback.format_stack(frame, limit=1))
+        coro = task.get_coro()
+        tasks.append({
+            "name": task.get_name(),
+            "coro": getattr(coro, "__qualname__", type(coro).__name__),
+            "done": task.done(),
+            "stack": stack,
+        })
+    return {"threads": threads, "tasks": sorted(tasks, key=lambda t: t["name"])}
+
+
+def _prometheus_process_lines(app: Any) -> list[str]:
+    data = process_metrics()
+    lines = [
+        "# HELP process_cpu_seconds_total CPU time used by the process",
+        "# TYPE process_cpu_seconds_total counter",
+        f"process_cpu_seconds_total {data['cpu_user_seconds'] + data['cpu_system_seconds']}",
+        "# HELP process_start_time_seconds When the process started (Unix time)",
+        "# TYPE process_start_time_seconds gauge",
+        f"process_start_time_seconds {app._started_at}",
+        "# HELP process_threads Threads in the process",
+        "# TYPE process_threads gauge",
+        f"process_threads {data['threads']}",
+        "# HELP cheema_inflight_requests HTTP requests being handled",
+        "# TYPE cheema_inflight_requests gauge",
+        f"cheema_inflight_requests {app._inflight_http}",
+    ]
+    if "rss_bytes" in data:
+        lines += [
+            "# HELP process_resident_memory_bytes Resident memory size",
+            "# TYPE process_resident_memory_bytes gauge",
+            f"process_resident_memory_bytes {data['rss_bytes']}",
+        ]
+    if "open_fds" in data:
+        lines += [
+            "# HELP process_open_fds Open file descriptors",
+            "# TYPE process_open_fds gauge",
+            f"process_open_fds {data['open_fds']}",
+        ]
+    return lines
+
+
+class Actuator:
+    """The endpoints ``app.add_actuator()`` installs. ``actuator.port`` is the bound admin port, if any."""
+
+    def __init__(
+        self,
+        app: Any,
+        path: str = "/actuator",
+        *,
+        include: Any = ("health",),
+        auth: Optional[Callable[..., Any]] = None,
+        public: Any = ("health", "info"),
+        show_details: str = "when_authorized",
+        info: Any = None,
+        health_checks: Optional[dict[str, Callable[[], Any]]] = None,
+        health_timeout: float = 2.0,
+        disk_space_path: str = ".",
+        disk_space_threshold: int = 10 * 1024 * 1024,
+        env_mask: Any = (),
+        port: Optional[int] = None,
+        host: str = "127.0.0.1",
+        name: str = "actuator",
+    ):
+        if not path.startswith("/"):
+            raise ValueError("actuator path must start with /")
+        if show_details not in ("when_authorized", "always", "never"):
+            raise ValueError("show_details must be 'when_authorized', 'always' or 'never'")
+        self.app = app
+        self.path = path.rstrip("/") or ""
+        self.include = _names(include, allowed=ENDPOINTS, what="endpoint")
+        self.public = set(_names(public, allowed=ENDPOINTS, what="endpoint"))
+        never = sorted(self.public & NEVER_PUBLIC)
+        if never:
+            raise ValueError(f"actuator endpoints {', '.join(never)} can't be public")
+        self.auth = auth
+        protected = [ep for ep in self.include if ep not in self.public]
+        if protected and auth is None:
+            raise ValueError(f"actuator endpoints {', '.join(protected)} need auth= (or list them in public=)")
+        if show_details == "when_authorized" and auth is None:
+            show_details = "never"
+        self.show_details = show_details
+        self.info = info
+        self.health_checks = dict(health_checks or {})
+        self.health_timeout = float(health_timeout)
+        self.disk_space_path = disk_space_path
+        self.disk_space_threshold = int(disk_space_threshold)
+        self.env_mask = [env_mask] if isinstance(env_mask, str) else list(env_mask or ())
+        self.requested_port = port
+        self.host = host
+        self.name = name
+        self.port: Optional[int] = None
+        self._server: Optional[Any] = None
+        self._target: Any = app
+
+    # -- auth -------------------------------------------------------------------------------------
+    async def _gate(self, req: Request, endpoint: str) -> Optional[Response]:
+        """``None`` lets the request through; a ``Response`` (from ``auth``) is sent instead."""
+        if endpoint in self.public or self.auth is None:
+            return None
+        result = await call_callable(self.auth, req)
+        if result is False:
+            raise HTTPError(401, "Unauthorized actuator access")
+        if isinstance(result, Response):
+            return result
+        return None
+
+    async def _authorized(self, req: Request) -> bool:
+        if self.auth is None:
+            return False
+        try:
+            result = await call_callable(self.auth, req)
+        except HTTPError:
+            return False
+        return result is not False and not isinstance(result, Response)
+
+    # -- endpoints --------------------------------------------------------------------------------
+    def _links(self, req: Request) -> dict[str, Any]:
+        base = str(req.scope.get("root_path") or "") + self.path
+        links: dict[str, Any] = {"self": {"href": base or "/"}}
+        for ep in self.include:
+            links[ep] = {"href": f"{base}/{ep}"}
+            if ep == "health":
+                links["health-liveness"] = {"href": f"{base}/health/liveness"}
+                links["health-readiness"] = {"href": f"{base}/health/readiness"}
+            if ep == "loggers":
+                links["loggers-name"] = {"href": f"{base}/loggers/{{name}}", "templated": True}
+        return {"_links": links}
+
+    async def _run_checks(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for check_name, fn in self.health_checks.items():
+            try:
+                value = fn()
+                if inspect.isawaitable(value):
+                    value = await asyncio.wait_for(value, self.health_timeout)
+            except Exception as exc:
+                out[check_name] = {"status": "DOWN", "details": {"error": type(exc).__name__}}
+                continue
+            if isinstance(value, dict):
+                status = "DOWN" if value.get("status") == "DOWN" or value.get("ok") is False else "UP"
+                out[check_name] = {"status": status, "details": value}
+            else:
+                out[check_name] = {"status": "DOWN" if value is False else "UP"}
+        return out
+
+    async def _databases(self) -> dict[str, dict[str, Any]]:
+        results = await self.app.check_databases(timeout=self.health_timeout)
+        return {
+            db: {"status": "UP" if r.get("ok") else "DOWN", **({"details": {k: v for k, v in r.items() if k != "ok"}} if len(r) > 1 else {})}
+            for db, r in results.items()
+        }
+
+    def _disk_space(self) -> dict[str, Any]:
+        try:
+            usage = shutil.disk_usage(self.disk_space_path)
+        except OSError as exc:
+            return {"status": "UNKNOWN", "details": {"error": type(exc).__name__}}
+        return {
+            "status": "UP" if usage.free >= self.disk_space_threshold else "DOWN",
+            "details": {"total": usage.total, "free": usage.free, "threshold": self.disk_space_threshold, "path": os.path.abspath(self.disk_space_path)},
+        }
+
+    async def health(self, req: Request, group: Optional[str] = None) -> Response:
+        availability = self.app.availability
+        components: dict[str, dict[str, Any]] = {}
+        if group == "liveness":
+            components["livenessState"] = {"status": "UP" if availability["liveness"] == "CORRECT" else "DOWN"}
+        else:
+            if group is None:
+                components["livenessState"] = {"status": "UP" if availability["liveness"] == "CORRECT" else "DOWN"}
+                components["ping"] = {"status": "UP"}
+                components["diskSpace"] = self._disk_space()
+            components["readinessState"] = {"status": "UP" if availability["readiness"] == "ACCEPTING_TRAFFIC" else "OUT_OF_SERVICE"}
+            dbs = await self._databases()
+            if dbs:
+                components["db"] = {"status": "DOWN" if any(d["status"] == "DOWN" for d in dbs.values()) else "UP", "components": dbs}
+            components.update(await self._run_checks())
+        statuses = {c["status"] for c in components.values()}
+        if "DOWN" in statuses:
+            status = "DOWN"
+        elif "OUT_OF_SERVICE" in statuses:
+            status = "OUT_OF_SERVICE"
+        else:
+            status = "UP"
+        body: dict[str, Any] = {"status": status}
+        if self.show_details == "always" or (self.show_details == "when_authorized" and await self._authorized(req)):
+            body["components"] = components
+        return _json(body, 200 if status == "UP" else 503)
+
+    async def info_payload(self) -> dict[str, Any]:
+        from . import __version__
+
+        data: dict[str, Any] = {
+            "app": {"title": self.app._title, "version": self.app._version},
+            "cheema": {"version": __version__},
+            "python": {"version": platform.python_version(), "implementation": platform.python_implementation()},
+            "os": {"name": platform.system(), "release": platform.release(), "arch": platform.machine()},
+            "process": {"pid": os.getpid(), "started_at": self.app._started_at},
+        }
+        extra = self.info
+        if callable(extra):
+            extra = await call_callable(extra)
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                if isinstance(value, dict) and isinstance(data.get(key), dict):
+                    data[key] = {**data[key], **value}
+                else:
+                    data[key] = value
+        return data
+
+    def _http_metrics(self) -> dict[str, Any]:
+        from .observability import PrometheusMiddleware
+
+        out: dict[str, Any] = {"inflight": self.app._inflight_http}
+        for mw in self.app.middleware._asgi_mws:
+            if isinstance(mw, PrometheusMiddleware):
+                with mw._lock:
+                    totals = dict(mw._total)
+                    counts = dict(mw._duration_count)
+                    sums = dict(mw._duration_sum)
+                by_status: dict[str, int] = {}
+                for (_method, _route, status), n in totals.items():
+                    by_status[str(status)] = by_status.get(str(status), 0) + n
+                out["requests_total"] = sum(totals.values())
+                out["requests_by_status"] = dict(sorted(by_status.items()))
+                out["routes"] = {
+                    f"{method} {route}": {"count": n, "mean_seconds": round(sums.get((method, route), 0.0) / n, 6) if n else 0.0}
+                    for (method, route), n in sorted(counts.items())
+                }
+                break
+        return out
+
+    async def metrics_payload(self) -> dict[str, Any]:
+        proc = process_metrics()
+        proc["uptime_seconds"] = round(time.time() - self.app._started_at, 3)
+        data: dict[str, Any] = {
+            "process": proc,
+            "python": {"version": platform.python_version()},
+            "http": self._http_metrics(),
+        }
+        if self.app._databases:
+            from .app import _database_info
+
+            data["databases"] = {n: _database_info(db) for n, db in self.app._databases.items()}
+        if self.app._job_queues:
+            data["job_queues"] = {n: await q.stats() for n, q in self.app._job_queues.items()}
+        if self.app._brokers:
+            data["brokers"] = {n: b.info() for n, b in self.app._brokers.items()}
+        return data
+
+    def prometheus_text(self) -> bytes:
+        from .observability import PrometheusMiddleware
+
+        chunks: list[bytes] = []
+        for mw in self.app.middleware._asgi_mws:
+            if isinstance(mw, PrometheusMiddleware):
+                chunks.append(mw._render().rstrip(b"\n") + b"\n")
+                break
+        chunks.append(("\n".join(_prometheus_process_lines(self.app)) + "\n").encode())
+        return b"".join(chunks)
+
+    def loggers_payload(self) -> dict[str, Any]:
+        manager = logging.Logger.manager
+        loggers: dict[str, Any] = {"ROOT": _logger_entry(logging.getLogger())}
+        for logger_name in sorted(manager.loggerDict):
+            obj = manager.loggerDict[logger_name]
+            if isinstance(obj, logging.Logger):
+                loggers[logger_name] = _logger_entry(obj)
+        return {"levels": list(LEVELS), "loggers": loggers}
+
+    def set_level(self, logger_name: str, level: Any) -> None:
+        logger = _get_logger(logger_name)
+        if level is None or level == "":
+            if logger is logging.getLogger():
+                raise ValueError("the ROOT logger's level can't be cleared")
+            logger.setLevel(logging.NOTSET)
+            return
+        if not isinstance(level, str):
+            raise ValueError("configuredLevel must be a level name or null")
+        upper = _LEVEL_ALIASES.get(level.upper(), level.upper())
+        if upper not in LEVELS:
+            raise ValueError(f"unknown level {level!r}; use one of {', '.join(LEVELS)}")
+        logger.setLevel(upper)
+
+    def env_payload(self) -> dict[str, Any]:
+        environ = {k: mask_value(k, v, extra=self.env_mask) for k, v in sorted(os.environ.items())}
+        settings = getattr(self.app, "settings", None)
+        data: dict[str, Any] = {
+            "activeProfiles": [p for p in re.split(r"[,\s]+", os.environ.get("CHEEMA_PROFILE", "")) if p],
+            "environment": environ,
+        }
+        if settings is not None:
+            to_dict = getattr(settings, "as_dict", None)
+            raw = to_dict() if callable(to_dict) else {}
+            if isinstance(raw, dict):
+                data["settings"] = {k: (mask_value(k, str(v), extra=self.env_mask) if isinstance(v, str) else v) for k, v in raw.items()}
+        return data
+
+    def mappings_payload(self) -> dict[str, Any]:
+        routes = []
+        for r in self.app._routes:
+            handler = r.handler
+            routes.append({
+                "method": r.method,
+                "path": r.path,
+                "name": r.name,
+                "handler": f"{getattr(handler, '__module__', '?')}.{getattr(handler, '__qualname__', repr(handler))}",
+                "tags": r.tags or [],
+            })
+        mounts = [{"prefix": prefix or "/", "app": type(sub).__name__} for prefix, sub in self.app._subapps]
+        static = [{"prefix": m.prefix or "/", "directory": m.root} for m in self.app._static_mounts]
+        hosts = [{"host": pattern, "app": type(sub).__name__} for pattern, sub in self.app._host_mounts]
+        return {"routes": routes, "mounts": mounts, "static": static, "hosts": hosts}
+
+    # -- installation -----------------------------------------------------------------------------
+    def install(self) -> None:
+        if self.requested_port is None:
+            self._target = self.app
+        else:
+            from .app import Cheema
+
+            self._target = Cheema(title=f"{self.app._title} actuator", version=self.app._version, openapi_url=None, docs_url=None, redoc_url=None)
+            self.app.on_event("startup")(self.start_server)
+            self.app.on_event("shutdown")(self.stop_server)
+        self._register()
+
+    def _route(self, method: str, sub: str, endpoint: Optional[str], route_name: str, fn: Callable[..., Any], *, with_body: bool = False):
+        actuator = self
+
+        if with_body:
+            async def handler(req: Request, payload: Any = Body()):
+                refused = await actuator._gate(req, endpoint) if endpoint is not None else None
+                return refused if refused is not None else await fn(req, payload)
+        else:
+            async def handler(req: Request):  # type: ignore[misc]
+                refused = await actuator._gate(req, endpoint) if endpoint is not None else None
+                return refused if refused is not None else await fn(req)
+
+        handler.__name__ = handler.__qualname__ = f"{self.name}_{route_name}".replace(".", "_").replace("-", "_")
+        path = (self.path + sub) or "/"
+        getattr(self._target, method)(path, name=f"{self.name}.{route_name}", include_in_schema=False, tags=["actuator"])(handler)
+
+    def _register(self) -> None:
+        include = set(self.include)
+
+        async def index(req: Request):
+            return _json(self._links(req))
+
+        self._route("get", "", None, "index", index)
+        if "health" in include:
+            async def health(req: Request):
+                return await self.health(req)
+
+            async def liveness(req: Request):
+                return await self.health(req, "liveness")
+
+            async def readiness(req: Request):
+                return await self.health(req, "readiness")
+
+            self._route("get", "/health", "health", "health", health)
+            self._route("get", "/health/liveness", "health", "health-liveness", liveness)
+            self._route("get", "/health/readiness", "health", "health-readiness", readiness)
+        if "info" in include:
+            async def info(req: Request):
+                return _json(await self.info_payload())
+
+            self._route("get", "/info", "info", "info", info)
+        if "metrics" in include:
+            async def metrics(req: Request):
+                return _json(await self.metrics_payload())
+
+            self._route("get", "/metrics", "metrics", "metrics", metrics)
+        if "prometheus" in include:
+            async def prometheus(req: Request):
+                return Response(200, [(b"content-type", b"text/plain; version=0.0.4; charset=utf-8"), *_NO_STORE], self.prometheus_text())
+
+            self._route("get", "/prometheus", "prometheus", "prometheus", prometheus)
+        if "loggers" in include:
+            async def loggers(req: Request):
+                return _json(self.loggers_payload())
+
+            async def logger_get(req: Request):
+                logger_name = unquote((req.path_params or {}).get("name", ""))
+                if logger_name.upper() != "ROOT" and logger_name not in logging.Logger.manager.loggerDict:
+                    raise HTTPError(404, "Unknown logger", {"name": logger_name})
+                return _json(_logger_entry(_get_logger(logger_name)))
+
+            async def logger_set(req: Request, body: Any):
+                logger_name = unquote((req.path_params or {}).get("name", ""))
+                if not isinstance(body, dict) or "configuredLevel" not in body:
+                    raise HTTPError(400, "Expected a JSON body like {\"configuredLevel\": \"DEBUG\"}")
+                try:
+                    self.set_level(logger_name, body["configuredLevel"])
+                except ValueError as exc:
+                    raise HTTPError(400, str(exc)) from None
+                logging.getLogger("cheema").info("log level changed", extra={"logger_name": logger_name, "level": body["configuredLevel"]})
+                return Response(204, list(_NO_STORE))
+
+            self._route("get", "/loggers", "loggers", "loggers", loggers)
+            self._route("get", "/loggers/{name}", "loggers", "loggers-name", logger_get)
+            self._route("post", "/loggers/{name}", "loggers", "loggers-set", logger_set, with_body=True)
+        if "env" in include:
+            async def env(req: Request):
+                return _json(self.env_payload())
+
+            self._route("get", "/env", "env", "env", env)
+        if "threaddump" in include:
+            async def threaddump(req: Request):
+                return _json(thread_dump())
+
+            self._route("get", "/threaddump", "threaddump", "threaddump", threaddump)
+        if "mappings" in include:
+            async def mappings(req: Request):
+                return _json(self.mappings_payload())
+
+            self._route("get", "/mappings", "mappings", "mappings", mappings)
+        if "startup" in include:
+            async def startup(req: Request):
+                return _json(self.app.startup_info)
+
+            self._route("get", "/startup", "startup", "startup", startup)
+        if "status" in include:
+            async def status(req: Request):
+                return _json(await self.app._status_payload())
+
+            self._route("get", "/status", "status", "status", status)
+
+    # -- separate admin port ----------------------------------------------------------------------
+    async def start_server(self) -> None:
+        if self.requested_port is None or self._server is not None:
+            return
+        kwargs: dict[str, Any] = {"limit": 64 * 1024}
+        if hasattr(os, "fork") and sys.platform != "win32":
+            kwargs["reuse_port"] = True
+        try:
+            self._server = await asyncio.start_server(self._serve_connection, self.host, self.requested_port, **kwargs)
+        except OSError as exc:
+            logging.getLogger("cheema").warning(
+                "actuator port not opened", extra={"host": self.host, "port": self.requested_port, "error": str(exc)}
+            )
+            return
+        sockets: list[Any] = list(self._server.sockets or [])
+        self.port = sockets[0].getsockname()[1] if sockets else self.requested_port
+
+    async def stop_server(self) -> None:
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+            try:
+                await asyncio.wait_for(server.wait_closed(), 2.0)
+            except (asyncio.TimeoutError, TimeoutError):  # pragma: no cover - a client held a connection open
+                pass
+
+    async def _serve_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await asyncio.wait_for(self._handle(reader, writer), 30.0)
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except (ConnectionError, OSError):  # pragma: no cover
+                pass
+
+    @staticmethod
+    async def _plain(writer: asyncio.StreamWriter, status: int, reason: str) -> None:
+        body = reason.encode()
+        writer.write(f"HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain\r\ncontent-length: {len(body)}\r\nconnection: close\r\n\r\n".encode() + body)
+        await writer.drain()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
+            await self._plain(writer, 400, "Bad Request")
+            return
+        method, target, version = parts
+        headers: list[tuple[bytes, bytes]] = []
+        length = 0
+        for line in lines[1:]:
+            if not line:
+                continue
+            key, sep, value = line.partition(":")
+            if not sep:
+                await self._plain(writer, 400, "Bad Request")
+                return
+            key = key.strip().lower()
+            value = value.strip()
+            if key == "transfer-encoding":
+                await self._plain(writer, 411, "Length Required")
+                return
+            if key == "content-length":
+                if not value.isdigit():
+                    await self._plain(writer, 400, "Bad Request")
+                    return
+                length = int(value)
+            headers.append((key.encode("latin-1"), value.encode("latin-1")))
+        if len(headers) > 100:
+            await self._plain(writer, 431, "Request Header Fields Too Large")
+            return
+        if length > 1_000_000:
+            await self._plain(writer, 413, "Content Too Large")
+            return
+        body = await reader.readexactly(length) if length else b""
+        raw_path, _, query = target.partition("?")
+        peer = writer.get_extra_info("peername") or ("", 0)
+        sock = writer.get_extra_info("sockname") or (self.host, self.port or 0)
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": version[5:],
+            "method": method.upper(),
+            "scheme": "http",
+            "path": unquote(raw_path),
+            "raw_path": raw_path.encode("latin-1"),
+            "query_string": query.encode("latin-1"),
+            "root_path": "",
+            "headers": headers,
+            "client": (peer[0], peer[1]) if len(peer) >= 2 else None,
+            "server": (sock[0], sock[1]) if len(sock) >= 2 else None,
+        }
+        sent_body = False
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await asyncio.Event().wait()  # pragma: no cover - the handler waits for a disconnect
+
+        started = False
+
+        async def send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                status = int(message["status"])
+                out = [f"HTTP/1.1 {status} {_reason(status)}\r\n".encode()]
+                for k, v in message.get("headers") or []:
+                    if bytes(k).lower() in (b"connection", b"transfer-encoding"):
+                        continue
+                    out.append(bytes(k) + b": " + bytes(v) + b"\r\n")
+                out.append(b"connection: close\r\n\r\n")
+                writer.write(b"".join(out))
+            elif message["type"] == "http.response.body":
+                chunk = message.get("body") or b""
+                if chunk and method.upper() != "HEAD":
+                    writer.write(chunk)
+                await writer.drain()
+
+        await self._target(scope, receive, send)
+        if not started:  # pragma: no cover - the app sent nothing
+            await self._plain(writer, 500, "Internal Server Error")
+
+
+def _reason(status: int) -> str:
+    from http import HTTPStatus
+
+    try:
+        return HTTPStatus(status).phrase
+    except ValueError:
+        return "Unknown"
