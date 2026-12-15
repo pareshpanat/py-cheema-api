@@ -283,13 +283,18 @@ def test_app_job_queue_workers_and_status_route():
     async def send():
         return {"id": await app.job_queues["mail"].enqueue("send", "hi")}
 
-    with TestClient(app) as client:
-        client.post("/send")
-        for _ in range(100):
+    @app.get("/wait")
+    async def wait_for_job():
+        # the workers run on the app's event loop, so wait on that loop for the job to finish
+        for _ in range(200):
             if sent:
                 break
-            client.get("/admin/status")
-            time.sleep(0.01)
+            await asyncio.sleep(0.01)
+        return {"sent": len(sent)}
+
+    with TestClient(app) as client:
+        client.post("/send")
+        assert client.get("/wait").json() == {"sent": 1}
         status = client.get("/admin/status").json()
         assert status["job_queues"]["mail"]["succeeded"] == 1
     assert sent == ["hi"] and not queue.running

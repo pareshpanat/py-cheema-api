@@ -564,13 +564,18 @@ def test_app_add_broker_consumes_after_startup_and_reports_status():
         await app.brokers["bus"].publish("signups", {"user": "ana"})
         return {"ok": True}
 
+    @app.get("/wait")
+    async def wait_for_message():
+        for _ in range(200):
+            if got:
+                break
+            await asyncio.sleep(0.01)
+        return {"got": len(got)}
+
     with TestClient(app) as client:
         assert broker.connected and broker.info()["consuming"]
         client.post("/signup")
-        for _ in range(100):
-            if got:
-                break
-            client.get("/admin/status")
+        assert client.get("/wait").json() == {"got": 1}
         status = client.get("/admin/status").json()
         assert status["brokers"]["bus"]["handled"] == 1
     assert got == [{"user": "ana"}]
