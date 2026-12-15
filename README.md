@@ -64,6 +64,13 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Lifespan startup/shutdown handlers, and a `Cheema(lifespan=...)` async context manager
 - Lifespan state resources with cleanup guarantees (`app.add_state_resource(...)`)
 
+### Databases
+- `app.add_database(...)` opens a pool at startup and closes it at shutdown; `use_database()` gives each request a connection, with `transaction=True` to commit or roll back with the handler
+- Built-in `SQLiteDatabase` on the standard library (worker threads, WAL, savepoints), with nothing to install
+- `PostgresDatabase` (asyncpg), `RedisDatabase` and `MongoDatabase` (PyMongo async) as the `[postgres]`, `[redis]` and `[mongodb]` extras
+- Readiness route (`app.add_readiness_route("/ready")`) that pings every database, plus query counts, timings and a slow-query log
+- Async SQLAlchemy: `register_sqlalchemy()` takes `postgresql+asyncpg://` and other async URLs and hands out `AsyncSession`s
+
 ### Production and operations
 - Reliability defaults: request timeout, max body size, max concurrency
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
@@ -237,6 +244,9 @@ pip install py-cheema-api
 ```bash
 pip install "py-cheema-api[server]"     # uvicorn, for `cheema dev` / `cheema run`
 pip install "py-cheema-api[templates]"  # Jinja2, for Jinja2Templates
+pip install "py-cheema-api[postgres]"   # asyncpg, for PostgresDatabase
+pip install "py-cheema-api[redis]"      # redis-py, for RedisDatabase
+pip install "py-cheema-api[mongodb]"    # PyMongo, for MongoDatabase
 ```
 
 ### Optional: Pydantic v2 compatibility
@@ -265,6 +275,7 @@ Open:
 - Advanced: `docs/advanced.md`
 - Deployment: `docs/deployment.md`
 - Logging and caching: `docs/logging-and-caching.md`
+- Databases: `docs/databases.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
 - Migrating from FastAPI: `MIGRATION.md`

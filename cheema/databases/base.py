@@ -1,0 +1,183 @@
+"""Database layer: one shared shape for opening pools, handing out connections and checking health.
+
+The core ships the protocol, the bookkeeping and a SQLite backend (stdlib ``sqlite3``). Drivers for
+Postgres, Redis and MongoDB live behind optional extras and are imported only when ``connect()`` runs.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable, Optional, Protocol, runtime_checkable
+
+db_logger = logging.getLogger("cheema.db")
+
+QueryHook = Callable[[str, str, float, Optional[BaseException]], Any]
+
+
+@runtime_checkable
+class Database(Protocol):
+    """What ``app.add_database()`` needs from a backend."""
+
+    name: str
+
+    async def connect(self) -> None: ...
+
+    async def close(self) -> None: ...
+
+    def acquire(self) -> Any:
+        """Return an async context manager that yields a connection for one unit of work."""
+        ...
+
+    async def ping(self) -> bool: ...
+
+
+@dataclass(slots=True)
+class DatabaseStats:
+    """Counters kept by every built-in backend."""
+
+    queries: int = 0
+    errors: int = 0
+    total_ms: float = 0.0
+    max_ms: float = 0.0
+    acquired: int = 0
+    in_use: int = 0
+    waits: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "queries": self.queries,
+            "errors": self.errors,
+            "total_ms": round(self.total_ms, 3),
+            "avg_ms": round(self.total_ms / self.queries, 3) if self.queries else 0.0,
+            "max_ms": round(self.max_ms, 3),
+            "acquired": self.acquired,
+            "in_use": self.in_use,
+            "waits": self.waits,
+        }
+
+
+class BaseDatabase:
+    """Shared bookkeeping for the built-in backends: stats, query hooks and pool accounting.
+
+    Subclasses implement ``_open()``, ``_shutdown()``, ``_checkout()``, ``_checkin(conn)`` and
+    ``_ping()``. Query wrappers call ``self._record(kind, statement, started, error)``.
+    """
+
+    kind = "database"
+
+    def __init__(self, *, name: str = "main", slow_query_ms: Optional[float] = None):
+        self.name = name
+        self.slow_query_ms = slow_query_ms
+        self.stats = DatabaseStats()
+        self._hooks: list[QueryHook] = []
+        self._connected = False
+
+    # -- lifecycle --------------------------------------------------------------------------
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    async def connect(self) -> None:
+        if self._connected:
+            return
+        await self._open()
+        self._connected = True
+
+    async def close(self) -> None:
+        if not self._connected:
+            return
+        self._connected = False
+        await self._shutdown()
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[Any]:
+        if not self._connected:
+            raise RuntimeError(f"database {self.name!r} is not connected; add it with app.add_database() or call connect()")
+        conn = await self._checkout()
+        self.stats.acquired += 1
+        self.stats.in_use += 1
+        try:
+            yield conn
+        finally:
+            self.stats.in_use -= 1
+            await self._checkin(conn)
+
+    async def ping(self) -> bool:
+        if not self._connected:
+            return False
+        try:
+            return bool(await self._ping())
+        except Exception:
+            db_logger.warning("ping failed for database %s", self.name, exc_info=True)
+            return False
+
+    def info(self) -> dict[str, Any]:
+        return {"backend": self.kind, "connected": self._connected, **self.stats.as_dict()}
+
+    # -- query bookkeeping ------------------------------------------------------------------
+    def on_query(self, hook: QueryHook) -> QueryHook:
+        """Register ``hook(database_name, statement, duration_ms, error)``, called after each query."""
+        self._hooks.append(hook)
+        return hook
+
+    def _record(self, statement: str, started: float, error: Optional[BaseException]) -> None:
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        stats = self.stats
+        stats.queries += 1
+        stats.total_ms += duration_ms
+        if duration_ms > stats.max_ms:
+            stats.max_ms = duration_ms
+        if error is not None:
+            stats.errors += 1
+        if self.slow_query_ms is not None and duration_ms >= self.slow_query_ms:
+            db_logger.warning(
+                "slow query on %s (%.1fms)",
+                self.name,
+                duration_ms,
+                extra={"event": "db.slow_query", "database": self.name, "statement": _short(statement), "duration_ms": round(duration_ms, 3)},
+            )
+        for hook in self._hooks:
+            try:
+                hook(self.name, statement, duration_ms, error)
+            except Exception:
+                db_logger.exception("query hook failed for database %s", self.name)
+
+    # -- to implement -----------------------------------------------------------------------
+    async def _open(self) -> None:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    async def _shutdown(self) -> None:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    async def _checkout(self) -> Any:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    async def _checkin(self, conn: Any) -> None:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    async def _ping(self) -> bool:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+
+def _short(statement: str, limit: int = 200) -> str:
+    text = " ".join(str(statement).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+async def check_database(db: Any, *, timeout: float = 2.0) -> dict[str, Any]:
+    """Ping one database with a time limit; returns ``{"ok": bool, "latency_ms": float}``."""
+    started = time.perf_counter()
+    try:
+        ok = bool(await asyncio.wait_for(db.ping(), timeout))
+        error = None
+    except asyncio.TimeoutError:
+        ok, error = False, "timeout"
+    except Exception as exc:  # pragma: no cover - ping() of built-in backends doesn't raise
+        ok, error = False, type(exc).__name__
+    result: dict[str, Any] = {"ok": ok, "latency_ms": round((time.perf_counter() - started) * 1000.0, 3)}
+    if error:
+        result["error"] = error
+    return result
