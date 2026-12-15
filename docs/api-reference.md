@@ -18,7 +18,7 @@ The package exports these symbols:
 - Security helpers: `api_key_auth`, `bearer_auth`, `jwt_auth`, `oauth2_bearer`, `oauth2_authorization_code`, `oauth2_client_credentials`, `csrf_token`, `csrf_protect`, `JWKSCache`, `websocket_token_auth`, `websocket_jwt_auth`
 - Middleware: `CORSMiddleware`, `GZipMiddleware`, `CompressionMiddleware`, `RateLimitMiddleware`, `ResponseCacheMiddleware`, `TrustedHostMiddleware`, `SessionMiddleware`, `CSRFMiddleware`, `HTTPSRedirectMiddleware`, `ProxyHeadersMiddleware`, `MemorySessionBackend`
 - Logging: `configure_logging`, `JSONFormatter`, `LoggingMiddleware`, `TraceContext`, `get_trace_context`, `log_event`
-- Databases: `Database`, `SQLiteDatabase`, `SQLiteConnection`, `PostgresDatabase`, `RedisDatabase`, `MongoDatabase`, `use_database`
+- Databases: `Database`, `SQLiteDatabase`, `SQLiteConnection`, `PostgresDatabase`, `RedisDatabase`, `MongoDatabase`, `DBAPIDatabase`, `MySQLDatabase`, `SQLServerDatabase`, `OracleDatabase`, `DuckDBDatabase`, `DatabricksSQLDatabase`, `SnowflakeDatabase`, `BigQueryDatabase`, `DynamoDBDatabase`, `CosmosDatabase`, `FirestoreDatabase`, `use_database`
 - Caching: `MemoryCache`, `CacheBackend`, `RouteCache`, `cached`, `make_etag`
 - Observability: `RequestIDMiddleware`, `StructuredLoggingMiddleware`, `MetricsMiddleware`, `PrometheusMiddleware`, `TracingMiddleware`, `OpenTelemetryTracingHook`, `LogEvent`, `MetricEvent`, `get_request_id`, `set_request_id`
 - Testing: `TestClient`, `AsyncTestClient`, `WebSocketTestSession`, `TestResponse`
@@ -715,8 +715,19 @@ Guide: [Databases](databases.md).
 - `PostgresDatabase(url, *, name="main", min_size=1, max_size=10, slow_query_ms=None, **pool_kwargs)` (`[postgres]` extra)
 - `RedisDatabase(url="redis://localhost:6379/0", *, name="redis", max_connections=None, decode_responses=True, **client_kwargs)` (`[redis]` extra)
 - `MongoDatabase(url="mongodb://localhost:27017", *, database=None, name="mongodb", **client_kwargs)` (`[mongodb]` extra)
+- `DBAPIDatabase(connect=None, *, name="main", pool_size=5, min_size=1, acquire_timeout=10.0, ping_sql="SELECT 1", autocommits=False, transactions=True, savepoints=False, begin="BEGIN", slow_query_ms=None)`: any PEP 249 driver; `connect` opens one connection. The named backends below are subclasses and take `name`, `pool_size`, `min_size`, `acquire_timeout` and `slow_query_ms` too.
+- `MySQLDatabase(url=None, **connect_kwargs)` (`[mysql]` extra, PyMySQL; savepoints for nested transactions)
+- `SQLServerDatabase(connection_string=None, *, server=None, database=None, user=None, password=None, driver="ODBC Driver 18 for SQL Server", encrypt=True, trust_server_certificate=False, **connect_kwargs)` (`[mssql]` extra, pyodbc)
+- `OracleDatabase(user=None, password=None, dsn=None, **connect_kwargs)` (`[oracle]` extra, python-oracledb thin mode)
+- `DuckDBDatabase(path=":memory:", *, read_only=False, config=None, pool_size=4)` (`[duckdb]` extra)
+- `DatabricksSQLDatabase(server_hostname, http_path, access_token=None, *, catalog=None, schema=None, pool_size=4, min_size=0, acquire_timeout=30.0, **connect_kwargs)` (`[databricks]` extra; no transactions)
+- `SnowflakeDatabase(*, account, pool_size=4, min_size=0, acquire_timeout=30.0, **connect_kwargs)` (`[snowflake]` extra)
+- `BigQueryDatabase(project=None, *, location=None, credentials=None, pool_size=4, min_size=0, acquire_timeout=30.0, **client_kwargs)` (`[bigquery]` extra; no transactions; `client` is the shared `bigquery.Client`)
+- `DynamoDBDatabase(region_name=None, *, endpoint_url=None, resource=False, name="dynamodb", session_kwargs=None, **client_kwargs)` (`[dynamodb]` extra, aioboto3): hands out the async client
+- `CosmosDatabase(url, credential, database, *, name="cosmos", **client_kwargs)` (`[cosmos]` extra): hands out the database client
+- `FirestoreDatabase(project=None, *, database=None, credentials=None, name="firestore", **client_kwargs)` (`[firestore]` extra): hands out the `AsyncClient`
 - Every built-in backend: `connect()`, `close()`, `acquire()` (async context manager), `ping()`, `info()`, `on_query(hook)`, `stats`, `connected`.
-- `SQLiteConnection` / `PostgresConnection`: `fetch_all`, `fetch_one`, `fetch_val`, `execute`, `executemany`, `iterate`, `transaction()`, `raw`; SQLite adds `execute_returning_id` and `executescript`.
+- `SQLiteConnection` / `PostgresConnection` / `DBAPIConnection`: `fetch_all`, `fetch_one`, `fetch_val`, `execute`, `executemany`, `iterate`, `transaction()`, `raw`; SQLite and DB-API add `execute_returning_id` and `in_transaction`; SQLite adds `executescript`.
 - `Database`: protocol for your own backends. `cheema.databases` also has `BaseDatabase`, `DatabaseStats` and `check_database(db, timeout=2.0)`.
 - Loggers: `cheema.db` (slow queries with `event="db.slow_query"`, failed pings); `cheema.events` gets `db.connected` at startup.
 

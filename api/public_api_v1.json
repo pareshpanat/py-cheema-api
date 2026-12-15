@@ -114,5 +114,16 @@
   "PostgresDatabase",
   "RedisDatabase",
   "MongoDatabase",
+  "DBAPIDatabase",
+  "MySQLDatabase",
+  "SQLServerDatabase",
+  "OracleDatabase",
+  "DuckDBDatabase",
+  "DatabricksSQLDatabase",
+  "SnowflakeDatabase",
+  "BigQueryDatabase",
+  "DynamoDBDatabase",
+  "CosmosDatabase",
+  "FirestoreDatabase",
   "use_database"
 ]

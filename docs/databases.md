@@ -8,6 +8,19 @@ New in 1.1.0. py-cheema-api opens your database when the app starts, gives each 
 | `PostgresDatabase` | `pip install "py-cheema-api[postgres]"` (asyncpg) | `PostgresConnection` |
 | `RedisDatabase` | `pip install "py-cheema-api[redis]"` (redis-py) | the `redis.asyncio` client |
 | `MongoDatabase` | `pip install "py-cheema-api[mongodb]"` (PyMongo 4.13+) | the PyMongo async database |
+| `MySQLDatabase` | `pip install "py-cheema-api[mysql]"` (PyMySQL) | `DBAPIConnection` |
+| `SQLServerDatabase` | `pip install "py-cheema-api[mssql]"` (pyodbc) | `DBAPIConnection` |
+| `OracleDatabase` | `pip install "py-cheema-api[oracle]"` (python-oracledb) | `DBAPIConnection` |
+| `DuckDBDatabase` | `pip install "py-cheema-api[duckdb]"` | `DBAPIConnection` |
+| `DatabricksSQLDatabase` | `pip install "py-cheema-api[databricks]"` (databricks-sql-connector) | `DBAPIConnection` |
+| `SnowflakeDatabase` | `pip install "py-cheema-api[snowflake]"` (snowflake-connector-python) | `DBAPIConnection` |
+| `BigQueryDatabase` | `pip install "py-cheema-api[bigquery]"` (google-cloud-bigquery) | `DBAPIConnection` |
+| `DynamoDBDatabase` | `pip install "py-cheema-api[dynamodb]"` (aioboto3) | the async DynamoDB client |
+| `CosmosDatabase` | `pip install "py-cheema-api[cosmos]"` (azure-cosmos) | the Cosmos database client |
+| `FirestoreDatabase` | `pip install "py-cheema-api[firestore]"` (google-cloud-firestore) | the Firestore `AsyncClient` |
+| `DBAPIDatabase` | the driver you pass it | `DBAPIConnection` |
+
+Every driver is an optional extra, so the core still installs with no dependencies.
 
 ## Add a database
 
@@ -35,7 +48,7 @@ async def list_notes(conn: Conn):
 
 `add_database()` connects at startup and closes at shutdown. If something fails at startup, the databases already opened are closed again. Each request that asks for `use_database()` gets one connection from the pool, and the connection goes back when the response is done.
 
-Several databases can sit side by side. Each has a name (`"main"` for the SQL backends, `"redis"` and `"mongodb"` for the others, or `name=`):
+Several databases can sit side by side. Each has a name (`"main"` for the SQL backends and warehouses; `"redis"`, `"mongodb"`, `"dynamodb"`, `"cosmos"` and `"firestore"` for the others; or `name=`):
 
 ```python
 app.add_database(PostgresDatabase("postgresql://app@db/app"))
@@ -64,7 +77,7 @@ With `transaction=True` the work is committed when the handler returns and rolle
 
 ## Connection helpers
 
-`SQLiteConnection` and `PostgresConnection` have the same methods. Rows come back as dicts.
+`SQLiteConnection`, `PostgresConnection` and `DBAPIConnection` (MySQL, SQL Server, Oracle, DuckDB and the warehouses) have the same methods. Rows come back as dicts.
 
 | Method | Returns |
 |---|---|
@@ -77,9 +90,9 @@ With `transaction=True` the work is committed when the handler returns and rolle
 | `async with conn.transaction():` | |
 | `conn.raw` | the driver's own connection |
 
-SQLite only: `execute_returning_id()` (the new row's id) and `executescript()`.
+SQLite and the DB-API backends: `execute_returning_id()` (the driver's `lastrowid`). SQLite only: `executescript()`.
 
-Placeholders are the driver's own: `?` or `:name` for SQLite, `$1`, `$2` for Postgres.
+Placeholders are the driver's own: `?` or `:name` for SQLite, `$1`, `$2` for Postgres, `%s` for MySQL, `?` for SQL Server and DuckDB, `:name` for Oracle and Databricks SQL, `%(name)s` for Snowflake and BigQuery.
 
 ## SQLite
 
@@ -100,6 +113,76 @@ Placeholders are the driver's own: `?` or `:name` for SQLite, `$1`, `$2` for Pos
 `RedisDatabase(url="redis://localhost:6379/0", *, max_connections=None, decode_responses=True, **client_kwargs)`. The client keeps its own pool, so `use_database("redis")` hands every request the same client. The same client works for the job queue: `RedisQueueAdapter(app.databases["redis"].client)`.
 
 `MongoDatabase(url="mongodb://localhost:27017", *, database=None, **client_kwargs)` hands out the database object: `client[database]`, or the database named in the URL.
+
+## MySQL, SQL Server and Oracle
+
+These use the drivers' standard (DB-API) interface. Calls run in worker threads, like SQLite, and connections are pooled: `min_size` open at startup, more as requests need them, up to `pool_size`. Outside `transaction()` each call is committed as it runs. A connection whose driver reports it lost (`OperationalError`, `InterfaceError`) is closed instead of going back to the pool.
+
+```python
+app.add_database(MySQLDatabase("mysql://app:secret@db:3306/shop", pool_size=10))
+app.add_database(SQLServerDatabase(server="sql.example.net", database="shop", user="app", password="..."))
+app.add_database(OracleDatabase("app", "secret", "db.example.com:1521/FREEPDB1"))
+```
+
+- `MySQLDatabase(url=None, *, pool_size=5, min_size=1, acquire_timeout=10.0, slow_query_ms=None, **connect_kwargs)` works with MySQL and MariaDB. Pass a URL or PyMySQL's own keyword arguments (`host`, `user`, `ssl`...). Nested `transaction()` blocks use savepoints.
+- `SQLServerDatabase(connection_string=None, *, server=None, database=None, user=None, password=None, driver="ODBC Driver 18 for SQL Server", encrypt=True, trust_server_certificate=False, ...)` works with SQL Server and Azure SQL. pyodbc needs Microsoft's ODBC driver installed on the machine. pyodbc has no `lastrowid`, so use `OUTPUT INSERTED.id` with `fetch_val()`.
+- `OracleDatabase(user=None, password=None, dsn=None, ...)` uses python-oracledb in thin mode, so no Oracle client is needed. The health check runs `SELECT 1 FROM DUAL`.
+
+## Warehouses: Databricks SQL, Snowflake, BigQuery and DuckDB
+
+Warehouses suit reporting endpoints more than every request. Their connections open as requests need them (`min_size=0`), so starting the app doesn't wake a stopped warehouse. Set `min_size=1` to check the settings at startup, and `add_database(..., readiness=False)` if the readiness route shouldn't wake the warehouse either.
+
+```python
+app.add_database(DatabricksSQLDatabase(
+    server_hostname="adb-1234567890.12.azuredatabricks.net",
+    http_path="/sql/1.0/warehouses/abc123",
+    access_token=os.environ["DATABRICKS_TOKEN"],
+    catalog="main", schema="sales",
+), name="warehouse", readiness=False)
+
+Warehouse = Annotated[DBAPIConnection, use_database("warehouse")]
+
+@app.get("/reports/sales")
+async def sales(conn: Warehouse, region: str):
+    return await conn.fetch_all("SELECT day, sum(amount) AS total FROM orders WHERE region = :region GROUP BY day", {"region": region})
+```
+
+- `DatabricksSQLDatabase(server_hostname, http_path, access_token=None, *, catalog=None, schema=None, pool_size=4, min_size=0, ...)`. Any other keyword argument goes to `databricks.sql.connect()`, for example `credentials_provider=` for OAuth or a service principal. Warehouses have no multi-statement transactions, so `transaction()` only groups statements.
+- `SnowflakeDatabase(*, account, user, password / private_key / authenticator, warehouse, database, schema, role, ...)` passes its keyword arguments to `snowflake.connector.connect()`. `transaction()` starts a real transaction.
+- `BigQueryDatabase(project=None, *, location=None, credentials=None, ...)` uses Application Default Credentials unless you pass `credentials`, and shares one `bigquery.Client` (`db.client`). Like Databricks, `transaction()` only groups statements.
+- `DuckDBDatabase(path=":memory:", *, read_only=False, config=None, pool_size=4)` runs the DuckDB analytics engine inside your app, on a file, Parquet or CSV data, or in memory.
+
+For large results, `async for row in conn.iterate(sql)` reads in batches instead of loading everything at once.
+
+## Cloud NoSQL: DynamoDB, Cosmos DB and Firestore
+
+These hold the cloud SDK's async client, opened at startup and closed at shutdown, and `use_database()` hands it to the route so you use the SDK's own API:
+
+```python
+app.add_database(DynamoDBDatabase("eu-west-1"))
+
+@app.get("/orders/{order_id}")
+async def order(order_id: str, dynamodb=use_database("dynamodb")):
+    item = await dynamodb.get_item(TableName="orders", Key={"id": {"S": order_id}})
+    return item.get("Item")
+```
+
+- `DynamoDBDatabase(region_name=None, *, endpoint_url=None, resource=False, session_kwargs=None, **client_kwargs)` hands out the aioboto3 client (or the resource with `resource=True`). Credentials come from the usual AWS places. `endpoint_url="http://localhost:8000"` points at DynamoDB Local.
+- `CosmosDatabase(url, credential, database, **client_kwargs)` hands out the database client; `db.get_container_client("orders")` reads and writes items. `credential` is an account key or an `azure.identity.aio` credential.
+- `FirestoreDatabase(project=None, *, database=None, credentials=None, **client_kwargs)` hands out the `AsyncClient`. Set `FIRESTORE_EMULATOR_HOST` to use the emulator in tests.
+
+## Any other DB-API driver
+
+`DBAPIDatabase` takes any driver that follows Python's DB-API (PEP 249). Give it a function that opens a connection:
+
+```python
+import functools
+import psycopg  # or any other DB-API driver
+
+app.add_database(DBAPIDatabase(functools.partial(psycopg.connect, "postgresql://app@db/app"), pool_size=10))
+```
+
+`DBAPIDatabase(connect, *, pool_size=5, min_size=1, acquire_timeout=10.0, ping_sql="SELECT 1", autocommits=False, transactions=True, savepoints=False, begin="BEGIN", slow_query_ms=None)`. Set `autocommits=True` for drivers that commit each statement themselves (then `transaction()` runs `begin` first), `transactions=False` for backends without transactions, and `savepoints=True` when nested transactions should use `SAVEPOINT`.
 
 ## Health checks
 
@@ -127,7 +210,7 @@ def record(database_name, statement, duration_ms, error):
     ...  # send to your metrics system
 ```
 
-Queries slower than `slow_query_ms` are logged on the `cheema.db` logger with `event="db.slow_query"`. Redis and MongoDB count connections handed out, not single commands.
+Queries slower than `slow_query_ms` are logged on the `cheema.db` logger with `event="db.slow_query"`. Redis, MongoDB and the cloud NoSQL backends count connections handed out, not single commands.
 
 ## SQLAlchemy
 

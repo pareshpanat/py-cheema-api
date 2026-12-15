@@ -68,6 +68,9 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - `app.add_database(...)` opens a pool at startup and closes it at shutdown; `use_database()` gives each request a connection, with `transaction=True` to commit or roll back with the handler
 - Built-in `SQLiteDatabase` on the standard library (worker threads, WAL, savepoints), with nothing to install
 - `PostgresDatabase` (asyncpg), `RedisDatabase` and `MongoDatabase` (PyMongo async) as the `[postgres]`, `[redis]` and `[mongodb]` extras
+- `MySQLDatabase`, `SQLServerDatabase` and `OracleDatabase` as the `[mysql]`, `[mssql]` and `[oracle]` extras
+- Warehouses for reporting routes: `DatabricksSQLDatabase`, `SnowflakeDatabase`, `BigQueryDatabase` and `DuckDBDatabase` as the `[databricks]`, `[snowflake]`, `[bigquery]` and `[duckdb]` extras
+- Cloud NoSQL: `DynamoDBDatabase`, `CosmosDatabase` and `FirestoreDatabase` as the `[dynamodb]`, `[cosmos]` and `[firestore]` extras, plus `DBAPIDatabase` for any other DB-API driver
 - Readiness route (`app.add_readiness_route("/ready")`) that pings every database, plus query counts, timings and a slow-query log
 - Async SQLAlchemy: `register_sqlalchemy()` takes `postgresql+asyncpg://` and other async URLs and hands out `AsyncSession`s
 
@@ -247,6 +250,16 @@ pip install "py-cheema-api[templates]"  # Jinja2, for Jinja2Templates
 pip install "py-cheema-api[postgres]"   # asyncpg, for PostgresDatabase
 pip install "py-cheema-api[redis]"      # redis-py, for RedisDatabase
 pip install "py-cheema-api[mongodb]"    # PyMongo, for MongoDatabase
+pip install "py-cheema-api[mysql]"      # PyMySQL, for MySQLDatabase (MySQL and MariaDB)
+pip install "py-cheema-api[mssql]"      # pyodbc, for SQLServerDatabase
+pip install "py-cheema-api[oracle]"     # python-oracledb, for OracleDatabase
+pip install "py-cheema-api[duckdb]"     # DuckDB, for DuckDBDatabase
+pip install "py-cheema-api[databricks]" # databricks-sql-connector, for DatabricksSQLDatabase
+pip install "py-cheema-api[snowflake]"  # snowflake-connector-python, for SnowflakeDatabase
+pip install "py-cheema-api[bigquery]"   # google-cloud-bigquery, for BigQueryDatabase
+pip install "py-cheema-api[dynamodb]"   # aioboto3, for DynamoDBDatabase
+pip install "py-cheema-api[cosmos]"     # azure-cosmos, for CosmosDatabase
+pip install "py-cheema-api[firestore]"  # google-cloud-firestore, for FirestoreDatabase
 ```
 
 ### Optional: Pydantic v2 compatibility
