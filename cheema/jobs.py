@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional, Protocol
 
 from .annotations import signature
+from .logs import log_event
 from .utils import call_callable
 
 
@@ -216,6 +217,7 @@ class InMemoryJobQueue:
                 job.status = "failed"
                 job.error = str(exc)
                 job.updated_at = time.time()
+                log_event("job.failed", level=40, job_id=job.id, job_name=job.name, attempts=job.attempts, error_kind=type(exc).__name__, error_message=str(exc))
         finally:
             async with self._lock:
                 self._active_jobs = max(0, self._active_jobs - 1)

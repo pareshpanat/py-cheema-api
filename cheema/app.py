@@ -25,6 +25,7 @@ from typing import (
 from urllib.parse import quote
 
 from .annotations import signature
+from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
 from .deps import (
     DependencyGroup,
     Depends,
@@ -39,6 +40,7 @@ from .deps import (
 )
 from .errors import HTTPError, NoMatchFound
 from .extensions import setup_extension
+from .logs import LoggingMiddleware, configure_logging, error_logger, log_event
 from .middleware import MiddlewareStack
 from .models import Model, compile_model_validator, compile_type_validator
 from .mounts import MountedLifespan, is_starlette_app
@@ -83,6 +85,7 @@ class RouteOptions(TypedDict, total=False):
     openapi_extra: Optional[dict[str, Any]]
     dependencies: Optional[list[Any]]
     response_class: Optional[type]
+    cache: Any
 
 @dataclass(slots=True)
 class RouteDef:
@@ -109,6 +112,7 @@ class RouteDef:
     subprotocols: Optional[list[str]] = None
     dependencies: Optional[list[Depends]] = None
     response_class: Optional[type] = None
+    cache: Optional[RouteCache] = None
 
 @dataclass(slots=True)
 class Route:
@@ -146,6 +150,7 @@ class Route:
     dependencies: list[Depends] | None = None
     response_class: Optional[type] = None
     response_headers: list[tuple[bytes, bytes]] | None = None
+    cache: Optional[RouteCache] = None
 
 
 @dataclass(slots=True)
@@ -171,27 +176,27 @@ class APIRouter:
         self.dependencies = _normalize_dependencies(dependencies)
         self._routes: list[RouteDef] = []
 
-    def route(self, method: str, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
+    def route(self, method: str, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None):
         def deco(fn: Handler):
             merged_tags = list(dict.fromkeys([*self.tags, *(tags or [])]))
             merged_dependencies = [*self.dependencies, *_normalize_dependencies(dependencies)]
             # include_router() runs elsewhere, so resolve while these names are in scope.
             prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in merged_dependencies)], types_=[response_model])
-            self._routes.append(RouteDef(method=method.upper(), path=path, handler=fn, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=merged_tags or None, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=merged_dependencies or None, response_class=response_class))
+            self._routes.append(RouteDef(method=method.upper(), path=path, handler=fn, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=merged_tags or None, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=merged_dependencies or None, response_class=response_class, cache=cache))
             return fn
         return deco
 
-    def get(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
-        return self.route("GET", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class)
+    def get(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None):
+        return self.route("GET", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class, cache=cache)
 
-    def post(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
-        return self.route("POST", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class)
+    def post(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None):
+        return self.route("POST", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class, cache=cache)
 
-    def put(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
-        return self.route("PUT", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class)
+    def put(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None):
+        return self.route("PUT", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class, cache=cache)
 
-    def delete(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
-        return self.route("DELETE", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class)
+    def delete(self, path: str, *, name: Optional[str] = None, operation_id: Optional[str] = None, response_model: Optional[Any] = None, status_code: Optional[int] = None, include_in_schema: bool = True, internal: bool = False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None):
+        return self.route("DELETE", path, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=tags, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=dependencies, response_class=response_class, cache=cache)
 
     def patch(self, path: str, **kwargs: Unpack[RouteOptions]):
         return self.route("PATCH", path, **kwargs)
@@ -208,7 +213,7 @@ class APIRouter:
         return endpoint
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -283,6 +288,13 @@ class Cheema:
         self._mount_lifespans: dict[int, MountedLifespan] = {}
         self._mount_lifespan_order: list[MountedLifespan] = []
         self._started_mounts: list[MountedLifespan] = []
+        self.cache: CacheBackend = cache if cache is not None else default_cache
+        self.log_format = log_format
+        if log_format:
+            configure_logging(log_format, level=log_level, service=title, version=version)
+            self.use_asgi(LoggingMiddleware(access_log=True if access_log is None else bool(access_log)))
+        elif access_log:
+            self.use_asgi(LoggingMiddleware(access_log=True))
         self._install_openapi_and_docs()
 
     @classmethod
@@ -484,8 +496,11 @@ class Cheema:
         self._redoc_js_url = f"{pfx}/redoc.standalone.js"
         self._openapi_cache = None
 
-    def route(self, method:str, path:str, *, name:Optional[str]=None, operation_id: Optional[str] = None, response_model:Optional[Any]=None, status_code: Optional[int] = None, include_in_schema: bool = True, internal:bool=False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None):
+    def route(self, method:str, path:str, *, name:Optional[str]=None, operation_id: Optional[str] = None, response_model:Optional[Any]=None, status_code: Optional[int] = None, include_in_schema: bool = True, internal:bool=False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None):
         method=method.upper()
+        route_cache = RouteCache.coerce(cache)
+        if route_cache is not None and method not in ("GET", "HEAD"):
+            raise ValueError(f"cache= works on GET and HEAD routes, not {method}")
         def deco(fn:Handler):
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
             prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in explicit_dependencies)], types_=[response_model])
@@ -598,6 +613,7 @@ class Cheema:
                 subprotocols=None,
                 dependencies=explicit_dependencies or None,
                 response_class=response_class,
+                cache=route_cache,
             )
             self.router.add(method, path, r)
             self._routes.append(r)
@@ -694,6 +710,14 @@ class Cheema:
         self.middleware.add_asgi(mw)
         self._rebuild_execution_chains()
         return mw
+
+    def log_event(self, name: str, *, level: int = 20, message: Optional[str] = None, **fields: Any) -> None:
+        """Write a named application event (``order.created``) on the ``cheema.events`` logger.
+
+        See :func:`cheema.logs.log_event`. The line carries the request and trace IDs when
+        written during a request.
+        """
+        log_event(name, level=level, message=message, **fields)
 
     def json_encoder(self, tp: type, fn: Callable[[Any], Any]):
         self._json_encoders[tp] = fn
@@ -831,7 +855,7 @@ class Cheema:
             merged_tags = list(dict.fromkeys([*(rd.tags or []), *extra_tags])) or None
             merged_dependencies = [*list(rd.dependencies or []), *include_dependencies]
             route_name = f"{name_prefix}{rd.name or rd.handler.__name__}" if name_prefix else rd.name
-            self.route(rd.method, path, name=route_name, operation_id=rd.operation_id, response_model=rd.response_model, status_code=rd.status_code, include_in_schema=rd.include_in_schema, internal=rd.internal, tags=merged_tags, summary=rd.summary, description=rd.description, responses=rd.responses, security=rd.security, deprecated=rd.deprecated, callbacks=rd.callbacks, webhooks=rd.webhooks, examples=rd.examples, response_description=rd.response_description, openapi_extra=rd.openapi_extra, dependencies=merged_dependencies, response_class=rd.response_class)(rd.handler)
+            self.route(rd.method, path, name=route_name, operation_id=rd.operation_id, response_model=rd.response_model, status_code=rd.status_code, include_in_schema=rd.include_in_schema, internal=rd.internal, tags=merged_tags, summary=rd.summary, description=rd.description, responses=rd.responses, security=rd.security, deprecated=rd.deprecated, callbacks=rd.callbacks, webhooks=rd.webhooks, examples=rd.examples, response_description=rd.response_description, openapi_extra=rd.openapi_extra, dependencies=merged_dependencies, response_class=rd.response_class, cache=rd.cache)(rd.handler)
 
     def on_event(self, event: str):
         if event not in ("startup", "shutdown"):
@@ -1161,6 +1185,8 @@ class Cheema:
             return JSONResponse({"error":exc.message,"detail":exc.detail}, status=exc.status, encoders=self._json_encoders)
         if isinstance(exc, TimeoutError):
             return self._error_response(408, "Request Timeout", req.path)
+        if error_logger.isEnabledFor(40):
+            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, req.method, req.path, exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
         return self._error_response(500, "Internal Server Error", req.path)
 
     def _error_response(self, status: int, message: str, path: Optional[str] = None) -> Response:
@@ -1200,6 +1226,7 @@ class Cheema:
             req.scope["cheema.route"] = "__unmatched__"
             return self._error_response(404, "Not Found", req.path)
         req.scope["cheema.route"] = route.path if route is not None else req.path
+        cache_state = None
         total = 0
 
         async def guarded_receive():
@@ -1218,7 +1245,13 @@ class Cheema:
         else:
             dep_cache={}
             kwargs, cleanups=await resolve_dependencies(route.param_specs, req=req, receive=guarded_receive, path_param_names=route.path_param_names, validate_body_fn=route.validate_body_fn, body_param_name=route.request_body_param_name, body_param_names=route.request_body_param_names, dep_cache=dep_cache, dependency_overrides=self.dependency_overrides)
+            cache_hit = None
             try:
+                if route.cache is not None:
+                    # Dependencies (auth checks, parameter validation) have run; only the handler is skipped.
+                    cache_hit, cache_state = await self._route_cache_lookup(route.cache, req)
+                    if cache_hit is not None:
+                        return cache_hit
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
                 res = await call_callable(route.handler, **call_kwargs)
                 if route.validate_response_fn is not None:
@@ -1242,6 +1275,110 @@ class Cheema:
                 resp.status = int(sub.status)
             if sub.headers:
                 resp.headers = [*list(resp.headers or []), *list(sub.headers)]
+        if cache_state is not None:
+            resp = await self._route_cache_store(route.cache, req, resp, cache_state)
+        return resp
+
+    # --- Per-route response caching -------------------------------------------------------
+
+    @staticmethod
+    def _request_header(req: Request, name: bytes) -> Optional[str]:
+        for k, v in req.scope.get("headers") or []:
+            if k.lower() == name:
+                return v.decode("latin1")
+        return None
+
+    @staticmethod
+    def _route_cache_base_key(rc: RouteCache, req: Request) -> str:
+        if rc.key is not None:
+            return "cheema:route:" + str(rc.key(req))
+        from urllib.parse import parse_qsl, urlencode
+
+        query = req.scope.get("query_string", b"").decode("latin1")
+        if query:
+            query = urlencode(sorted(parse_qsl(query, keep_blank_values=True)))
+        full_path = (req.scope.get("root_path", "") or "") + req.path
+        return f"cheema:route:GET:{full_path}?{query}"
+
+    def _route_cache_vary_key(self, base: str, names: tuple[str, ...], req: Request) -> str:
+        if not names:
+            return base
+        parts = [f"{n}={self._request_header(req, n.encode('latin1')) or ''}" for n in names]
+        return base + "|" + "&".join(parts)
+
+    async def _route_cache_lookup(self, rc: RouteCache, req: Request):
+        if req.method not in ("GET", "HEAD"):
+            return None, None
+        if rc.skip_authorized and self._request_header(req, b"authorization") is not None:
+            return None, None
+        backend = rc.backend if rc.backend is not None else self.cache
+        base = self._route_cache_base_key(rc, req)
+        names = await backend.get("cheema:vary:" + base)
+        names = tuple(names) if names else rc.vary
+        entry = await backend.get(self._route_cache_vary_key(base, names, req))
+        if entry is None:
+            return None, (backend, base)
+        status, headers, body, etag = entry
+        if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
+            kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
+            return Response(status=304, headers=kept, body=b""), None
+        return Response(status=status, headers=list(headers), body=body), None
+
+    async def _route_cache_store(self, rc: RouteCache, req: Request, resp: Response, state):
+        backend, base = state
+        if type(resp).send is not Response.send or resp.background is not None:
+            return resp
+        if int(resp.status) not in rc.statuses:
+            return resp
+        try:
+            headers = [
+                (k.encode("latin1") if isinstance(k, str) else bytes(k), v.encode("latin1") if isinstance(v, str) else bytes(v))
+                for k, v in (resp.headers or [])
+            ]
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return resp
+        vary_names = list(rc.vary)
+        sent_vary: set[str] = set()
+        for k, v in headers:
+            lk = k.lower()
+            if lk == b"set-cookie":
+                return resp
+            if lk == b"cache-control":
+                directives = v.decode("latin1").lower()
+                if "no-store" in directives or "private" in directives:
+                    return resp
+            if lk == b"vary":
+                for name in v.decode("latin1").split(","):
+                    name = name.strip().lower()
+                    if name == "*":
+                        return resp
+                    sent_vary.add(name)
+                    if name and name not in vary_names:
+                        vary_names.append(name)
+        missing_vary = [name for name in rc.vary if name not in sent_vary]
+        if missing_vary:
+            headers.append((b"vary", ", ".join(missing_vary).encode("latin1")))
+        body = bytes(resp.body)
+        etag = None
+        if rc.etag:
+            existing = [v for k, v in headers if k.lower() == b"etag"]
+            if existing:
+                etag = existing[-1].decode("latin1")
+            else:
+                etag = make_etag(body)
+                headers.append((b"etag", etag.encode("latin1")))
+        cache_control = rc.cache_control_value()
+        if cache_control and not any(k.lower() == b"cache-control" for k, _ in headers):
+            headers.append((b"cache-control", cache_control.encode("latin1")))
+        names = tuple(vary_names)
+        if names != rc.vary:
+            await backend.set("cheema:vary:" + base, list(names), ttl=rc.ttl)
+        tags = rc.tags_for(req)
+        await backend.set(self._route_cache_vary_key(base, names, req), (int(resp.status), headers, body, etag), ttl=rc.ttl, tags=tags or None)
+        resp.headers = headers
+        if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
+            kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
+            return Response(status=304, headers=kept, body=b"")
         return resp
 
     def _serve_static(self, path: str, req: Optional[Request] = None):
@@ -1311,14 +1448,17 @@ class Cheema:
                 if msg_type == "lifespan.startup":
                     try:
                         await self._run_startup()
+                        log_event("app.startup", title=self._title, version=self._version)
                         await send({"type": "lifespan.startup.complete"})
                     except Exception as exc:
+                        log_event("app.startup_failed", level=40, title=self._title, error_kind=type(exc).__name__, error_message=str(exc))
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
                         return  # the server stops after a failed startup; no shutdown follows
                 elif msg_type == "lifespan.shutdown":
                     try:
                         await self._drain_inflight_requests()
                         await self._run_shutdown()
+                        log_event("app.shutdown", title=self._title, version=self._version)
                         await send({"type": "lifespan.shutdown.complete"})
                     except Exception as exc:
                         await send({"type": "lifespan.shutdown.failed", "message": str(exc)})

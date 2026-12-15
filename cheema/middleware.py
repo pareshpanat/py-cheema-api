@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .annotations import signature
 from .cache import MemoryCache
+from .logs import log_event
 from .problem import raw_error_body
 
 HTTPMiddleware = Callable[..., Awaitable[Any]]
@@ -464,6 +465,7 @@ class RateLimitMiddleware:
                 reset_at = now + self.window_seconds
             if count >= self.max_requests:
                 retry_after = max(0, int(reset_at - now))
+                log_event("rate_limit.exceeded", level=30, key=key, path=scope.get("path", ""), limit=self.max_requests, window_seconds=self.window_seconds, retry_after=retry_after)
                 content_type, error_body = raw_error_body(scope, 429, "Too Many Requests")
                 headers = [(b"content-type", content_type)]
                 if self.include_headers:
@@ -885,6 +887,7 @@ class CSRFMiddleware:
             if method not in self.safe_methods and path not in self.exempt_paths:
                 provided = (headers.get(self.header_name) or [""])[-1].strip()
                 if not provided:
+                    log_event("csrf.rejected", level=30, reason="missing", method=method, path=path)
                     content_type, error_body = raw_error_body(scope, 403, "CSRF token missing")
                     await send(
                         {
@@ -896,6 +899,7 @@ class CSRFMiddleware:
                     await send({"type": "http.response.body", "body": error_body})
                     return
                 if not hmac.compare_digest(provided, token):
+                    log_event("csrf.rejected", level=30, reason="invalid", method=method, path=path)
                     content_type, error_body = raw_error_body(scope, 403, "CSRF token invalid")
                     await send(
                         {

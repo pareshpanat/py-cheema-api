@@ -45,6 +45,12 @@
 - Structured logging hook middleware
 - Metrics hook middleware + Prometheus endpoint
 - Tracing hooks and OpenTelemetry-compatible adapter
+- JSON logs with vendor presets, trace IDs on every line and named events: see [Logging and Caching](logging-and-caching.md)
+
+## Caching
+- Per-route response caching with `cache=` on GET routes, `ETag`/`304`, `Vary` and tags
+- `@cached` for async functions, cleared by key, tag or all at once
+- Details: [Logging and Caching](logging-and-caching.md)
 
 ## Testing workflows
 - Sync test surface: `TestClient`

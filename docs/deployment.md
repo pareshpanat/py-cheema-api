@@ -40,6 +40,7 @@ python -m cheema run main:app       # same, without the console script
 - Rotate JWT keys and secrets
 
 ## Observability deployment
+- Set `CHEEMA_LOG_FORMAT` to your log service's preset (`datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure`, `otel` or `json`) and run uvicorn with `--no-access-log` so each request is logged once
 - Add `RequestIDMiddleware`
 - Configure structured log sink via hook
 - Enable metrics hooks and optional Prometheus endpoint
