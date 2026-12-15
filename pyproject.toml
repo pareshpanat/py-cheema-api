@@ -46,6 +46,10 @@ bigquery = ["google-cloud-bigquery>=3.0"]
 dynamodb = ["aioboto3>=13.0"]
 cosmos = ["azure-cosmos>=4.5", "aiohttp>=3.9"]
 firestore = ["google-cloud-firestore>=2.11"]
+rabbitmq = ["aio-pika>=9.4"]
+sqs = ["aioboto3>=13.0"]
+sns = ["aioboto3>=13.0"]
+servicebus = ["azure-servicebus>=7.11", "aiohttp>=3.9"]
 
 [project.scripts]
 cheema = "cheema.cli:main"

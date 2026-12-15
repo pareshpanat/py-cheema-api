@@ -3,6 +3,7 @@
     cheema dev main:app            # 127.0.0.1:8000, reload on
     cheema run main:app --workers 4
     cheema openapi main:app > openapi.json
+    cheema worker main:app         # run the app's job queues apart from the API
     cheema --version
 
 Reload is stdlib-only: a supervisor process polls file modification times and restarts
@@ -12,6 +13,7 @@ the server process when a watched file changes. Serving needs uvicorn
 from __future__ import annotations
 
 import argparse
+import asyncio
 import fnmatch
 import importlib
 import json
@@ -162,6 +164,14 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
     o.add_argument("--output", "-o", default=None, metavar="FILE", help="write to FILE instead of standard output")
     o.add_argument("--indent", type=int, default=2, help="JSON indent (default: 2; 0 for compact)")
+    w = sub.add_parser("worker", help="run the app's job queues and broker consumers (no HTTP server)", description="run the app's job queues and broker consumers (no HTTP server): starts the app, runs the workers of every queue added with app.add_job_queue() and the subscribers of every broker added with app.add_broker(), and stops cleanly on Ctrl+C or SIGTERM")
+    w.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
+    w.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
+    w.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    w.add_argument("--queue", action="append", default=None, metavar="NAME", help="only run this queue (repeatable; default: every queue)")
+    w.add_argument("--concurrency", type=int, default=None, metavar="N", help="workers per queue (default: the queue's own workers setting)")
+    w.add_argument("--broker", action="append", default=None, metavar="NAME", help="only consume this broker (repeatable; default: every broker added with app.add_broker())")
+    w.add_argument("--burst", action="store_true", help="run the jobs that are due now, then exit (brokers aren't consumed)")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -222,6 +232,68 @@ def write_openapi(args: argparse.Namespace, app_ref: str) -> int:
     return 0
 
 
+def run_worker(args: argparse.Namespace, app_ref: str) -> int:
+    try:
+        app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    except (ImportError, AttributeError) as exc:
+        print(f"cheema: could not load {app_ref}: {exc}", file=sys.stderr)
+        return 1
+    queues = dict(getattr(app, "job_queues", None) or {})
+    brokers = dict(getattr(app, "brokers", None) or {})
+    if not queues and not brokers:
+        print(f"cheema: {app_ref} has no job queues or brokers; add one with app.add_job_queue(queue) or app.add_broker(broker)", file=sys.stderr)
+        return 1
+    names = list(dict.fromkeys(args.queue or queues))
+    unknown = [n for n in names if n not in queues]
+    if unknown:
+        print(f"cheema: no job queue named {', '.join(unknown)} (the app has: {', '.join(queues) or 'none'})", file=sys.stderr)
+        return 1
+    broker_names = list(dict.fromkeys(args.broker or brokers))
+    unknown = [n for n in broker_names if n not in brokers]
+    if unknown:
+        print(f"cheema: no broker named {', '.join(unknown)} (the app has: {', '.join(brokers) or 'none'})", file=sys.stderr)
+        return 1
+    if args.burst and not queues:
+        print("cheema: --burst runs job queues, and this app has none", file=sys.stderr)
+        return 1
+    if args.concurrency is not None and args.concurrency < 1:
+        print("cheema: --concurrency must be at least 1", file=sys.stderr)
+        return 1
+    for queue_name in queues:
+        if args.burst or queue_name not in names:
+            app._job_queue_workers[queue_name] = False
+        else:
+            app._job_queue_workers[queue_name] = args.concurrency if args.concurrency is not None else True
+    for broker_name in brokers:
+        app._broker_consume[broker_name] = not args.burst and broker_name in broker_names
+    running = [f"job queue {n}" for n in names] + ([] if args.burst else [f"broker {n}" for n in broker_names])
+    return asyncio.run(_worker_main(app, queues, names, burst=args.burst, running=running))
+
+
+async def _worker_main(app, queues: dict, names: list[str], *, burst: bool, running: "list[str] | None" = None) -> int:
+    await app._run_startup()
+    try:
+        if burst:
+            total = 0
+            for queue_name in names:
+                total += await queues[queue_name].run_until_empty()
+            print(f"cheema: ran {total} job(s)", file=sys.stderr, flush=True)
+            return 0
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError, ValueError):  # pragma: no cover - Windows
+                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+        print(f"cheema: worker running {', '.join(running or names)}; press Ctrl+C to stop", file=sys.stderr, flush=True)
+        await stop.wait()
+        print("cheema: stopping workers (running jobs get time to finish)", file=sys.stderr, flush=True)
+        return 0
+    finally:
+        await app._run_shutdown()
+
+
 def _server_argv(args: argparse.Namespace, app_ref: str) -> list[str]:
     argv = [sys.executable, "-m", "cheema", "run", app_ref, "--no-reload", "--host", args.host, "--port", str(args.port), "--app-dir", args.app_dir]
     if args.log_level:
@@ -265,6 +337,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("no app given and no main.py, app.py or api.py found; pass one like: cheema dev main:app")
     if args.command == "openapi":
         return write_openapi(args, app_ref)
+    if args.command == "worker":
+        return run_worker(args, app_ref)
     if args.reload and args.workers and args.workers > 1:
         parser.error("--reload and --workers can't be used together")
     if args.reload:

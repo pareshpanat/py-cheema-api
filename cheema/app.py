@@ -40,6 +40,7 @@ from .deps import (
     warn_unresolved,
 )
 from .errors import HTTPError, NoMatchFound
+from .events.bus import Event, EventBus
 from .extensions import setup_extension
 from .logs import LoggingMiddleware, configure_logging, error_logger, log_event
 from .middleware import MiddlewareStack
@@ -288,6 +289,12 @@ class Cheema:
         self._extension_hooks: list[Callable[..., Any]] = []
         self._state_resources: list[StateResourceDef] = []
         self._databases: dict[str, Any] = {}
+        self._event_bus = EventBus()
+        self._broadcasts: dict[str, Any] = {}
+        self._job_queues: dict[str, Any] = {}
+        self._job_queue_workers: dict[str, Any] = {}
+        self._brokers: dict[str, Any] = {}
+        self._broker_consume: dict[str, bool] = {}
         self._state_resource_values: list[tuple[StateResourceDef, Any]] = []
         self._problem_details = bool(problem_details)
         self._route_name_index: Optional[dict[str, Route]] = None
@@ -960,6 +967,14 @@ class Cheema:
             }
             if self._databases:
                 payload["databases"] = {name: _database_info(db) for name, db in self._databases.items()}
+            if self._event_bus.info()["listeners"]:
+                payload["events"] = self._event_bus.info()
+            if self._broadcasts:
+                payload["broadcasts"] = {name: b.info() for name, b in self._broadcasts.items()}
+            if self._job_queues:
+                payload["job_queues"] = {name: await q.stats() for name, q in self._job_queues.items()}
+            if self._brokers:
+                payload["brokers"] = {name: b.info() for name, b in self._brokers.items()}
             if extra is not None:
                 extra_value = extra()
                 if inspect.isawaitable(extra_value):
@@ -1010,6 +1025,128 @@ class Cheema:
         names = [n for n, db in self._databases.items() if getattr(db, "_cheema_readiness", True)]
         results = await asyncio.gather(*(check_database(self._databases[n], timeout=timeout) for n in names))
         return dict(zip(names, results))
+
+    # -- events, broadcast and job queues -----------------------------------------------------
+    @property
+    def events(self) -> EventBus:
+        """The app's in-process event bus (see ``on()`` and ``emit()``)."""
+        return self._event_bus
+
+    def on(self, pattern: str, fn: Optional[Callable[..., Any]] = None):
+        """Listen for app events: ``@app.on("order.created")`` or ``@app.on("order.*")``.
+
+        The listener gets the ``Event`` if its first parameter is named ``event`` (or annotated
+        ``Event``), and the event's data otherwise. Sync listeners run in the thread pool.
+        """
+        return self._event_bus.on(pattern, fn)
+
+    async def emit(self, name: str, data: Any = None, *, wait: bool = False) -> Event:
+        """Send an app event to its listeners, in the background unless ``wait=True``."""
+        return await self._event_bus.emit(name, data, wait=wait)
+
+    def add_broadcast(self, broadcast: Any, *, name: str = "main"):
+        """Connect ``broadcast`` at startup and disconnect it at shutdown. ``app.broadcasts[name]`` returns it.
+
+        Add databases it reuses (``RedisBroadcast(database=...)``) before it.
+        """
+
+        async def _open(_app):
+            await broadcast.connect()
+            log_event("broadcast.connected", broadcast=name, backend=getattr(broadcast, "kind", type(broadcast).__name__))
+            return broadcast
+
+        async def _close(b, _app):
+            await b.disconnect()
+
+        self._broadcasts[name] = broadcast
+        self.add_state_resource(f"broadcast:{name}", _open, cleanup=_close)
+        return broadcast
+
+    @property
+    def broadcasts(self) -> dict[str, Any]:
+        return dict(self._broadcasts)
+
+    def add_job_queue(self, queue: Any, *, workers: bool | int = True):
+        """Open ``queue``'s store at startup and run its workers once the app has started.
+
+        ``workers=True`` runs ``queue.workers`` workers in this process, a number runs that many, and
+        ``False`` runs none, for API processes when ``cheema worker`` runs the jobs. Add databases the
+        store reuses (``RedisJobStore(database=...)``) before it.
+        """
+        name = str(getattr(queue, "name", None) or "jobs")
+        self._job_queues[name] = queue
+        self._job_queue_workers[name] = workers
+
+        async def _open(_app):
+            await queue.connect()
+            return queue
+
+        async def _close(q, _app):
+            await q.close()
+
+        self.add_state_resource(f"job_queue:{name}", _open, cleanup=_close)
+        return queue
+
+    @property
+    def job_queues(self) -> dict[str, Any]:
+        return dict(self._job_queues)
+
+    def _job_worker_count(self, name: str, queue: Any) -> int:
+        choice = self._job_queue_workers.get(name, True)
+        if choice is True:
+            return int(getattr(queue, "workers", 1))
+        if choice is False or choice is None:
+            return 0
+        return max(0, int(choice))
+
+    def add_broker(self, broker: Any, *, consume: bool = True):
+        """Connect ``broker`` at startup and close it at shutdown. ``app.brokers[name]`` returns it.
+
+        With ``consume=True`` its subscribers run once the app has started and stop before shutdown;
+        ``False`` only publishes from this process, for API processes when ``cheema worker`` consumes.
+        """
+        name = str(getattr(broker, "name", None) or getattr(broker, "kind", None) or "broker")
+        self._brokers[name] = broker
+        self._broker_consume[name] = bool(consume)
+
+        async def _open(_app):
+            await broker.connect()
+            log_event("broker.connected", broker=name, backend=getattr(broker, "kind", type(broker).__name__))
+            return broker
+
+        async def _close(b, _app):
+            await b.close()
+
+        self.add_state_resource(f"broker:{name}", _open, cleanup=_close)
+        return broker
+
+    @property
+    def brokers(self) -> dict[str, Any]:
+        return dict(self._brokers)
+
+    async def _start_job_workers(self) -> None:
+        for name, queue in self._job_queues.items():
+            count = self._job_worker_count(name, queue)
+            if count:
+                await queue.start(count)
+        for name, broker in self._brokers.items():
+            if self._broker_consume.get(name, True):
+                await broker.start()
+
+    async def _stop_job_workers(self) -> None:
+        first: Exception | None = None
+        for broker in self._brokers.values():
+            try:
+                await broker.stop()
+            except Exception as exc:
+                first = first or exc
+        for queue in self._job_queues.values():
+            try:
+                await queue.stop()
+            except Exception as exc:
+                first = first or exc
+        if first is not None:
+            raise first
 
     def add_readiness_route(self, path: str = "/ready", *, name: str = "readiness", include_in_schema: bool = False, timeout: float = 2.0, extra_checks: Optional[dict[str, Callable[[], Any]]] = None):
         """A route that answers 200 when every database (and each extra check) is up, and 503 when one is not."""
@@ -1172,14 +1309,19 @@ class Cheema:
             raise first_exc
 
     async def _run_startup(self):
-        """State resources, then ``lifespan=``, then ``on_event("startup")`` handlers, then mounted apps."""
+        """State resources, then ``lifespan=``, then ``on_event("startup")`` handlers, then mounted apps, then job workers and broker consumers."""
         await self._startup_state_resources()
         try:
             await self._enter_lifespan()
             try:
                 await self._run_event_handlers(self._startup_handlers)
                 await self._startup_mounts()
+                await self._start_job_workers()
             except BaseException:
+                try:
+                    await self._stop_job_workers()
+                except Exception:
+                    pass
                 try:
                     await self._shutdown_mounts()
                 finally:
@@ -1195,7 +1337,7 @@ class Cheema:
     async def _run_shutdown(self):
         """The reverse of startup. Every step runs; the first error is raised at the end."""
         primary_exc: Exception | None = None
-        for step in (self._shutdown_mounts, lambda: self._run_event_handlers(self._shutdown_handlers), self._exit_lifespan, self._shutdown_state_resources):
+        for step in (self._stop_job_workers, self._drain_events, self._shutdown_mounts, lambda: self._run_event_handlers(self._shutdown_handlers), self._exit_lifespan, self._shutdown_state_resources):
             try:
                 await step()
             except Exception as exc:
@@ -1203,6 +1345,10 @@ class Cheema:
                     primary_exc = exc
         if primary_exc is not None:
             raise primary_exc
+
+    async def _drain_events(self) -> None:
+        if not await self._event_bus.drain(timeout=max(0.0, self._shutdown_drain_timeout)):
+            log_event("event.drain_timeout", level=30, pending=self._event_bus.pending)
 
     async def _invoke_resource_factory(self, fn: Callable[..., Any]):
         try:

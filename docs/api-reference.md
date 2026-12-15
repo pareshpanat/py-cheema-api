@@ -22,7 +22,10 @@ The package exports these symbols:
 - Caching: `MemoryCache`, `CacheBackend`, `RouteCache`, `cached`, `make_etag`
 - Observability: `RequestIDMiddleware`, `StructuredLoggingMiddleware`, `MetricsMiddleware`, `PrometheusMiddleware`, `TracingMiddleware`, `OpenTelemetryTracingHook`, `LogEvent`, `MetricEvent`, `get_request_id`, `set_request_id`
 - Testing: `TestClient`, `AsyncTestClient`, `WebSocketTestSession`, `TestResponse`
-- Jobs: `InMemoryJobQueue`, `RetryPolicy`, `JobRecord`, `CeleryQueueAdapter`, `RQQueueAdapter`, `RedisQueueAdapter`
+- Jobs: `InMemoryJobQueue`, `RetryPolicy`, `JobRecord`, `CeleryQueueAdapter`, `RQQueueAdapter`, `RedisQueueAdapter`, `JobQueue`, `JobStore`, `MemoryJobStore`, `SQLiteJobStore`, `RedisJobStore`
+- Events and broadcast: `EventBus`, `Event`, `Broadcast`, `BroadcastBackend`, `BroadcastMessage`, `MemoryBroadcast`, `RedisBroadcast`, `PostgresBroadcast`, `Subscriber`
+- Message brokers: `Broker`, `BrokerMessage`, `RabbitMQBroker`, `SQSBroker`, `SNSBroker`, `AzureServiceBusBroker`
+- CloudEvents: `CloudEvent`, `CloudEventResponse`, `read_cloud_event`
 
 ## Usage Quickstart
 
@@ -801,7 +804,33 @@ In-process async queue for background jobs.
 - Registration: `register(name, handler)`
 - Worker lifecycle: `start(workers=1)`, `stop()`, `join(timeout=None)`
 - Enqueue: `enqueue(name, payload=None, delay_seconds=None, run_at=None, retry=None, idempotency_key=None)`
-- Inspection: `get_job(job_id)`
+- Inspection: `get_job(job_id)`, `failed_jobs()`, `await replay(job_id)`
+
+### `JobQueue` (durable)
+
+Guide: [Events across workers](events.md#durable-jobs).
+
+- `JobQueue(store=None, *, name="jobs", workers=1, lease_seconds=60, poll_interval=0.5, stop_timeout=30, keep_succeeded=86400)`; `store` defaults to `MemoryJobStore()`
+- Stores: `MemoryJobStore()`, `SQLiteJobStore(path="cheema_jobs.db", *, table="cheema_jobs", busy_timeout=5.0)`, `RedisJobStore(url=None, *, client=None, database=None, prefix="cheema:queue", adapter_list="cheema:jobs")`
+- Registration: `register(name, handler)` or `@queue.job(name=None)`; handlers ask for `payload`, `job` and `queue` by name
+- Enqueue: `await enqueue(name, payload=None, *, delay_seconds=None, run_at=None, retry=None, idempotency_key=None)` returns the job ID
+- Inspection: `get_job(id)`, `jobs(status="queued", limit=100)`, `failed_jobs(limit=100)`, `counts()`, `stats()`; `replay(job_id)` queues a failed job again
+- Running: `start(workers=None)`, `stop()`, `run_once()`, `run_until_empty(timeout=None)`
+- App: `app.add_job_queue(queue, *, workers=True)`, `app.job_queues`; `cheema worker app:app [--queue NAME] [--broker NAME] [--concurrency N] [--burst]`
+
+## 10a. Events, Broadcast, Brokers and CloudEvents
+
+Guide: [Events across workers](events.md).
+
+- App events: `@app.on(pattern)`, `await app.emit(name, data=None, *, wait=False)`, `app.events` (an `EventBus(max_pending=10000)` with `on`, `off`, `listeners`, `emit`, `drain(timeout)`, `info()`)
+- `Broadcast(backend=None, *, max_queue=1000)`: `connect()`, `disconnect()`, `publish(channel, message)`, `subscribe(channel, *, max_queue=None)` (async context manager), `relay(channel, manager, *, group=None)`, `sse(channel, *, event=None, json_data=False)`, `info()`; backends `MemoryBroadcast()`, `RedisBroadcast(url=None, *, client=None, database=None, prefix="", poll_timeout=1.0)`, `PostgresBroadcast(dsn=None, *, database=None, connect_kwargs=None)`; `app.add_broadcast(broadcast, *, name="main")`, `app.broadcasts`
+- Brokers: `@broker.subscriber(source, *, concurrency=1, **options)`, `await broker.publish(target, message, *, headers=None, content_type=None, **options)`, `start()`, `stop()`, `info()`; `app.add_broker(broker, *, consume=True)`, `app.brokers`
+  - `RabbitMQBroker(url="amqp://guest:guest@localhost/", *, name=None, prefetch=10, exchange_type="topic", durable=True, connect_kwargs=None)`; subscriber options `exchange`, `routing_key`, `arguments`, `requeue`; publish option `exchange`
+  - `SQSBroker(*, region_name=None, endpoint_url=None, wait_seconds=20, batch_size=10, visibility_timeout=None, unwrap_sns=True, session_kwargs=None)`; publish options `delay_seconds`, `message_group_id`, `deduplication_id`
+  - `SNSBroker(*, region_name=None, endpoint_url=None, topic_arn_prefix=None, session_kwargs=None)`; publish only, options `subject`, `message_group_id`, `deduplication_id`
+  - `AzureServiceBusBroker(connection_string=None, *, namespace=None, credential=None, max_messages=10, max_wait_time=5.0)`; subscriber option `subscription`; publish options `topic`, `message_id`, `subject`, `session_id`
+- `BrokerMessage`: `body`, `source`, `content_type`, `headers`, `id`, `delivery_count`, `raw`, `text()`, `json()`, `data`
+- CloudEvents: `CloudEvent(type, source, data=None, id=..., time=..., subject=None, datacontenttype=None, dataschema=None, extensions={})` with `to_http(mode="structured")`, `from_http(headers, body)`, `to_json()`, `from_json()`, `to_dict()`, `from_dict()`, `validate()`; `CloudEventResponse(event, *, mode="structured", status=200, headers=None, background=None)`; `read_cloud_event` as a dependency
 
 ### Retry and records
 

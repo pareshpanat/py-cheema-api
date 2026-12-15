@@ -88,7 +88,14 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Background jobs
 - Background job primitives: `InMemoryJobQueue` with retries, delay/schedule, and idempotency keys
+- Durable `JobQueue` with `SQLiteJobStore` or `RedisJobStore`: leases, retries, a dead-letter list with replay, and `cheema worker` to run workers in their own process
 - Queue adapters: `CeleryQueueAdapter`, `RQQueueAdapter`, `RedisQueueAdapter`
+
+### Events and messaging
+- App events: `@app.on("user.*")` listeners and `await app.emit(...)`
+- `Broadcast` pub/sub channels across workers on Redis or Postgres, with WebSocket relay and SSE streams
+- Message brokers with one small API: `RabbitMQBroker`, `SQSBroker`, `SNSBroker` and `AzureServiceBusBroker` as the `[rabbitmq]`, `[sqs]`, `[sns]` and `[servicebus]` extras
+- CloudEvents 1.0 (`CloudEvent`, `read_cloud_event`, `CloudEventResponse`) in structured and binary modes
 
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
@@ -260,6 +267,10 @@ pip install "py-cheema-api[bigquery]"   # google-cloud-bigquery, for BigQueryDat
 pip install "py-cheema-api[dynamodb]"   # aioboto3, for DynamoDBDatabase
 pip install "py-cheema-api[cosmos]"     # azure-cosmos, for CosmosDatabase
 pip install "py-cheema-api[firestore]"  # google-cloud-firestore, for FirestoreDatabase
+pip install "py-cheema-api[rabbitmq]"   # aio-pika, for RabbitMQBroker
+pip install "py-cheema-api[sqs]"        # aioboto3, for SQSBroker
+pip install "py-cheema-api[sns]"        # aioboto3, for SNSBroker
+pip install "py-cheema-api[servicebus]" # azure-servicebus, for AzureServiceBusBroker
 ```
 
 ### Optional: Pydantic v2 compatibility
@@ -289,6 +300,7 @@ Open:
 - Deployment: `docs/deployment.md`
 - Logging and caching: `docs/logging-and-caching.md`
 - Databases: `docs/databases.md`
+- Events across workers: `docs/events.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
 - Migrating from FastAPI: `MIGRATION.md`

@@ -44,6 +44,8 @@ class JobRecord:
     error: Optional[str] = None
     created_at: float = field(default_factory=lambda: time.time())
     updated_at: float = field(default_factory=lambda: time.time())
+    lease_until: Optional[float] = None
+    worker: Optional[str] = None
 
 
 class JobQueueAdapter(Protocol):
@@ -59,21 +61,28 @@ def _run_at_timestamp(*, delay_seconds: float | None = None, run_at: datetime | 
     return time.time() + max(0.0, float(delay_seconds or 0.0))
 
 
-async def _call_job_handler(handler: Callable[..., Any], payload: Any, *, job: JobRecord, queue: "InMemoryJobQueue"):
+async def _call_job_handler(handler: Callable[..., Any], payload: Any, *, job: JobRecord, queue: Any):
+    """Call a job handler with what it asks for: ``payload``, ``job`` and ``queue`` by name, or the payload alone.
+
+    The arguments are worked out from the signature before the call, so a TypeError raised inside the
+    handler is the job's error and the handler never runs twice.
+    """
     kwargs = {"payload": payload, "job": job, "queue": queue}
     try:
-        sig = signature(handler)
-        params = sig.parameters
-        if "payload" in params:
-            return await call_callable(handler, **kwargs)
-        if len(params) == 0:
-            return await call_callable(handler)
-        if len(params) == 1:
-            return await call_callable(handler, payload)
-        filtered = {k: v for k, v in kwargs.items() if k in params}
-        return await call_callable(handler, **filtered)
+        params = signature(handler).parameters
     except (TypeError, ValueError):
         return await call_callable(handler, payload)
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return await call_callable(handler, **kwargs)
+    named = {k: v for k, v in kwargs.items() if k in params}
+    if named:
+        rest = [p for name, p in params.items() if name not in named and p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        if rest and "payload" not in named:
+            return await call_callable(handler, payload, **named)
+        return await call_callable(handler, **named)
+    if len(params) == 0:
+        return await call_callable(handler)
+    return await call_callable(handler, payload)
 
 
 class InMemoryJobQueue:
@@ -94,6 +103,21 @@ class InMemoryJobQueue:
 
     def get_job(self, job_id: str) -> Optional[JobRecord]:
         return self._jobs.get(job_id)
+
+    def failed_jobs(self) -> list[JobRecord]:
+        """Jobs that ran out of retries (the dead-letter list), newest first."""
+        return sorted((j for j in self._jobs.values() if j.status == "failed"), key=lambda j: j.updated_at, reverse=True)
+
+    async def replay(self, job_id: str) -> bool:
+        """Queue a failed job again with its attempts reset. Returns False if it isn't failed."""
+        job = self._jobs.get(job_id)
+        if job is None or job.status != "failed":
+            return False
+        job.status, job.attempts, job.error = "queued", 0, None
+        job.run_at = job.updated_at = time.time()
+        await self._schedule_job(job)
+        log_event("job.replayed", job_id=job.id, job_name=job.name)
+        return True
 
     async def enqueue(
         self,
