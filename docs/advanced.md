@@ -60,6 +60,13 @@
 - RabbitMQ, SQS, SNS and Azure Service Bus brokers, CloudEvents, and a FastStream recipe for Kafka and NATS
 - Details: [Events across workers](events.md)
 
+## Data and dashboards
+- `CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` stream rows; `table_response()` lets `?format=` or `Accept` choose
+- Handlers can return pandas, polars, pyarrow, DuckDB or DB-API cursor results as they are
+- `app.mount(..., auth=...)` and `login_required()` put the session login in front of mounted apps
+- `mount_streamlit()` serves a Streamlit dashboard under the API
+- Details: [Data and dashboards](data-and-dashboards.md)
+
 ## Caching
 - Per-route response caching with `cache=` on GET routes, `ETag`/`304`, `Vary` and tags
 - `@cached` for async functions, cleared by key, tag or all at once

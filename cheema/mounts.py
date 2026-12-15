@@ -1,4 +1,5 @@
-"""Helpers for ASGI apps mounted with ``Cheema.mount()`` / ``Cheema.mount_host()``.
+"""Helpers for ASGI apps mounted with ``Cheema.mount()`` / ``Cheema.mount_host()``: lifespan
+forwarding, the ``login_required()`` gate and ``mount_streamlit()``.
 
 Two things other ASGI apps expect from the app they are mounted in:
 
@@ -14,7 +15,9 @@ Two things other ASGI apps expect from the app they are mounted in:
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Optional
+import os
+from typing import Any, Callable, Optional, Union
+from urllib.parse import quote
 
 _DONE = object()
 
@@ -118,3 +121,109 @@ class MountedLifespan:
             await task
         except BaseException:
             pass
+
+
+def login_required(
+    key: str = "user",
+    *,
+    login_url: Optional[str] = None,
+    next_param: str = "next",
+    check: Optional[Callable[[Any], Any]] = None,
+) -> Callable[[Any], Any]:
+    """Build an ``auth=`` gate for ``mount()`` from the session login the API already uses.
+
+    The gate lets a request through when ``request.session[key]`` is set (it needs
+    ``SessionMiddleware``) and returns that value, which the mounted app finds in
+    ``scope["cheema.mount_auth"]``. ``check`` is an optional extra test on that value,
+    such as a role; when it fails the answer is 403.
+
+    Signed-out page requests (``GET`` and ``HEAD``) are sent to ``login_url`` when you
+    give one, with the page they asked for in ``?next=``; everything else gets a 401.
+    WebSockets are closed with code 1008 either way.
+    """
+    from .errors import HTTPError
+    from .response import RedirectResponse
+
+    if login_url is not None and not login_url.startswith("/"):
+        raise ValueError("login_url must be a path on this site, starting with /")
+
+    def gate(request: Any) -> Any:
+        session = request.scope.get("cheema.session")
+        user = session.get(key) if isinstance(session, dict) else None
+        if not user:
+            if login_url is not None and request.scope.get("type") == "http" and request.scope.get("method") in ("GET", "HEAD"):
+                here = (request.scope.get("root_path", "") or "") + (request.scope.get("path", "") or "/")
+                query = request.scope.get("query_string", b"")
+                if query:
+                    here += "?" + query.decode("latin1")
+                sep = "&" if "?" in login_url else "?"
+                return RedirectResponse(f"{login_url}{sep}{next_param}={quote(here, safe='/')}", status=303)
+            raise HTTPError(401, "Unauthorized")
+        if check is not None and not check(user):
+            raise HTTPError(403, "Forbidden")
+        return user
+
+    return gate
+
+
+
+def _need_streamlit() -> Any:
+    try:
+        return __import__("streamlit.starlette", fromlist=["App"])
+    except ImportError as exc:
+        raise RuntimeError("mount_streamlit() needs Streamlit 1.68 or newer: pip install 'py-cheema-api[streamlit]'") from exc
+
+
+def mount_streamlit(
+    app: Any,
+    prefix: str,
+    script: Union[str, "os.PathLike[str]", Any],
+    *,
+    name: Optional[str] = None,
+    auth: Optional[Callable[..., Any]] = None,
+    **app_kwargs: Any,
+) -> Any:
+    """Mount a Streamlit script (or an ``st.App`` you built) at ``prefix``.
+
+    ``script`` is the path of the Streamlit script; ``app_kwargs`` (``secrets=``,
+    ``lifespan=``, ``routes=``, ``middleware=`` ...) go to ``st.App``. You can also pass
+    an ``st.App`` you built yourself.
+
+    What the helper wires up for you:
+
+    * Streamlit's runtime starts and stops with this app's own startup and shutdown
+      (through ``st.App.lifespan()``), so your ``st.App(lifespan=...)`` hooks run too.
+    * Requests reach Streamlit with the full path and ``root_path`` it expects, so its
+      pages, assets and WebSocket work under the prefix.
+    * ``name`` lets ``app.url_path_for(name, path="/")`` build links to the dashboard.
+    * ``auth`` gates every page and WebSocket, as ``mount(..., auth=)`` does; pass
+      ``login_required(login_url="/login")`` to reuse the session login.
+
+    Returns the ``st.App``.
+    """
+    if isinstance(script, (str, os.PathLike)):
+        st_app = _need_streamlit().App(script, **app_kwargs)
+    else:
+        if app_kwargs:
+            raise TypeError("app_kwargs are only used when script is a path")
+        st_app = script
+    if not callable(getattr(st_app, "lifespan", None)):
+        raise TypeError("mount_streamlit() needs a script path or a streamlit st.App")
+
+    lifespan_factory = st_app.lifespan()
+    contexts: list[Any] = []
+
+    async def _start_streamlit():
+        ctx = lifespan_factory(st_app)
+        await ctx.__aenter__()
+        contexts.append(ctx)
+
+    async def _stop_streamlit():
+        while contexts:
+            ctx = contexts.pop()
+            await ctx.__aexit__(None, None, None)
+
+    app.on_event("startup")(_start_streamlit)
+    app.on_event("shutdown")(_stop_streamlit)
+    app.mount(prefix, st_app, name=name, lifespan=False, full_path=True, auth=auth)
+    return st_app

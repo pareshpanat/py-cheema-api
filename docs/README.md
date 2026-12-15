@@ -12,6 +12,7 @@ PyPI package: https://pypi.org/project/py-cheema-api/
 - Logging and Caching: `logging-and-caching.md`
 - Databases: `databases.md`
 - Events across workers: `events.md`
+- Data and dashboards: `data-and-dashboards.md`
 - Why py-cheema-api: `why-py-cheema-api.md`
 
 ## Publish on GitHub Pages
