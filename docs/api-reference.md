@@ -17,6 +17,8 @@ The package exports these symbols:
 - Validation models: `Model`, `field`, `field_validator`, `model_validator`, `type_validator`
 - Security helpers: `api_key_auth`, `bearer_auth`, `jwt_auth`, `oauth2_bearer`, `oauth2_authorization_code`, `oauth2_client_credentials`, `csrf_token`, `csrf_protect`, `JWKSCache`, `websocket_token_auth`, `websocket_jwt_auth`
 - Middleware: `CORSMiddleware`, `GZipMiddleware`, `CompressionMiddleware`, `RateLimitMiddleware`, `ResponseCacheMiddleware`, `TrustedHostMiddleware`, `SessionMiddleware`, `CSRFMiddleware`, `HTTPSRedirectMiddleware`, `ProxyHeadersMiddleware`, `MemorySessionBackend`
+- Logging: `configure_logging`, `JSONFormatter`, `LoggingMiddleware`, `TraceContext`, `get_trace_context`, `log_event`
+- Caching: `MemoryCache`, `CacheBackend`, `RouteCache`, `cached`, `make_etag`
 - Observability: `RequestIDMiddleware`, `StructuredLoggingMiddleware`, `MetricsMiddleware`, `PrometheusMiddleware`, `TracingMiddleware`, `OpenTelemetryTracingHook`, `LogEvent`, `MetricEvent`, `get_request_id`, `set_request_id`
 - Testing: `TestClient`, `AsyncTestClient`, `WebSocketTestSession`, `TestResponse`
 - Jobs: `InMemoryJobQueue`, `RetryPolicy`, `JobRecord`, `CeleryQueueAdapter`, `RQQueueAdapter`, `RedisQueueAdapter`
@@ -286,8 +288,13 @@ CheemaSettings(
     title="py-cheema-api",
     version="0.1.0",
     problem_details=False,
+    log_format=None,
+    log_level="INFO",
+    access_log=None,
 )
 ```
+
+`CHEEMA_LOG_FORMAT`, `CHEEMA_LOG_LEVEL` and `CHEEMA_ACCESS_LOG` set the logging options below.
 
 `CHEEMA_PROBLEM_DETAILS=true` turns on problem-details errors from the environment.
 
@@ -646,7 +653,7 @@ Add middleware via `app.use(...)` or `app.use_asgi(...)`.
 - `CompressionMiddleware(minimum_size=500, prefer=None, brotli_quality=5, gzip_level=6, deflate_level=6)`
 - `RateLimitMiddleware(max_requests=60, window_seconds=60, key_fn=None, include_headers=True)`
 - `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None)`
-- `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None)` and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size` and `max_entries`.
+- `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None, tags=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None, tags=None)`, `invalidate(tag=None, tags=None, prefix=None)` (returns the number removed) and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size`, `max_entries` and `tags`.
 - `TrustedHostMiddleware(allowed_hosts)`
 - `SessionMiddleware(secret_key, cookie_name="session", max_age=1209600, same_site="Lax", https_only=False, path="/", domain=None, http_only=True, partitioned=False, signer_salt="cheema.session", signer_digest="sha256", secret_key_fallbacks=None, backend=None, session_id_bytes=24)`
 - `CSRFMiddleware(cookie_name="csrftoken", header_name="x-csrf-token", safe_methods=None, exempt_paths=None, use_session=True, session_key="csrf_token", same_site="Lax", https_only=False, path="/", domain=None)`
@@ -672,6 +679,27 @@ Helpers:
 
 - `get_request_id()`
 - `set_request_id(request_id)`
+
+### Logging
+
+Guide: [Logging and Caching](logging-and-caching.md).
+
+- `Cheema(log_format=None, log_level="INFO", access_log=None)`: `log_format` installs a JSON handler on the root logger and adds `LoggingMiddleware`. `access_log=True` without a format adds only the middleware.
+- `configure_logging(format="json", *, level="INFO", stream=None, handler=None, root=True, service=None, version=None, environment=None, project=None, static_fields=None)`: returns the handler. Calling it again replaces the handler it installed.
+- `JSONFormatter(preset="json", *, service=None, version=None, environment=None, project=None, host=None, static_fields=None)`: presets `json`, `datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure`, `otel` (`cheema.logs.LOG_FORMATS`).
+- `LoggingMiddleware(access_log=True, request_id_header="x-request-id", skip_paths=None, id_generator=None)`: ASGI middleware (`app.use_asgi(...)`) that sets the request and trace context and writes the access line on `cheema.access`.
+- `TraceContext(trace_id, span_id, parent_span_id=None, sampled=False)` with `traceparent()`; `get_trace_context()` returns the current one or `None`.
+- `log_event(name, *, level=logging.INFO, message=None, **fields)` and `app.log_event(...)`: a line on `cheema.events` with `event=name`.
+- Loggers: `cheema` (has a `NullHandler`), `cheema.access`, `cheema.error` (unhandled exceptions), `cheema.events`.
+
+### Caching
+
+- `cache=` on `get`/`route` (GET and HEAD only): seconds, `True` or a `RouteCache`.
+- `RouteCache(ttl=60.0, key=None, vary=(), tags=(), cache_control=None, etag=True, statuses={200}, skip_authorized=True, backend=None)`: `key` and `tags` may be functions of the request; `cache_control=True` sends `max-age=<ttl>`.
+- `Cheema(cache=None)`: the store for cached routes, available as `app.cache` (default: the shared `cheema.cache.default_cache`).
+- `cached(ttl=60.0, *, key=None, tags=(), cache=None, namespace=None)`: decorator for async functions. The wrapper has `invalidate(*args, **kwargs)`, `cache_clear()` and `cache_key(*args, **kwargs)`.
+- `CacheBackend`: protocol with async `get`, `set(key, value, *, ttl=None, tags=None)`, `delete` and `invalidate(*, tag=None, tags=None, prefix=None)`.
+- `make_etag(data, *, weak=False)`; `cheema.cache.etag_matches(if_none_match, etag)`.
 
 ## 9. Testing Helpers
 

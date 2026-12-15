@@ -50,7 +50,8 @@ class RequestIDMiddleware:
                 return
 
             headers = _header_map(scope.get("headers"))
-            request_id = headers.get(self.header_name) or self.generator()
+            # Reuse an ID that an outer middleware (such as LoggingMiddleware) already chose.
+            request_id = scope.get("cheema.request_id") or headers.get(self.header_name) or self.generator()
             scope["cheema.request_id"] = request_id
             token = _request_id_ctx.set(request_id)
             try:

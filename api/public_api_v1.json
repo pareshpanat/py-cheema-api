@@ -97,5 +97,15 @@
   "NoMatchFound",
   "ProblemDetailsResponse",
   "Path",
-  "status"
+  "status",
+  "RouteCache",
+  "cached",
+  "CacheBackend",
+  "make_etag",
+  "LoggingMiddleware",
+  "JSONFormatter",
+  "TraceContext",
+  "configure_logging",
+  "get_trace_context",
+  "log_event"
 ]

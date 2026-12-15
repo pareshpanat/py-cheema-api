@@ -1,0 +1,193 @@
+# Logging and caching
+
+New in 1.1.0. Everything here is in the standard library: no extra installs.
+
+## Logging
+
+### Turn it on
+
+```python
+from cheema import Cheema
+
+app = Cheema(title="orders", version="2.3.0", log_format="json")
+```
+
+`log_format=` does two things:
+
+1. Sends every log line in the process (yours and your libraries') to stdout as one JSON object per line.
+2. Adds an access log line for every request, with the request ID and trace ID on every line written while the request runs.
+
+Pass `access_log=False` to keep the IDs but drop the access lines. `log_level=` sets the level (default `INFO`).
+
+The same settings come from the environment through `CheemaSettings` / `Cheema.from_env()`:
+
+| Variable | Meaning |
+|---|---|
+| `CHEEMA_LOG_FORMAT` | `json`, `datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure` or `otel` |
+| `CHEEMA_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, ... |
+| `CHEEMA_ACCESS_LOG` | `true` / `false` |
+
+When you run under uvicorn, pass `--no-access-log` so you don't get two access lines per request.
+
+With no `log_format=`, py-cheema-api prints nothing: its loggers have a `NullHandler`, as libraries should.
+
+### What a line looks like
+
+```python
+import logging
+log = logging.getLogger("orders")
+
+@app.post("/orders")
+async def create_order():
+    log.info("order created", extra={"order_id": 17})
+    return {"id": 17}
+```
+
+```json
+{"timestamp": "2026-12-15T21:04:11.532Z", "level": "INFO", "logger": "orders", "message": "order created",
+ "service": "orders", "request_id": "9f1c...", "trace_id": "0af7651916cd43dd8448eb211c80319c",
+ "span_id": "5d1e3b1a2c4f6a7b", "order_id": 17}
+```
+
+Fields passed with `extra=` are added to the line. Exceptions logged with `log.exception(...)` get an `error` object with `kind`, `message` and `stack`.
+
+### Request and trace IDs
+
+- The request ID comes from the `x-request-id` header if the caller sent one, otherwise a new one is made. `RequestIDMiddleware` and the access log share the same ID.
+- A W3C `traceparent` header continues the caller's trace: lines carry its trace ID, and the caller's span becomes the parent. Without one, each request starts a new trace.
+- If OpenTelemetry is installed and a span is active, its trace and span IDs are used instead.
+- `get_trace_context()` returns the current `TraceContext` (with `.traceparent()` to pass on to services you call).
+
+### Access log
+
+One line per request on the `cheema.access` logger, with an `http` object: method, path, query, route template, status code, duration in milliseconds, response size, client IP, user agent and protocol. 5xx responses are logged at `ERROR`. Unhandled exceptions are also logged on `cheema.error` with their traceback.
+
+For more control, add the middleware yourself:
+
+```python
+from cheema import LoggingMiddleware
+
+app.use_asgi(LoggingMiddleware(skip_paths=["/health"], request_id_header="x-correlation-id"))
+```
+
+### Vendor presets
+
+`log_format=` picks field names that each service reads without extra setup:
+
+| Preset | Made for | Notable fields |
+|---|---|---|
+| `json` | anything | `timestamp`, `level`, `logger`, `message`, `trace_id`, `span_id` |
+| `datadog` | Datadog | `status`, `dd.trace_id`/`dd.span_id` (decimal, for log and trace correlation), `dd.service`/`env`/`version`, standard `http.*` and `network.client.ip`, `duration` in ns |
+| `newrelic` | New Relic | epoch-ms `timestamp`, `trace.id`, `span.id`, `entity.name`, `hostname`, `error.class` |
+| `gelf` | Graylog | GELF 1.1: `short_message`, `full_message`, syslog `level`, extra fields prefixed with `_` |
+| `cloudwatch` | AWS CloudWatch | same as `json`, which Logs Insights reads directly |
+| `gcp` | Google Cloud Logging | `severity`, `logging.googleapis.com/trace` (with `project=` or `GOOGLE_CLOUD_PROJECT`), `spanId`, `httpRequest` |
+| `azure` | Azure Monitor | `operation_Id`, `operation_ParentId`, `cloud_RoleName`, Application Insights levels |
+| `otel` | OpenTelemetry collectors | `severity_number`, `body`, `attributes` with semantic-convention keys, `resource` |
+
+Service name, version and environment come from `Cheema(title=, version=)`, or from `DD_SERVICE` / `OTEL_SERVICE_NAME`, `DD_VERSION` and `DD_ENV`.
+
+To configure logging without an app (a worker, a script):
+
+```python
+from cheema import configure_logging
+
+configure_logging("gcp", level="INFO", service="billing-worker", project="my-project")
+```
+
+Calling it again replaces the handler it installed rather than adding a second one. `root=False` limits it to the `cheema` loggers.
+
+### Named application events
+
+```python
+app.log_event("order.created", order_id=17, total=42.5)
+```
+
+Events go to the `cheema.events` logger with an `event` field, so you can search and alert on them by name. py-cheema-api logs these itself:
+
+| Event | Level | When |
+|---|---|---|
+| `app.startup` / `app.shutdown` | INFO | lifespan start and end |
+| `app.startup_failed` | ERROR | a startup handler raised |
+| `rate_limit.exceeded` | WARNING | `RateLimitMiddleware` returned 429 |
+| `csrf.rejected` | WARNING | `CSRFMiddleware` rejected a request |
+| `job.failed` | ERROR | an `InMemoryJobQueue` job used up its retries |
+
+`log_event()` does the same outside an app.
+
+## Caching
+
+### Cache a route
+
+```python
+@app.get("/products/{pid}", cache=60)
+async def product(pid: int):
+    ...
+```
+
+`cache=` takes seconds, `True` (60 seconds) or a `RouteCache` for more options. Only GET routes can be cached. While the entry is fresh, the handler is skipped and the stored response is sent. Dependencies still run on every request, so auth checks on the route keep working.
+
+Every cached response gets an `ETag`. A request with a matching `If-None-Match` gets `304 Not Modified` with no body.
+
+```python
+from cheema import RouteCache
+
+@app.get(
+    "/catalog",
+    cache=RouteCache(
+        ttl=300,
+        vary=("accept-language",),           # separate entries per language
+        cache_control="public, max-age=60",  # or True for "max-age=<ttl>"
+        tags=("catalog",),                   # or a function of the request
+    ),
+)
+async def catalog():
+    ...
+```
+
+What is **not** cached:
+
+- requests with an `Authorization` header (set `skip_authorized=False` and `vary=("authorization",)` if you want per-token entries)
+- responses other than 200 (change with `statuses=`)
+- responses with `Set-Cookie`, `Cache-Control: no-store` or `private`, or `Vary: *`
+- streaming responses and responses with background tasks
+
+A `Vary` header set by the handler is respected: entries are kept per value of those headers.
+
+The cache key is the method, path and sorted query string. If the response depends on something else, such as the user from a cookie, pass `key=` (a function of the request) or don't cache the route.
+
+### Clear by tag
+
+```python
+@app.get("/products/{pid}", cache=RouteCache(ttl=300, tags=lambda r: ["products", f"product:{r.path_params['pid']}"]))
+async def product(pid: str): ...
+
+@app.put("/products/{pid}")
+async def update_product(pid: str):
+    ...
+    await app.cache.invalidate(tag=f"product:{pid}")
+```
+
+`invalidate()` also takes `tags=[...]` or `prefix="..."` and returns how many entries it removed.
+
+### Cache any async function
+
+```python
+from cheema import cached
+
+@cached(ttl=300, tags=["prices"])
+async def exchange_rate(currency: str) -> float:
+    ...
+
+await exchange_rate("EUR")               # runs once, then served from the cache
+await exchange_rate.invalidate("EUR")    # forget one result
+await exchange_rate.cache_clear()        # forget all of them
+```
+
+Concurrent calls with the same arguments share one call. Exceptions are not cached. `key=` replaces the default key (built from the arguments) and `namespace=` replaces the function's dotted name in it.
+
+### Where entries live
+
+Routes and `@cached` use `app.cache`, which defaults to one in-memory `MemoryCache` shared by the process (`cheema.cache.default_cache`). Pass `Cheema(cache=...)` or `@cached(cache=...)` to use another store. Any object with async `get`, `set`, `delete` and `invalidate` methods (the `CacheBackend` protocol) works, so a Redis-backed store can be dropped in.
+
+Entries are per process. With several workers, each one has its own cache.

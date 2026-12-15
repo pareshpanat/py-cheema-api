@@ -69,7 +69,12 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
 - Graceful shutdown request draining (`shutdown_drain_timeout`)
 - Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
-- Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers
+- Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers, with tags and `invalidate(tag=...)`
+- JSON logs with one switch (`Cheema(log_format="json")`): request and trace IDs on every line, W3C `traceparent` continuation and a default access log
+- Log presets for Datadog, New Relic, Graylog (GELF), CloudWatch, Google Cloud and Azure Monitor, plus OpenTelemetry field names
+- Named application events (`app.log_event("order.created", ...)`), with built-in events for startup, rate limits, CSRF rejections and failed jobs
+- Per-route response caching (`@app.get(..., cache=60)`) with `ETag`/`304`, `Cache-Control`, `Vary` and tag invalidation
+- `@cached` decorator for any async function, with single-flight calls and clearing by tag
 
 ### Background jobs
 - Background job primitives: `InMemoryJobQueue` with retries, delay/schedule, and idempotency keys
@@ -259,6 +264,7 @@ Open:
 - Tutorial: `docs/tutorial.md`
 - Advanced: `docs/advanced.md`
 - Deployment: `docs/deployment.md`
+- Logging and caching: `docs/logging-and-caching.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
 - Migrating from FastAPI: `MIGRATION.md`

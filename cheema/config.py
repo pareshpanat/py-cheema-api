@@ -34,6 +34,9 @@ class CheemaSettings:
     title: str = "py-cheema-api"
     version: str = "0.1.0"
     problem_details: bool = False
+    log_format: Optional[str] = None
+    log_level: str = "INFO"
+    access_log: Optional[bool] = None
 
     @classmethod
     def from_env(cls, *, prefix: str = "CHEEMA_"):
@@ -65,6 +68,9 @@ class CheemaSettings:
             title=get("TITLE") or "py-cheema-api",
             version=get("VERSION") or "0.1.0",
             problem_details=_parse_bool(get("PROBLEM_DETAILS"), False),
+            log_format=get("LOG_FORMAT") or None,
+            log_level=get("LOG_LEVEL") or "INFO",
+            access_log=None if get("ACCESS_LOG") in (None, "") else _parse_bool(get("ACCESS_LOG"), True),
         )
 
     def to_cheema_kwargs(self) -> dict:
@@ -85,4 +91,7 @@ class CheemaSettings:
             "title": self.title,
             "version": self.version,
             "problem_details": self.problem_details,
+            "log_format": self.log_format,
+            "log_level": self.log_level,
+            "access_log": self.access_log,
         }
