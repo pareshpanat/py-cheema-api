@@ -53,6 +53,27 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 
 ## What's New
 
+### v1.0.6
+
+Fixes:
+
+- A `response_model` with `datetime`, `date`, `time` or `UUID` fields now accepts those objects, so a handler can return `datetime.now()` instead of an ISO string. A `datetime` at exactly midnight is accepted for a `date` field, as in Pydantic; any other time is a validation error. Strings are parsed as before.
+- The OpenAPI document lists the query, path, header, cookie and form parameters of dependencies: functions, classes used with `Depends()`, nested dependencies and `dependencies=[...]` on the app, routers and routes. A parameter used by more than one dependency is listed once.
+- OpenAPI paths no longer include path converters: `/items/{item_id:int}` is documented as `/items/{item_id}`. Routing still applies the converter, and an unannotated path parameter takes its type from it (`int`, `float`, `uuid`).
+- OpenAPI no longer lists `response: Response` as a query parameter, or a body model parameter as a query parameter as well as the request body.
+- `Query()`, `Header()`, `Cookie()`, `Form()` and `Body()` parameters without a default are documented as required, matching what the app enforces.
+- The PyPI page links to the documentation site as its Homepage.
+
+#### Upgrading from 1.0.5
+
+Nothing changes at runtime except that response models accept date, time and UUID objects. Generated clients and tests that compare the OpenAPI document may notice the changes:
+
+| Case | Before | 1.0.6 | What you may need to change |
+|---|---|---|---|
+| Path with a converter, such as `/items/{item_id:int}` | OpenAPI path key `/items/{item_id:int}` | `/items/{item_id}` | Update snapshots or clients that used the old key |
+| Route with dependencies that read query, header, cookie or form values | those parameters were missing | they are listed | Regenerate clients to get the new parameters |
+| `Query()`/`Header()`/`Body()`... without a default | documented as optional | documented as required | Nothing; requests without them already returned `422` |
+
 ### v1.0.5
 
 Closer FastAPI parity:
@@ -163,7 +184,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.0.5
+- Current status: v1.0.6
 
 ## Install
 

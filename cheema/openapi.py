@@ -5,12 +5,14 @@ import inspect
 import json
 import types
 from typing import Any, Dict, Set, Union, get_args, get_origin
+from uuid import UUID
 
 from .annotations import class_annotations
-from .deps import Param
+from .deps import Param, ParamSpec, callable_plan
 from .models import Model, model_to_json_schema, type_to_schema
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
 from .request import UploadFile
+from .routing import _parse_param_segment
 
 
 def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, Any]:
@@ -70,7 +72,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 ws_docs.append(_build_ws_doc(route))
             continue
 
-        path_item = paths.setdefault(route.path, {})
+        path_item = paths.setdefault(_openapi_path(route.path), {})
         op_id = _unique_operation_id((route.operation_id or route.name), used_operation_ids)
         operation: dict[str, Any] = {"operationId": op_id, "responses": {}}
 
@@ -102,9 +104,9 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
         body_example: Any = None
         body_examples: dict[str, Any] | None = None
 
-        for p in route.param_specs:
-            if p.kind in ("request", "dep"):
-                continue
+        converters = _path_converters(route.path)
+        documented: set[tuple[str, str]] = set()
+        for p in _documented_param_specs(route):
             if p.kind == "param" and p.param is not None:
                 explicit: Param = p.param
                 kind = explicit.source
@@ -112,8 +114,16 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             else:
                 kind = "path" if p.name in route.path_param_names else "query"
                 param_name = p.name
+            # The same parameter read by the handler and by a dependency is listed once.
+            doc_key = ("header" if kind == "host" else kind, "host" if kind == "host" else (param_name.lower() if kind == "header" else param_name))
+            if doc_key in documented:
+                continue
+            documented.add(doc_key)
 
-            ann = str if (p.annotation is inspect._empty or p.annotation is None) else p.annotation
+            if p.annotation is inspect._empty or p.annotation is None:
+                ann = _CONVERTER_TYPES.get(converters.get(param_name, "str"), str) if kind == "path" else str
+            else:
+                ann = p.annotation
             if kind in ("form", "file"):
                 schema = _schema_for_param(ann, components, seen)
                 if p.kind == "param" and p.param is not None and p.param.schema:
@@ -123,7 +133,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 if kind == "file":
                     has_files = True
                 form_props[param_name] = schema
-                if p.default is inspect._empty:
+                if _spec_required(p):
                     form_required.append(param_name)
                 continue
             if kind == "body":
@@ -140,7 +150,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 body_props[param_name] = schema
                 mt = (p.param.media_type if p.param is not None and p.param.media_type else "application/json")
                 body_media_types.add(mt)
-                if p.default is inspect._empty:
+                if _spec_required(p):
                     body_required.append(param_name)
                 continue
             schema = model_ref_any(ann)
@@ -150,7 +160,8 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 schema = _apply_param_constraints(schema, p.param)
             in_kind = "header" if kind == "host" else kind
             pname = "host" if kind == "host" else param_name
-            param_obj = {"name": pname, "in": in_kind, "required": (kind == "path") or (p.default is inspect._empty), "schema": schema}
+            required = (kind == "path") or _spec_required(p)
+            param_obj = {"name": pname, "in": in_kind, "required": required, "schema": schema}
             if p.kind == "param" and p.param is not None:
                 if p.param.description:
                     param_obj["description"] = p.param.description
@@ -395,7 +406,7 @@ def _apply_route_examples(operation: dict[str, Any], examples: dict[str, Any] | 
 
 
 def _build_ws_doc(route):
-    op: dict[str, Any] = {"operationId": (route.operation_id or route.name), "path": route.path}
+    op: dict[str, Any] = {"operationId": (route.operation_id or route.name), "path": _openapi_path(route.path)}
     if route.summary:
         op["summary"] = route.summary
     if route.description:
@@ -415,13 +426,12 @@ def _build_ws_doc(route):
             op[key] = value
 
     params = []
-    for p in route.param_specs:
-        if p.kind in ("request", "dep"):
-            continue
+    documented: set[tuple[str, str]] = set()
+    for p in _documented_param_specs(route):
         if p.kind == "param" and p.param is not None:
             src = p.param.source
             pname = p.param.alias or p.name
-            required = p.default is inspect._empty
+            required = src == "path" or bool(p.param.required)
         else:
             src = "path" if p.name in route.path_param_names else "query"
             pname = p.name
@@ -430,11 +440,100 @@ def _build_ws_doc(route):
             continue
         in_kind = "header" if src == "host" else src
         pname = "host" if src == "host" else pname
+        doc_key = (in_kind, pname.lower() if in_kind == "header" else pname)
+        if doc_key in documented:
+            continue
+        documented.add(doc_key)
         ann = str if (p.annotation is inspect._empty or p.annotation is None) else p.annotation
         params.append({"name": pname, "in": in_kind, "required": required, "schema": _schema_for_param_impl(ann, {"schemas": {}}, set())})
     if params:
         op["parameters"] = params
     return op
+
+_CONVERTER_TYPES: dict[str, Any] = {"int": int, "float": float, "uuid": UUID, "str": str, "path": str}
+
+
+def _openapi_path(path: str) -> str:
+    """The route path as OpenAPI writes it: ``/items/{item_id:int}`` becomes ``/items/{item_id}``."""
+    if ":" not in path:
+        return path
+    out = []
+    for seg in path.split("/"):
+        if seg.startswith("{") and seg.endswith("}"):
+            name, _converter = _parse_param_segment(seg)
+            seg = "{" + name + "}"
+        out.append(seg)
+    return "/".join(out)
+
+
+def _path_converters(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for seg in path.split("/"):
+        if seg.startswith("{") and seg.endswith("}"):
+            name, converter = _parse_param_segment(seg)
+            out[name] = converter
+    return out
+
+
+def _documented_param_specs(route) -> list[ParamSpec]:
+    """The parameters a route reads from the request, for the OpenAPI document.
+
+    Besides the handler's own parameters this includes the query, path, header, cookie
+    and form parameters of its dependencies (functions, ``Depends()`` classes, nested
+    dependencies and ``dependencies=[...]``), in the order they are resolved. Injected
+    values (``Request``, ``response: Response``, dependency results) and the request
+    body model are left out; the body is documented as ``requestBody``.
+    """
+    out: list[ParamSpec] = []
+    body_names = set(route.request_body_param_names or ())
+    if route.request_body_param_name:
+        body_names.add(route.request_body_param_name)
+    visited: set[int] = set()
+
+    def walk_dependency(call: Any, depth: int) -> None:
+        if call is None or depth > 32 or id(call) in visited:
+            return
+        visited.add(id(call))
+        try:
+            plan = callable_plan(call)
+        except Exception:  # not introspectable: nothing to document
+            return
+        for spec in plan:
+            if spec.kind in ("request", "response"):
+                continue
+            if spec.kind == "dep":
+                walk_dependency(spec.dep.call if spec.dep is not None else None, depth + 1)
+                continue
+            if spec.kind == "param" and spec.param is not None and spec.param.source == "body":
+                continue
+            if spec.kind == "auto" and _is_body_like(spec.annotation):
+                continue
+            out.append(spec)
+
+    for spec in route.param_specs:
+        if spec.kind in ("request", "response"):
+            continue
+        if spec.kind == "dep":
+            walk_dependency(spec.dep.call if spec.dep is not None else None, 0)
+            continue
+        if spec.kind == "auto" and spec.name in body_names:
+            continue
+        out.append(spec)
+    return out
+
+
+def _spec_required(spec: ParamSpec) -> bool:
+    """Whether the request must carry this parameter, the same rule the runtime applies."""
+    if spec.kind == "param" and spec.param is not None:
+        return bool(spec.param.required)
+    return spec.default is inspect._empty
+
+
+def _is_body_like(tp: Any) -> bool:
+    if not isinstance(tp, type):
+        return False
+    return issubclass(tp, Model) or is_pydantic_model_class(tp) or _is_dataclass_cls(tp) or _is_typed_dict_cls(tp)
+
 
 def _unique_operation_id(base: str, used: set[str]):
     candidate = base
