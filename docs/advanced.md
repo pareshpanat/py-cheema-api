@@ -53,6 +53,13 @@
 - Readiness route, query stats, slow-query log and async SQLAlchemy sessions
 - Details: [Databases](databases.md)
 
+## Events across workers
+- App events with `@app.on()` and `app.emit()`
+- `Broadcast` channels on Redis or Postgres, relayed to WebSockets or streamed as SSE
+- Durable `JobQueue` on SQLite or Redis, with leases, a dead-letter list and `cheema worker`
+- RabbitMQ, SQS, SNS and Azure Service Bus brokers, CloudEvents, and a FastStream recipe for Kafka and NATS
+- Details: [Events across workers](events.md)
+
 ## Caching
 - Per-route response caching with `cache=` on GET routes, `ETag`/`304`, `Vary` and tags
 - `@cached` for async functions, cleared by key, tag or all at once
