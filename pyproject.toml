@@ -50,6 +50,7 @@ rabbitmq = ["aio-pika>=9.4"]
 sqs = ["aioboto3>=13.0"]
 sns = ["aioboto3>=13.0"]
 servicebus = ["azure-servicebus>=7.11", "aiohttp>=3.9"]
+streamlit = ["streamlit>=1.68"]
 
 [project.scripts]
 cheema = "cheema.cli:main"

@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 from .annotations import signature
 from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
+from .data import is_table, pick_format, table_response
 from .databases.base import check_database
 from .deps import (
     DependencyGroup,
@@ -304,6 +305,7 @@ class Cheema:
         self._lifespan_exit: Optional[Callable[[], Awaitable[Any]]] = None
         self._lifespan_state_keys: list[str] = []
         self._mount_full_path: dict[int, bool] = {}
+        self._mount_auth: dict[int, Callable[..., Any]] = {}
         self._mount_lifespans: dict[int, MountedLifespan] = {}
         self._mount_lifespan_order: list[MountedLifespan] = []
         self._started_mounts: list[MountedLifespan] = []
@@ -747,7 +749,7 @@ class Cheema:
             raise ValueError("static prefix must start with /")
         self._static_mounts.append(StaticMount(prefix=prefix.rstrip("/"), root=os.path.realpath(directory), spa_fallback=spa_fallback, index_file=index_file, name=name))
 
-    def mount(self, prefix: str, app: Any, *, name: Optional[str] = None, lifespan: Optional[bool] = None, full_path: Optional[bool] = None):
+    def mount(self, prefix: str, app: Any, *, name: Optional[str] = None, lifespan: Optional[bool] = None, full_path: Optional[bool] = None, auth: Optional[Callable[..., Any]] = None):
         """Serve another ASGI app under ``prefix``.
 
         ``lifespan`` forwards this app's startup and shutdown to the mounted app, so a
@@ -758,11 +760,22 @@ class Cheema:
         ``scope["root_path"]`` (what Starlette-based apps expect), ``False`` strips it from
         ``path`` (what Cheema apps expect). The default, ``None``, picks ``True`` for apps
         built on Starlette and ``False`` for everything else.
+
+        ``auth`` gates every HTTP request and WebSocket connection to the mounted app.
+        It is called with the ``Request`` (sync or async) before the app sees it, and it
+        runs after Cheema's ASGI middleware, so ``request.session`` is there when
+        ``SessionMiddleware`` is installed. Raise ``HTTPError`` or return ``False`` to
+        refuse (401), or return a ``Response`` such as a redirect to a login page. Any
+        other return value lets the request through and is put in
+        ``scope["cheema.mount_auth"]`` for the mounted app. A refused WebSocket is closed
+        with code 1008. ``login_required()`` builds one from the session.
         """
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
         self._subapps.append((prefix.rstrip("/"), app))
         self._mount_full_path[id(app)] = is_starlette_app(app) if full_path is None else bool(full_path)
+        if auth is not None:
+            self._mount_auth[id(app)] = auth
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
         if name:
@@ -796,6 +809,7 @@ class Cheema:
         ``name`` is a route name (``name=`` on the decorator, or the function name),
         the ``name=`` of a ``mount_static()`` (pass ``path=``), or
         ``"<mount name>:<route name>"`` for an app mounted with ``mount(..., name=...)``.
+        The mount name alone, with an optional ``path=``, gives a path inside that app.
         Raises ``NoMatchFound`` when nothing matches the name and params.
         """
         route = self._route_index().get(name)
@@ -807,6 +821,10 @@ class Cheema:
                     raise NoMatchFound(name, path_params, "static mounts take exactly one param, path=")
                 rel = str(path_params["path"]).lstrip("/")
                 return f"{mount.prefix}/{quote(rel, safe='/')}"
+        mounted_app = self._mount_names.get(name)
+        if mounted_app is not None and set(path_params) <= {"path"}:
+            rel = str(path_params.get("path", "/")).lstrip("/")
+            return f"{mounted_app[0]}/{quote(rel, safe='/')}"
         if ":" in name:
             namespace, rest = name.split(":", 1)
             mounted = self._mount_names.get(namespace)
@@ -859,8 +877,14 @@ class Cheema:
     def api_versions(self) -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in self._api_versions.items()}
 
-    def mount_host(self, host_pattern: str, app: Any, *, lifespan: Optional[bool] = None):
+    def mount_host(self, host_pattern: str, app: Any, *, lifespan: Optional[bool] = None, auth: Optional[Callable[..., Any]] = None):
+        """Serve another ASGI app for requests whose host matches ``host_pattern``.
+
+        ``auth`` works as it does for ``mount()``.
+        """
         self._host_mounts.append((host_pattern.lower(), app))
+        if auth is not None:
+            self._mount_auth[id(app)] = auth
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
 
@@ -1647,7 +1671,15 @@ class Cheema:
             return JSONResponse(result, status=status, encoders=self._json_encoders)
         if isinstance(result, str):
             return TextResponse(result, status=status)
+        if is_table(result):
+            return self._table_to_response(result, req, status)
         return JSONResponse({"ok":True,"result":result}, status=status, encoders=self._json_encoders)
+
+    def _table_to_response(self, table: Any, req: Optional[Request], status: int) -> Response:
+        """Stream a DataFrame, Arrow table, DuckDB relation or cursor in the format the
+        ``Accept`` header asks for (JSON, CSV or NDJSON), JSON when it names none of them."""
+        fmt = pick_format(req, query_param=None) or "json"
+        return table_response(req, table, format=fmt, status=status, encoders=self._json_encoders)
 
     async def __call__(self, scope, receive, send):
         scope["cheema.problem_details"] = self._problem_details
@@ -1693,6 +1725,12 @@ class Cheema:
         mounted = self._select_mounted_app(scope)
         if mounted is not None:
             app, child_scope = mounted
+            gate = self._mount_auth.get(id(app))
+            if gate is not None:
+                allowed, result = await self._check_mount_auth(gate, scope, receive, send)
+                if not allowed:
+                    return
+                child_scope["cheema.mount_auth"] = result
             await app(child_scope, receive, send)
             return
         if scope_type=="websocket":
@@ -1750,6 +1788,31 @@ class Cheema:
                 await call_callable(cb)
         if not ws.closed:
             await ws.close(1000)
+
+    async def _check_mount_auth(self, gate: Callable[..., Any], scope, receive, send) -> tuple[bool, Any]:
+        kind = scope.get("type")
+        if kind not in ("http", "websocket"):
+            return True, None
+        req = Request(scope, multipart_limits=self._multipart_limits)
+        try:
+            result = await call_callable(gate, req)
+        except HTTPError as exc:
+            result = exc
+        if result is not False and not isinstance(result, (HTTPError, Response)):
+            return True, result
+        if kind == "websocket":
+            message = await receive()
+            if message.get("type") == "websocket.connect":
+                await send({"type": "websocket.close", "code": 1008})
+            return False, None
+        if isinstance(result, Response):
+            resp = self._to_response(result, req=req)
+        elif isinstance(result, HTTPError):
+            resp = await self._handle_exception(req, result)
+        else:
+            resp = self._error_response(401, "Unauthorized", req.path)
+        await resp.send(send)
+        return False, None
 
     def _select_mounted_app(self, scope):
         host = _scope_host(scope)

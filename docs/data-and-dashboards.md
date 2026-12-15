@@ -1,0 +1,164 @@
+# Data and dashboards
+
+New in 1.1.0. Two things data teams ask an API for: getting rows out quickly in the format the client wants, and putting a dashboard next to the API behind the same login. Everything on this page uses only the standard library, except Streamlit itself, which is the optional `[streamlit]` extra.
+
+| You want to | Use |
+|---|---|
+| Stream rows as CSV or NDJSON | `CSVResponse`, `NDJSONResponse` |
+| Stream rows as one JSON array | `JSONArrayResponse` |
+| Let `?format=` or `Accept` pick the format | `table_response(request, rows)` |
+| Return a DataFrame, Arrow table, DuckDB result or cursor | return it from the handler |
+| Put a login in front of a mounted app | `app.mount(..., auth=login_required(...))` |
+| Serve a Streamlit dashboard under your API | `mount_streamlit(app, "/dash", "dash.py")` |
+
+## Streaming rows
+
+`CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` take rows from a list, a generator or an async generator and write them a batch at a time, so a million-row export never sits in memory.
+
+```python
+from cheema import Cheema, CSVResponse, NDJSONResponse
+
+app = Cheema()
+
+
+@app.get("/orders.csv")
+async def orders_csv():
+    async def rows():
+        async for order in fetch_orders():          # your own async generator
+            yield {"id": order.id, "total": order.total, "placed": order.placed_at}
+
+    return CSVResponse(rows(), filename="orders.csv")
+
+
+@app.get("/orders.ndjson")
+def orders_ndjson():
+    return NDJSONResponse(({"id": i} for i in range(1_000_000)))
+```
+
+- Rows can be dicts, tuples or lists, dataclasses or models.
+- `columns=[...]` sets the CSV header and the column order. Without it the header comes from the first dict row, and tuple rows go out with no header. For NDJSON and JSON, `columns` turns tuple rows into objects.
+- CSV cells: `None` is empty, `True`/`False` are `true`/`false`, dates and times are ISO 8601, enums give their value, and lists or dicts are written as JSON. `header=False` and `delimiter=";"` are there when you need them.
+- `filename=` adds a `Content-Disposition: attachment` header so browsers save the file.
+- `batch_size=` (default 1,000) sets how many rows go out per chunk.
+
+## Letting the client choose
+
+`table_response(request, rows)` picks JSON, CSV or NDJSON for you:
+
+```python
+from cheema import Request, table_response
+
+
+@app.get("/orders")
+async def orders(req: Request):
+    return table_response(req, load_orders(), filename="orders")
+```
+
+| Request | Gets |
+|---|---|
+| `GET /orders` | a JSON array |
+| `GET /orders?format=csv` | CSV, saved as `orders.csv` |
+| `GET /orders?format=ndjson` (or `jsonl`) | NDJSON |
+| `Accept: text/csv` | CSV |
+| `Accept: application/x-ndjson` | NDJSON |
+| `?format=xml` | 400 |
+| `Accept: text/html` only | 406 |
+
+`formats=("csv", "ndjson")` limits the choice, `default="csv"` changes what a plain request gets, `format="csv"` forces one, and `query_param=None` turns the `?format=` switch off (or name another parameter).
+
+## Returning tables
+
+A handler can return a table as it is. Cheema spots these by their methods, so it never imports the library, and you keep whichever one you already use:
+
+| Returned value | Read with |
+|---|---|
+| pandas `DataFrame` | `itertuples()` |
+| polars `DataFrame` | `iter_rows()` |
+| pyarrow `Table` or `RecordBatchReader` | `to_batches()` / `read_next_batch()` |
+| DuckDB relation (`con.sql(...)`) | `fetchmany()` |
+| DB-API cursor (sqlite3, psycopg, PyMySQL, ...) or an async cursor | `fetchmany()` |
+
+```python
+import duckdb
+
+con = duckdb.connect("sales.duckdb")
+
+
+@app.get("/sales")
+async def sales():
+    return con.sql("select region, sum(amount) as total from sales group by region")
+```
+
+The response is a JSON array of objects. A client that sends `Accept: text/csv` or `Accept: application/x-ndjson` gets CSV or NDJSON instead. Returned tables don't read `?format=`, because your handler may have a `format` parameter of its own; use `table_response()` for that. Rows are read in batches of 1,000.
+
+Two things to know:
+
+- A sync DB-API cursor is read on the event loop, a batch at a time, so a slow fetch holds up other requests; an async driver avoids that. Return sqlite3 cursors from `async def` handlers: sync handlers run on worker threads, and sqlite3 refuses a cursor made on another thread.
+- A polars `LazyFrame` isn't a table yet; return `lf.collect()`.
+
+`is_table(value)` tells you whether Cheema will treat a value as a table, and `iter_rows(value)` iterates any of the above (or a list or async generator) in your own code.
+
+## A login gate for mounted apps
+
+Cheema's middleware runs in front of mounted apps, but route dependencies don't. `mount(..., auth=...)` fills that gap: the gate runs before every HTTP request and WebSocket connection reaches the mounted app.
+
+```python
+from cheema import Cheema, Request, SessionMiddleware, login_required
+
+app = Cheema()
+app.use_asgi(SessionMiddleware(secret_key=SECRET))
+
+
+@app.post("/login")
+async def login(req: Request):
+    ...                                   # check the password
+    req.set_session_value("user", {"name": "ann", "role": "analyst"})
+    return {"ok": True}
+
+
+app.mount("/admin", admin_app, auth=login_required(login_url="/login"))
+```
+
+`login_required(key="user", *, login_url=None, next_param="next", check=None)`:
+
+- Lets the request through when `request.session["user"]` is set, and passes that value to the mounted app as `scope["cheema.mount_auth"]`.
+- Sends signed-out page requests (`GET`, `HEAD`) to `login_url`, with the page they asked for in `?next=`. `login_url` must be a path on your own site. Without it, and for every other method, the answer is 401.
+- `check=lambda user: user["role"] == "admin"` adds a test; when it fails the answer is 403.
+- Refused WebSockets are closed with code 1008.
+
+Any function works as a gate. It gets the `Request` (sync or async), and:
+
+- returns `False`, or raises `HTTPError`, to refuse (401 for `False`);
+- returns a `Response`, such as a redirect, to answer itself;
+- returns anything else to let the request through.
+
+`mount_host(..., auth=...)` works the same way.
+
+`SessionMiddleware` now loads the session for WebSocket connections too, read-only, so gates and WebSocket handlers can see who is signed in (`websocket.session`).
+
+## Streamlit dashboards
+
+```bash
+pip install "py-cheema-api[streamlit]"
+```
+
+```python
+from cheema import Cheema, SessionMiddleware, login_required, mount_streamlit
+
+app = Cheema()
+app.use_asgi(SessionMiddleware(secret_key=SECRET))
+
+mount_streamlit(app, "/dash", "dash.py", name="dash", auth=login_required(login_url="/login"))
+```
+
+`mount_streamlit(app, prefix, script, *, name=None, auth=None, **app_kwargs)` builds Streamlit's ASGI app (`st.App`, Streamlit 1.68 or newer) and mounts it:
+
+- Streamlit's runtime starts and stops with your app's startup and shutdown, through `st.App.lifespan()`, so hooks you pass as `lifespan=` run too.
+- Requests reach Streamlit with the full path and `root_path` it expects, so its pages, assets and WebSocket work under the prefix.
+- `name` lets you link to it: `app.url_path_for("dash")` is `/dash/`, and `path=` adds a page.
+- `auth` gates every page and the WebSocket, as above.
+- Other keyword arguments (`secrets=`, `lifespan=`, `routes=`, `middleware=`) go to `st.App`. You can also pass an `st.App` you built yourself instead of a script path.
+
+Run the whole thing as usual with `cheema run app:app` or `uvicorn app:app`. Streamlit reads `.streamlit/config.toml` next to the script, and it keeps some settings process-wide, so mount one Streamlit app per process.
+
+The same `auth=` gate works for NiceGUI, Gradio, a FastAPI admin or any other ASGI app you mount.

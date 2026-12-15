@@ -105,6 +105,12 @@ class WebSocket:
     def path(self)->str: return self.scope["path"]
 
     @property
+    def session(self) -> Dict[str, Any]:
+        """The session ``SessionMiddleware`` loaded for this connection (read-only here)."""
+        data = self.scope.get("cheema.session")
+        return data if isinstance(data, dict) else {}
+
+    @property
     def headers(self)->Dict[str,str]:
         out={}
         for k,v in self.headers_multi.items():

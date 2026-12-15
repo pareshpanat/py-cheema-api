@@ -153,6 +153,9 @@ Route decorator extras are available on HTTP methods and `route(...)`:
 
 - **Lifespan:** the app's startup and shutdown are passed on to mounted Cheema apps and apps built on Starlette (FastAPI, NiceGUI, ...), so their own startup code and `lifespan` run. A mounted app's lifespan state (a Starlette `lifespan` that yields a dict) reaches its requests as `request.state`. Pass `lifespan=True` to forward it to another ASGI app, or `lifespan=False` to turn it off. A mounted app whose startup fails makes the whole app's startup fail.
 - **Paths:** Starlette-based apps expect the mount prefix to stay in `scope["path"]`, with `scope["root_path"]` naming it; that is how they build asset, redirect and `url_for` URLs. Cheema apps expect the prefix removed from `path`. `full_path=None` picks the Starlette style for Starlette-based apps and the Cheema style for everything else; pass `True` or `False` to choose.
+- **Login gate:** `auth=` runs before every HTTP request and WebSocket connection reaches the mounted app. It gets the `Request`; returning `False` or raising `HTTPError` refuses (401 for `False`, WebSockets are closed with 1008), returning a `Response` answers with it, and any other value lets the request through as `scope["cheema.mount_auth"]`. `login_required(key="user", *, login_url=None, next_param="next", check=None)` builds one from the session. `mount_host()` takes `auth=` too.
+- **Names:** with `name=`, `app.url_path_for(name, path="/page")` builds a path inside the mounted app, and `"<name>:<route>"` reaches a route of a mounted Cheema app.
+- **Streamlit:** `mount_streamlit(app, prefix, script, *, name=None, auth=None, **app_kwargs)` mounts a Streamlit script or `st.App` with its runtime tied to the app's lifespan (`[streamlit]` extra). See [Data and dashboards](data-and-dashboards.md#streamlit-dashboards).
 
 WebSocket decorator extras on `websocket(...)`:
 
@@ -416,6 +419,18 @@ Property:
 - `EventSourceResponse(events, status=200, headers=None, ping_interval=15.0, ping_message="ping", background=None)`
 - `FileResponse(path, status=200, headers=None, filename=None, chunk_size=65536, background=None)`
 - `NegotiatedResponse(accept_header, variants, status=200, headers=None, default_media_type=None, background=None)`
+
+### Rows and tables
+
+Guide: [Data and dashboards](data-and-dashboards.md).
+
+- `CSVResponse(rows, *, columns=None, header=True, delimiter=",", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
+- `NDJSONResponse(rows, *, columns=None, filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
+- `JSONArrayResponse(rows, *, columns=None, filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
+- `table_response(request, data, *, columns=None, format=None, formats=("json", "csv", "ndjson"), default="json", query_param="format", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`: picks the format from `format`, then `?format=`, then `Accept`; 400 for an unknown `?format=`, 406 when `Accept` allows none
+- `rows` and `data` can be a list, a generator, an async generator or a table: pandas or polars `DataFrame`, pyarrow `Table` or `RecordBatchReader`, DuckDB relation, DB-API or async cursor
+- A handler that returns a table gets a streamed JSON array, or CSV or NDJSON when `Accept` asks for it
+- `is_table(value)`, `iter_rows(data, *, batch_size=1000)` (async iterator); `cheema.data` also has `table_kind()`, `table_columns()` and `pick_format()`
 
 ### Templates: `Jinja2Templates`
 

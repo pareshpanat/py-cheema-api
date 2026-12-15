@@ -82,7 +82,7 @@ table by skipping. uvicorn *is* the intended production path here.
 | WebSockets | ✅ | ✅ | `@app.websocket(...)` — production-ready, not "in progress" |
 | Multipart/form/file upload | ✅ | ✅ | Includes spooling + per-field limits FastAPI doesn't have by default |
 | Session + CSRF | Manual/3rd-party | ✅ built-in | `SessionMiddleware`, `CSRFMiddleware` |
-| Sub-app mounting + host routing | ✅ | ✅ | `app.mount()`, `app.mount_host()`; mounted FastAPI/NiceGUI apps get their lifespan and full paths |
+| Sub-app mounting + host routing | ✅ | ✅ | `app.mount()`, `app.mount_host()`; mounted FastAPI/NiceGUI apps get their lifespan and full paths; `auth=` gates a mounted app |
 | OpenAPI + Swagger UI + ReDoc | ✅ | ✅ | Same `/docs`, `/redoc`, `/openapi.json` |
 | Background job queue | 3rd-party (Celery, etc.) | ✅ built-in | `InMemoryJobQueue` + Celery/RQ/Redis adapters |
 | `TestClient` (`json=`, path query strings) | ✅ | ✅ | Both accepted directly, matching FastAPI's `TestClient`/httpx usage |

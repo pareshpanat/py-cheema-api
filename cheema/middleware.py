@@ -752,16 +752,10 @@ class SessionMiddleware:
         return "; ".join(bits).encode("latin1")
 
     def __call__(self, app: ASGIApp):
-        async def wrapped(scope, receive, send):
-            if scope.get("type") != "http":
-                await app(scope, receive, send)
-                return
-
+        async def load(scope):
             token = self._cookie_value(scope.get("headers"))
             scope["cheema.session_dirty"] = False
             scope["cheema.session_clear"] = False
-
-            session_id: Optional[str] = None
             if self.backend is None:
                 scope["cheema.session"] = self._decode_payload(token) if token else {}
             else:
@@ -772,6 +766,20 @@ class SessionMiddleware:
                     scope["cheema.session"] = dict(loaded or {})
                 else:
                     scope["cheema.session"] = {}
+
+        async def wrapped(scope, receive, send):
+            scope_type = scope.get("type")
+            if scope_type == "websocket":
+                # A WebSocket can't set cookies, so its session is read-only: handlers and
+                # login gates on mounted apps can still see who is signed in.
+                await load(scope)
+                await app(scope, receive, send)
+                return
+            if scope_type != "http":
+                await app(scope, receive, send)
+                return
+
+            await load(scope)
 
             async def send_wrapper(msg):
                 if msg.get("type") == "http.response.start":
