@@ -3,53 +3,88 @@
 py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-only) with a focus on predictable performance.
 
 ## Features
+
+Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.md](MIGRATION.md).
+
+### Routing
 - Trie router with `{param}` path params
 - `APIRouter` composition with prefixes/tags via `include_router()`
-- Compiled route plans (signature inspection happens at route registration, not per request)
-- Dependency injection with `Depends()` including nested and yield-based dependencies
-- Parameter source markers: `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, with `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` constraints shown in OpenAPI
-- `Annotated` style for every marker and `Depends`, including reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]`
-- `Cheema(lifespan=...)` async context manager, `response: Response` parameters for headers, cookies and status, and a `status` module of named codes
-- Typed package (`py.typed`), with route options typed on every verb helper
-- Built-in validation with `Model` + `field()` (supports `Annotated`, `Literal`, `Enum`, `datetime`, `UUID`, `Decimal`)
-- Optional Pydantic v2 compatibility (request/response models + OpenAPI schema integration when installed)
-- Multipart/form-data parsing with `UploadFile`
-- Multipart hardening: per-file/part/field limits + upload spooling to disk
-- `StreamingResponse`, `FileResponse`, `BackgroundTask`, and static file mounting
-- Response primitives: `RedirectResponse`, `NegotiatedResponse`, cache header helpers, and `EventSourceResponse` for SSE
-- File hardening: `ETag`/`If-None-Match` + byte range (`206`/`416`) support
-- WebSocket route support via `@app.websocket(...)`
+- Reverse routing with `url_for()` / `url_path_for()` on the app and request, including static mounts and mounted sub-apps
+- API versioning with `app.include_version("v1", router, ...)`, serving versions side by side with `Deprecation`/`Sunset` headers
 - Sub-app mounting via `app.mount("/prefix", sub_app)` and host routing via `app.mount_host("*.example.com", app)`; mounted FastAPI, NiceGUI and other Starlette-based apps get their lifespan and the paths they expect
-- WebSocket auth helpers (`websocket_token_auth`, `websocket_jwt_auth`) and OpenAPI WS extension docs (`x-cheema-websockets`)
-- Security primitives: `api_key_auth()`, `bearer_auth()`, `jwt_auth()`, OAuth2 password/auth-code/client-credentials helpers with OpenAPI security schemas
-- Session + CSRF protection primitives (`SessionMiddleware`, `CSRFMiddleware`, CSRF helpers)
-- Testing utilities: sync `TestClient` and async `AsyncTestClient` with WebSocket test sessions
+
+### Request parameters and validation
+- Parameter source markers: `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, with `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` constraints shown in OpenAPI
+- `default=` on `Query`/`Header`/`Cookie`/`Form`/`File`/`Host`/`Body` for FastAPI-style optional params (e.g. `Query(default=10)`)
+- `Annotated` style for every marker and `Depends`, including reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]`
+- Built-in validation with `Model` + `field()` (supports `Annotated`, `Literal`, `Enum`, `datetime`, `UUID`, `Decimal`)
+- Native `Model`/`field()` validated data supports both `item["field"]` and `item.field` access
+- Optional Pydantic v2 compatibility (request/response models + OpenAPI schema integration when installed)
+
+### Dependency injection
+- Dependency injection with `Depends()` including nested and yield-based dependencies
+- App-state dependency helpers (`app.state_dependency(...)`, `app_state_dependency(...)`, `get_app_state(...)`)
+
+### Responses
+- `response_class=` on route decorators (`@app.get(..., response_class=HTMLResponse)`), matching FastAPI's pattern for wrapping plain return values
+- `response: Response` parameters for headers, cookies and status, and a `status` module of named codes
+- `StreamingResponse`, `FileResponse` and `BackgroundTask`
+- Response primitives: `RedirectResponse`, `NegotiatedResponse` and cache header helpers
+
+### OpenAPI and interactive docs
 - OpenAPI at `/openapi.json`
 - Swagger UI at `/docs` and ReDoc at `/redoc`
-- Lifespan startup/shutdown handlers, and `Cheema(lifespan=...)`
-- Lifespan state resources with cleanup guarantees (`app.add_state_resource(...)`)
-- App-state dependency helpers (`app.state_dependency(...)`, `app_state_dependency(...)`, `get_app_state(...)`)
+
+### Security and auth
+- Security primitives: `api_key_auth()`, `bearer_auth()`, `jwt_auth()`, OAuth2 password/auth-code/client-credentials helpers with OpenAPI security schemas
+- Session + CSRF protection primitives (`SessionMiddleware`, `CSRFMiddleware`, CSRF helpers)
+
+### Errors
+- `HTTPException` (alias for `HTTPError`)
 - Custom exception handlers with `@app.exception_handler(...)`
+- Opt-in RFC 9457 problem-details errors (`Cheema(problem_details=True)`, `application/problem+json`)
+
+### WebSockets and Server-Sent Events
+- WebSocket route support via `@app.websocket(...)`
+- WebSocket auth helpers (`websocket_token_auth`, `websocket_jwt_auth`) and OpenAPI WS extension docs (`x-cheema-websockets`)
+- `EventSourceResponse` for SSE
+
+### Testing
+- Testing utilities: sync `TestClient` and async `AsyncTestClient` with WebSocket test sessions
+- `TestClient`/`AsyncTestClient` accept `json=` and query strings embedded in the path, matching FastAPI's `TestClient`
+
+### File uploads and static files
+- Multipart/form-data parsing with `UploadFile`
+- Multipart hardening: per-file/part/field limits + upload spooling to disk
+- Static file mounting
+- File hardening: `ETag`/`If-None-Match` + byte range (`206`/`416`) support
+- SPA fallback routing on `mount_static(..., spa_fallback=True)`, serving `index.html` for extensionless client-side routes while still 404ing missing real assets
+
+### App lifecycle and state
+- Lifespan startup/shutdown handlers, and a `Cheema(lifespan=...)` async context manager
+- Lifespan state resources with cleanup guarantees (`app.add_state_resource(...)`)
+
+### Production and operations
 - Reliability defaults: request timeout, max body size, max concurrency
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
 - Graceful shutdown request draining (`shutdown_drain_timeout`)
+- Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
+- Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers
+
+### Background jobs
 - Background job primitives: `InMemoryJobQueue` with retries, delay/schedule, and idempotency keys
 - Queue adapters: `CeleryQueueAdapter`, `RQQueueAdapter`, `RedisQueueAdapter`
-- CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
-- Benchmark suite + perf regression gates in CI (`benchmarks/bench_runtime.py`)
-- `HTTPException` (alias for `HTTPError`) and a `py_cheema_api` import alias for FastAPI-style migrations
-- `default=` on `Query`/`Header`/`Cookie`/`Form`/`File`/`Host`/`Body` for FastAPI-style optional params (e.g. `Query(default=10)`)
-- Native `Model`/`field()` validated data supports both `item["field"]` and `item.field` access
-- `TestClient`/`AsyncTestClient` accept `json=` and query strings embedded in the path, matching FastAPI's `TestClient`
-- Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers
-- Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
-- `response_class=` on route decorators (`@app.get(..., response_class=HTMLResponse)`), matching FastAPI's pattern for wrapping plain return values
-- `cheema dev` / `cheema run` command with stdlib-only file-polling reload (uvicorn via the `[server]` extra)
-- Reverse routing with `url_for()` / `url_path_for()` on the app and request, including static mounts and mounted sub-apps
+
+### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
-- Opt-in RFC 9457 problem-details errors (`Cheema(problem_details=True)`, `application/problem+json`)
-- API versioning with `app.include_version("v1", router, ...)`, serving versions side by side with `Deprecation`/`Sunset` headers
-- SPA fallback routing on `mount_static(..., spa_fallback=True)`, serving `index.html` for extensionless client-side routes while still 404ing missing real assets
+- `cheema dev` / `cheema run` command with stdlib-only file-polling reload (uvicorn via the `[server]` extra)
+
+### Performance, typing and tooling
+- Compiled route plans (signature inspection happens at route registration, not per request)
+- Typed package (`py.typed`), with route options typed on every verb helper
+- `py_cheema_api` import alias for FastAPI-style migrations
+- Benchmark suite + perf regression gates in CI (`benchmarks/bench_runtime.py`)
+- CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
 
 ## What's New
 
