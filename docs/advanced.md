@@ -60,6 +60,13 @@
 - RabbitMQ, SQS, SNS and Azure Service Bus brokers, CloudEvents, and a FastStream recipe for Kafka and NATS
 - Details: [Events across workers](events.md)
 
+## Actuator ops endpoints
+- `app.add_actuator("/actuator", include=[...], auth=...)` in the manner of Spring Boot Actuator
+- Health with liveness and readiness groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup and status
+- Health only by default; sensitive endpoints refuse to start without `auth`; `port=` serves them on an internal port
+- `app.availability` and `app.set_availability()` for probes; readiness drops when shutdown begins
+- Details: [Actuator](actuator.md)
+
 ## Data and dashboards
 - `CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` stream rows; `table_response()` lets `?format=` or `Accept` choose
 - Handlers can return pandas, polars, pyarrow, DuckDB or DB-API cursor results as they are

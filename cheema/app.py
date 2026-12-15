@@ -309,6 +309,11 @@ class Cheema:
         self._mount_lifespans: dict[int, MountedLifespan] = {}
         self._mount_lifespan_order: list[MountedLifespan] = []
         self._started_mounts: list[MountedLifespan] = []
+        self._startup_steps: list[dict[str, Any]] = []
+        self._startup_began_at: Optional[float] = None
+        self._ready_at: Optional[float] = None
+        self._liveness = "CORRECT"
+        self._readiness = "ACCEPTING_TRAFFIC"
         self.cache: CacheBackend = cache if cache is not None else default_cache
         self.log_format = log_format
         if log_format:
@@ -973,40 +978,130 @@ class Cheema:
                     result = await result
                 if result is False:
                     raise HTTPError(401, "Unauthorized status access")
-            routes = [
-                {"method": r.method, "path": r.path, "name": r.name, "tags": r.tags}
-                for r in self._routes
-            ]
-            payload: dict[str, Any] = {
-                "title": self._title,
-                "version": self._version,
-                "uptime_seconds": round(time.time() - self._started_at, 3),
-                "inflight_requests": self._inflight_http,
-                "route_count": len(routes),
-                "routes": routes,
-                "middleware": {
-                    "http": [type(mw).__name__ for mw in self.middleware._http_mws],
-                    "asgi": [type(mw).__name__ for mw in self.middleware._asgi_mws],
-                },
-            }
-            if self._databases:
-                payload["databases"] = {name: _database_info(db) for name, db in self._databases.items()}
-            if self._event_bus.info()["listeners"]:
-                payload["events"] = self._event_bus.info()
-            if self._broadcasts:
-                payload["broadcasts"] = {name: b.info() for name, b in self._broadcasts.items()}
-            if self._job_queues:
-                payload["job_queues"] = {name: await q.stats() for name, q in self._job_queues.items()}
-            if self._brokers:
-                payload["brokers"] = {name: b.info() for name, b in self._brokers.items()}
-            if extra is not None:
-                extra_value = extra()
-                if inspect.isawaitable(extra_value):
-                    extra_value = await extra_value
-                payload["extra"] = extra_value
-            return payload
+            return await self._status_payload(extra)
 
         self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_status)
+
+    async def _status_payload(self, extra: Optional[Callable[[], Any]] = None) -> dict[str, Any]:
+        """What the status route (and the actuator's ``status`` endpoint) report."""
+        routes = [
+            {"method": r.method, "path": r.path, "name": r.name, "tags": r.tags}
+            for r in self._routes
+        ]
+        payload: dict[str, Any] = {
+            "title": self._title,
+            "version": self._version,
+            "uptime_seconds": round(time.time() - self._started_at, 3),
+            "inflight_requests": self._inflight_http,
+            "route_count": len(routes),
+            "routes": routes,
+            "middleware": {
+                "http": [type(mw).__name__ for mw in self.middleware._http_mws],
+                "asgi": [type(mw).__name__ for mw in self.middleware._asgi_mws],
+            },
+        }
+        if self._databases:
+            payload["databases"] = {name: _database_info(db) for name, db in self._databases.items()}
+        if self._event_bus.info()["listeners"]:
+            payload["events"] = self._event_bus.info()
+        if self._broadcasts:
+            payload["broadcasts"] = {name: b.info() for name, b in self._broadcasts.items()}
+        if self._job_queues:
+            payload["job_queues"] = {name: await q.stats() for name, q in self._job_queues.items()}
+        if self._brokers:
+            payload["brokers"] = {name: b.info() for name, b in self._brokers.items()}
+        if extra is not None:
+            extra_value = extra()
+            if inspect.isawaitable(extra_value):
+                extra_value = await extra_value
+            payload["extra"] = extra_value
+        return payload
+
+    # -- availability and actuator --------------------------------------------------------------
+    @property
+    def availability(self) -> dict[str, str]:
+        """``{"liveness": "CORRECT" | "BROKEN", "readiness": "ACCEPTING_TRAFFIC" | "REFUSING_TRAFFIC"}``.
+
+        Readiness turns to ``REFUSING_TRAFFIC`` when shutdown begins; change either with
+        ``set_availability()``. The actuator's liveness and readiness health groups report them.
+        """
+        return {"liveness": self._liveness, "readiness": self._readiness}
+
+    def set_availability(self, *, liveness: Optional[str] = None, readiness: Optional[str] = None) -> None:
+        """Mark the app broken (liveness) or out of rotation (readiness), or back again."""
+        if liveness is not None:
+            value = str(liveness).upper()
+            if value not in ("CORRECT", "BROKEN"):
+                raise ValueError("liveness must be 'CORRECT' or 'BROKEN'")
+            self._liveness = value
+        if readiness is not None:
+            value = str(readiness).upper()
+            if value not in ("ACCEPTING_TRAFFIC", "REFUSING_TRAFFIC"):
+                raise ValueError("readiness must be 'ACCEPTING_TRAFFIC' or 'REFUSING_TRAFFIC'")
+            self._readiness = value
+
+    @property
+    def startup_info(self) -> dict[str, Any]:
+        """When startup began and finished, and how long each startup step took."""
+        began = self._startup_began_at
+        ready = self._ready_at
+        return {
+            "started_at": began,
+            "ready_at": ready,
+            "startup_seconds": round(ready - began, 6) if began is not None and ready is not None else None,
+            "steps": [dict(step) for step in self._startup_steps],
+        }
+
+    def add_actuator(
+        self,
+        path: str = "/actuator",
+        *,
+        include: Any = ("health",),
+        auth: Optional[Callable[..., Any]] = None,
+        public: Any = ("health", "info"),
+        show_details: str = "when_authorized",
+        info: Any = None,
+        health_checks: Optional[dict[str, Callable[[], Any]]] = None,
+        health_timeout: float = 2.0,
+        disk_space_path: str = ".",
+        disk_space_threshold: int = 10 * 1024 * 1024,
+        env_mask: Any = (),
+        port: Optional[int] = None,
+        host: str = "127.0.0.1",
+        name: str = "actuator",
+    ):
+        """Ops endpoints under ``path``, in the manner of Spring Boot Actuator.
+
+        ``include`` picks the endpoints (``"*"`` for all): ``health``, ``info``, ``metrics``,
+        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup`` and
+        ``status``. Only ``health`` is on by default. Endpoints outside ``public`` need
+        ``auth``, called with the ``Request`` like the status route's gate; ``loggers``,
+        ``env`` and ``threaddump`` are never public. Health details are shown per
+        ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``port`` serves
+        the endpoints on their own port (bound to ``host``) instead of the app's.
+        Returns the ``Actuator``. See ``docs/actuator.md``.
+        """
+        from .actuator import Actuator
+
+        actuator = Actuator(
+            self,
+            path,
+            include=include,
+            auth=auth,
+            public=public,
+            show_details=show_details,
+            info=info,
+            health_checks=health_checks,
+            health_timeout=health_timeout,
+            disk_space_path=disk_space_path,
+            disk_space_threshold=disk_space_threshold,
+            env_mask=env_mask,
+            port=port,
+            host=host,
+            name=name,
+        )
+        actuator.install()
+        return actuator
 
     # -- databases ----------------------------------------------------------------------------
     def add_database(self, database: Any, *, name: Optional[str] = None, readiness: bool = True):
@@ -1334,13 +1429,26 @@ class Cheema:
 
     async def _run_startup(self):
         """State resources, then ``lifespan=``, then ``on_event("startup")`` handlers, then mounted apps, then job workers and broker consumers."""
-        await self._startup_state_resources()
-        try:
-            await self._enter_lifespan()
+        self._startup_began_at = time.time()
+        self._startup_steps = []
+        self._ready_at = None
+
+        async def timed(step: str, fn: Callable[[], Awaitable[Any]]):
+            began = time.perf_counter()
             try:
-                await self._run_event_handlers(self._startup_handlers)
-                await self._startup_mounts()
-                await self._start_job_workers()
+                await fn()
+            finally:
+                self._startup_steps.append({"step": step, "seconds": round(time.perf_counter() - began, 6)})
+
+        await timed("state_resources", self._startup_state_resources)
+        try:
+            await timed("lifespan", self._enter_lifespan)
+            try:
+                await timed("startup_handlers", lambda: self._run_event_handlers(self._startup_handlers))
+                await timed("mounts", self._startup_mounts)
+                await timed("job_workers", self._start_job_workers)
+                self._ready_at = time.time()
+                self._readiness = "ACCEPTING_TRAFFIC"
             except BaseException:
                 try:
                     await self._stop_job_workers()
@@ -1713,6 +1821,7 @@ class Cheema:
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
                         return  # the server stops after a failed startup; no shutdown follows
                 elif msg_type == "lifespan.shutdown":
+                    self._readiness = "REFUSING_TRAFFIC"
                     try:
                         await self._drain_inflight_requests()
                         await self._run_shutdown()

@@ -11,6 +11,7 @@
 - [Logging and Caching](logging-and-caching.md)
 - [Databases](databases.md)
 - [Events across workers](events.md)
+- [Actuator ops endpoints](actuator.md)
 - [Data and dashboards](data-and-dashboards.md)
 - [Deployment](deployment.md)
 - [Why py-cheema-api](why-py-cheema-api.md)

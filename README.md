@@ -79,6 +79,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
 - Graceful shutdown request draining (`shutdown_drain_timeout`)
 - Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
+- Spring Boot Actuator-style ops endpoints with `app.add_actuator()`: health with liveness and readiness, info, metrics, Prometheus, log levels changed at runtime, env with secrets masked, thread dump, route list and startup timing, behind one `auth` gate and optionally on a separate admin port
 - Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers, with tags and `invalidate(tag=...)`
 - JSON logs with one switch (`Cheema(log_format="json")`): request and trace IDs on every line, W3C `traceparent` continuation and a default access log
 - Log presets for Datadog, New Relic, Graylog (GELF), CloudWatch, Google Cloud and Azure Monitor, plus OpenTelemetry field names
@@ -308,6 +309,7 @@ Open:
 - Logging and caching: `docs/logging-and-caching.md`
 - Databases: `docs/databases.md`
 - Events across workers: `docs/events.md`
+- Actuator ops endpoints: `docs/actuator.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
