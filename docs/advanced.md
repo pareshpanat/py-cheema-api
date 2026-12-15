@@ -47,6 +47,12 @@
 - Tracing hooks and OpenTelemetry-compatible adapter
 - JSON logs with vendor presets, trace IDs on every line and named events: see [Logging and Caching](logging-and-caching.md)
 
+## Databases
+- `app.add_database()` with SQLite built in, and Postgres, MySQL, SQL Server, Oracle, Redis, MongoDB, Databricks SQL, Snowflake, BigQuery, DuckDB, DynamoDB, Cosmos DB and Firestore as extras
+- `use_database()` for a connection per request, optionally inside a transaction
+- Readiness route, query stats, slow-query log and async SQLAlchemy sessions
+- Details: [Databases](databases.md)
+
 ## Caching
 - Per-route response caching with `cache=` on GET routes, `ETag`/`304`, `Vary` and tags
 - `@cached` for async functions, cleared by key, tag or all at once

@@ -39,6 +39,10 @@ python -m cheema run main:app       # same, without the console script
 - Use secure cookie settings in `SessionMiddleware`
 - Rotate JWT keys and secrets
 
+## Readiness checks
+- Add `app.add_readiness_route("/ready")` and point your load balancer or Kubernetes readiness probe at it: it answers 503 while a database is down
+- Keep the liveness probe on a route that doesn't touch the database, so a database outage doesn't restart every worker
+
 ## Observability deployment
 - Set `CHEEMA_LOG_FORMAT` to your log service's preset (`datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure`, `otel` or `json`) and run uvicorn with `--no-access-log` so each request is logged once
 - Add `RequestIDMiddleware`

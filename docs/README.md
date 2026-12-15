@@ -10,6 +10,7 @@ PyPI package: https://pypi.org/project/py-cheema-api/
 - Deployment: `deployment.md`
 - Security Recipes: `security-recipes.md`
 - Logging and Caching: `logging-and-caching.md`
+- Databases: `databases.md`
 - Why py-cheema-api: `why-py-cheema-api.md`
 
 ## Publish on GitHub Pages

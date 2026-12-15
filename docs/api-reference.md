@@ -18,6 +18,7 @@ The package exports these symbols:
 - Security helpers: `api_key_auth`, `bearer_auth`, `jwt_auth`, `oauth2_bearer`, `oauth2_authorization_code`, `oauth2_client_credentials`, `csrf_token`, `csrf_protect`, `JWKSCache`, `websocket_token_auth`, `websocket_jwt_auth`
 - Middleware: `CORSMiddleware`, `GZipMiddleware`, `CompressionMiddleware`, `RateLimitMiddleware`, `ResponseCacheMiddleware`, `TrustedHostMiddleware`, `SessionMiddleware`, `CSRFMiddleware`, `HTTPSRedirectMiddleware`, `ProxyHeadersMiddleware`, `MemorySessionBackend`
 - Logging: `configure_logging`, `JSONFormatter`, `LoggingMiddleware`, `TraceContext`, `get_trace_context`, `log_event`
+- Databases: `Database`, `SQLiteDatabase`, `SQLiteConnection`, `PostgresDatabase`, `RedisDatabase`, `MongoDatabase`, `DBAPIDatabase`, `MySQLDatabase`, `SQLServerDatabase`, `OracleDatabase`, `DuckDBDatabase`, `DatabricksSQLDatabase`, `SnowflakeDatabase`, `BigQueryDatabase`, `DynamoDBDatabase`, `CosmosDatabase`, `FirestoreDatabase`, `use_database`
 - Caching: `MemoryCache`, `CacheBackend`, `RouteCache`, `cached`, `make_etag`
 - Observability: `RequestIDMiddleware`, `StructuredLoggingMiddleware`, `MetricsMiddleware`, `PrometheusMiddleware`, `TracingMiddleware`, `OpenTelemetryTracingHook`, `LogEvent`, `MetricEvent`, `get_request_id`, `set_request_id`
 - Testing: `TestClient`, `AsyncTestClient`, `WebSocketTestSession`, `TestResponse`
@@ -701,6 +702,35 @@ Guide: [Logging and Caching](logging-and-caching.md).
 - `CacheBackend`: protocol with async `get`, `set(key, value, *, ttl=None, tags=None)`, `delete` and `invalidate(*, tag=None, tags=None, prefix=None)`.
 - `make_etag(data, *, weak=False)`; `cheema.cache.etag_matches(if_none_match, etag)`.
 
+### Databases
+
+Guide: [Databases](databases.md).
+
+- `app.add_database(database, *, name=None, readiness=True)`: connects at startup, closes at shutdown, returns the database. `app.databases` is a dict by name.
+- `use_database(name="main", *, transaction=False)`: dependency that yields a connection for the request.
+- `await app.check_databases(timeout=2.0)`: `{name: {"ok", "latency_ms", "error"?}}` for databases added with `readiness=True`.
+- `app.add_readiness_route(path="/ready", *, name="readiness", include_in_schema=False, timeout=2.0, extra_checks=None)`: 200 when all checks pass, 503 otherwise.
+- `app.add_status_route()` includes `databases` with each backend's `info()`.
+- `SQLiteDatabase(path=":memory:", *, name="main", pool_size=5, acquire_timeout=10.0, pragmas=None, begin="BEGIN", timeout=5.0, slow_query_ms=None, on_connect=None)`
+- `PostgresDatabase(url, *, name="main", min_size=1, max_size=10, slow_query_ms=None, **pool_kwargs)` (`[postgres]` extra)
+- `RedisDatabase(url="redis://localhost:6379/0", *, name="redis", max_connections=None, decode_responses=True, **client_kwargs)` (`[redis]` extra)
+- `MongoDatabase(url="mongodb://localhost:27017", *, database=None, name="mongodb", **client_kwargs)` (`[mongodb]` extra)
+- `DBAPIDatabase(connect=None, *, name="main", pool_size=5, min_size=1, acquire_timeout=10.0, ping_sql="SELECT 1", autocommits=False, transactions=True, savepoints=False, begin="BEGIN", slow_query_ms=None)`: any PEP 249 driver; `connect` opens one connection. The named backends below are subclasses and take `name`, `pool_size`, `min_size`, `acquire_timeout` and `slow_query_ms` too.
+- `MySQLDatabase(url=None, **connect_kwargs)` (`[mysql]` extra, PyMySQL; savepoints for nested transactions)
+- `SQLServerDatabase(connection_string=None, *, server=None, database=None, user=None, password=None, driver="ODBC Driver 18 for SQL Server", encrypt=True, trust_server_certificate=False, **connect_kwargs)` (`[mssql]` extra, pyodbc)
+- `OracleDatabase(user=None, password=None, dsn=None, **connect_kwargs)` (`[oracle]` extra, python-oracledb thin mode)
+- `DuckDBDatabase(path=":memory:", *, read_only=False, config=None, pool_size=4)` (`[duckdb]` extra)
+- `DatabricksSQLDatabase(server_hostname, http_path, access_token=None, *, catalog=None, schema=None, pool_size=4, min_size=0, acquire_timeout=30.0, **connect_kwargs)` (`[databricks]` extra; no transactions)
+- `SnowflakeDatabase(*, account, pool_size=4, min_size=0, acquire_timeout=30.0, **connect_kwargs)` (`[snowflake]` extra)
+- `BigQueryDatabase(project=None, *, location=None, credentials=None, pool_size=4, min_size=0, acquire_timeout=30.0, **client_kwargs)` (`[bigquery]` extra; no transactions; `client` is the shared `bigquery.Client`)
+- `DynamoDBDatabase(region_name=None, *, endpoint_url=None, resource=False, name="dynamodb", session_kwargs=None, **client_kwargs)` (`[dynamodb]` extra, aioboto3): hands out the async client
+- `CosmosDatabase(url, credential, database, *, name="cosmos", **client_kwargs)` (`[cosmos]` extra): hands out the database client
+- `FirestoreDatabase(project=None, *, database=None, credentials=None, name="firestore", **client_kwargs)` (`[firestore]` extra): hands out the `AsyncClient`
+- Every built-in backend: `connect()`, `close()`, `acquire()` (async context manager), `ping()`, `info()`, `on_query(hook)`, `stats`, `connected`.
+- `SQLiteConnection` / `PostgresConnection` / `DBAPIConnection`: `fetch_all`, `fetch_one`, `fetch_val`, `execute`, `executemany`, `iterate`, `transaction()`, `raw`; SQLite and DB-API add `execute_returning_id` and `in_transaction`; SQLite adds `executescript`.
+- `Database`: protocol for your own backends. `cheema.databases` also has `BaseDatabase`, `DatabaseStats` and `check_database(db, timeout=2.0)`.
+- Loggers: `cheema.db` (slow queries with `event="db.slow_query"`, failed pings); `cheema.events` gets `db.connected` at startup.
+
 ## 9. Testing Helpers
 
 ### `TestClient`
@@ -797,7 +827,8 @@ In-process async queue for background jobs.
 
 - SQLAlchemy:
   - `create_sqlalchemy_engine(url, **kwargs)`
-  - `register_sqlalchemy(app, url, ...)`
+  - `register_sqlalchemy(app, url, *, engine_key="db_engine", session_factory_key="db_session_factory", create_engine_fn=None, sessionmaker_fn=None, async_=None, session_kwargs=None, **engine_kwargs)`: an async driver in the URL, or `async_=True`, creates an `AsyncEngine` and `async_sessionmaker` (`expire_on_commit=False` by default); the engine is disposed at shutdown.
+  - `is_async_url(url)` (in `cheema.integrations.sqlalchemy`)
   - `make_sqlalchemy_session_dependency(*, session_factory_key="db_session_factory", commit_on_exit=False, offload=None)`: yields a session; on the way out it rolls back if the handler or dependency failed, commits when `commit_on_exit` is set (rolling back if the commit fails), and always closes the session. Those blocking calls run in a worker thread so they don't stall the event loop. `offload=False` keeps them on the loop thread; by default they stay there only for an engine that keeps one connection per thread, such as SQLite `:memory:`. Async sessions are awaited.
 - Auth starter helpers:
   - `AuthContext`
