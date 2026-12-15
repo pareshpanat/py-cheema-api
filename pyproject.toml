@@ -33,6 +33,9 @@ security = ["PyJWT[crypto]>=2.8"]
 pydantic = ["pydantic>=2,<3"]
 server = ["uvicorn>=0.23"]
 templates = ["jinja2>=3.1"]
+postgres = ["asyncpg>=0.29"]
+redis = ["redis>=5.0"]
+mongodb = ["pymongo>=4.13"]
 
 [project.scripts]
 cheema = "cheema.cli:main"

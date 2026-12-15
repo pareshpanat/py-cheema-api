@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 from .annotations import signature
 from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
+from .databases.base import check_database
 from .deps import (
     DependencyGroup,
     Depends,
@@ -167,6 +168,16 @@ class StaticMount:
     index_file: str = "index.html"
     name: Optional[str] = None
 
+def _database_info(db: Any) -> dict[str, Any]:
+    info = getattr(db, "info", None)
+    if callable(info):
+        try:
+            return dict(info())
+        except Exception:  # pragma: no cover - a custom backend's info() failing must not break the status route
+            pass
+    return {"backend": type(db).__name__}
+
+
 class APIRouter:
     def __init__(self, *, prefix: str = "", tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
         if prefix and not prefix.startswith("/"):
@@ -276,6 +287,7 @@ class Cheema:
         self._cache_backends: dict[str, Any] = {}
         self._extension_hooks: list[Callable[..., Any]] = []
         self._state_resources: list[StateResourceDef] = []
+        self._databases: dict[str, Any] = {}
         self._state_resource_values: list[tuple[StateResourceDef, Any]] = []
         self._problem_details = bool(problem_details)
         self._route_name_index: Optional[dict[str, Route]] = None
@@ -946,6 +958,8 @@ class Cheema:
                     "asgi": [type(mw).__name__ for mw in self.middleware._asgi_mws],
                 },
             }
+            if self._databases:
+                payload["databases"] = {name: _database_info(db) for name, db in self._databases.items()}
             if extra is not None:
                 extra_value = extra()
                 if inspect.isawaitable(extra_value):
@@ -954,6 +968,72 @@ class Cheema:
             return payload
 
         self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_status)
+
+    # -- databases ----------------------------------------------------------------------------
+    def add_database(self, database: Any, *, name: Optional[str] = None, readiness: bool = True):
+        """Open ``database`` at startup and close it at shutdown.
+
+        ``name`` defaults to ``database.name`` ("main" for SQL backends). Routes get a connection with
+        ``use_database(name)``; ``app.databases[name]`` is the backend itself. ``readiness=False``
+        leaves it out of ``check_databases()`` and the readiness route.
+        """
+        db_name = str(name or getattr(database, "name", None) or "main")
+        for attr in ("connect", "close", "acquire", "ping"):
+            if not callable(getattr(database, attr, None)):
+                raise TypeError(f"database backend is missing {attr}()")
+        if getattr(database, "name", None) != db_name:
+            try:
+                database.name = db_name
+            except AttributeError:
+                pass
+        database._cheema_readiness = bool(readiness)
+        self._databases[db_name] = database
+
+        async def _open(_app):
+            await database.connect()
+            log_event("db.connected", database=db_name, backend=getattr(database, "kind", type(database).__name__))
+            return database
+
+        async def _close(db, _app):
+            await db.close()
+
+        self.add_state_resource(f"database:{db_name}", _open, cleanup=_close)
+        return database
+
+    @property
+    def databases(self) -> dict[str, Any]:
+        """Databases added with ``add_database()``, by name."""
+        return dict(self._databases)
+
+    async def check_databases(self, *, timeout: float = 2.0) -> dict[str, dict[str, Any]]:
+        """Ping every database added with ``readiness=True``, all at once, each within ``timeout`` seconds."""
+        names = [n for n, db in self._databases.items() if getattr(db, "_cheema_readiness", True)]
+        results = await asyncio.gather(*(check_database(self._databases[n], timeout=timeout) for n in names))
+        return dict(zip(names, results))
+
+    def add_readiness_route(self, path: str = "/ready", *, name: str = "readiness", include_in_schema: bool = False, timeout: float = 2.0, extra_checks: Optional[dict[str, Callable[[], Any]]] = None):
+        """A route that answers 200 when every database (and each extra check) is up, and 503 when one is not."""
+        checks = dict(extra_checks or {})
+
+        async def _ready():
+            results: dict[str, Any] = {"databases": await self.check_databases(timeout=timeout)}
+            ok = all(r["ok"] for r in results["databases"].values())
+            if checks:
+                results["checks"] = {}
+                for check_name, fn in checks.items():
+                    try:
+                        value = fn()
+                        if inspect.isawaitable(value):
+                            value = await asyncio.wait_for(value, timeout)
+                        passed = value is not False
+                    except Exception:
+                        passed = False
+                    results["checks"][check_name] = {"ok": passed}
+                    ok = ok and passed
+            results["status"] = "ok" if ok else "unavailable"
+            return JSONResponse(results, status=200 if ok else 503, headers=[(b"cache-control", b"no-store")])
+
+        self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_ready)
 
     def state_dependency(self, name: str, *, default: Any = _STATE_MISSING, required: bool = True):
         async def _dep(req: Request):

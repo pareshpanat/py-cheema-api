@@ -84,6 +84,16 @@ def make_sqlalchemy_session_dependency(*, session_factory_key: str = "db_session
     return Depends(_dep)
 
 
+_ASYNC_DRIVERS = ("asyncpg", "aiosqlite", "asyncmy", "aiomysql", "psycopg_async", "aioodbc", "oracledb_async")
+
+
+def is_async_url(url: str) -> bool:
+    """True for SQLAlchemy URLs that name an async driver, such as ``postgresql+asyncpg://``."""
+    scheme = str(url).split("://", 1)[0]
+    driver = scheme.split("+", 1)[1] if "+" in scheme else ""
+    return driver in _ASYNC_DRIVERS
+
+
 def register_sqlalchemy(
     app,
     url: str,
@@ -92,9 +102,36 @@ def register_sqlalchemy(
     session_factory_key: str = "db_session_factory",
     create_engine_fn: Callable[..., Any] | None = None,
     sessionmaker_fn: Callable[..., Any] | None = None,
+    async_: Optional[bool] = None,
+    session_kwargs: Optional[dict[str, Any]] = None,
     **engine_kwargs,
 ):
+    """Create the engine and session factory at startup and dispose of the engine at shutdown.
+
+    An async driver in the URL (``postgresql+asyncpg://``, ``sqlite+aiosqlite://``...) or
+    ``async_=True`` gives an ``AsyncEngine`` and an ``async_sessionmaker`` (with
+    ``expire_on_commit=False`` unless ``session_kwargs`` says otherwise), so
+    ``make_sqlalchemy_session_dependency()`` hands out ``AsyncSession`` objects.
+    """
+    use_async = is_async_url(url) if async_ is None else bool(async_)
+    maker_kwargs = dict(session_kwargs or {})
+
     def _create(_app):
+        if use_async:
+            if create_engine_fn is None:
+                from sqlalchemy.ext.asyncio import create_async_engine  # type: ignore
+
+                engine = create_async_engine(url, **engine_kwargs)
+            else:
+                engine = create_engine_fn(url, **engine_kwargs)
+            if sessionmaker_fn is None:
+                from sqlalchemy.ext.asyncio import async_sessionmaker  # type: ignore
+
+                maker_kwargs.setdefault("expire_on_commit", False)
+                maker = async_sessionmaker(bind=engine, **maker_kwargs)
+            else:
+                maker = sessionmaker_fn(bind=engine, **maker_kwargs)
+            return {"engine": engine, "session_factory": maker}
         if create_engine_fn is None:
             from sqlalchemy import create_engine as _create_engine  # type: ignore
 
@@ -104,9 +141,9 @@ def register_sqlalchemy(
         if sessionmaker_fn is None:
             from sqlalchemy.orm import sessionmaker  # type: ignore
 
-            maker = sessionmaker(bind=engine)
+            maker = sessionmaker(bind=engine, **maker_kwargs)
         else:
-            maker = sessionmaker_fn(bind=engine)
+            maker = sessionmaker_fn(bind=engine, **maker_kwargs)
         return {"engine": engine, "session_factory": maker}
 
     async def _factory(a):
@@ -117,7 +154,9 @@ def register_sqlalchemy(
     async def _cleanup(factory, a):
         engine = a.state.get(engine_key)
         if engine is not None and hasattr(engine, "dispose"):
-            engine.dispose()
+            result = engine.dispose()
+            if inspect.isawaitable(result):
+                await result
         try:
             delattr(a.state, engine_key)
         except Exception:

@@ -9,6 +9,7 @@
 - [Advanced](advanced.md)
 - [Security Recipes](security-recipes.md)
 - [Logging and Caching](logging-and-caching.md)
+- [Databases](databases.md)
 - [Deployment](deployment.md)
 - [Why py-cheema-api](why-py-cheema-api.md)
 
