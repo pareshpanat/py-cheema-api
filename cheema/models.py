@@ -439,6 +439,10 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
     if tp is datetime or tp is date or tp is time or tp is UUID:
         def parsed(v):
             if not isinstance(v, str):
+                # Already the right type (e.g. a handler returning datetime.now()).
+                # A datetime is also a date, so date fields go the slow way to check it.
+                if type(v) is tp or (tp is not date and isinstance(v, tp)):
+                    return v
                 raise _Slow
             try:
                 if tp is datetime:
@@ -810,6 +814,8 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
         return val
 
     if tp is datetime:
+        if isinstance(val, datetime):
+            return val
         if not isinstance(val, str):
             _validation_error(path, "Input should be a valid datetime string", "type_error.datetime")
         try:
@@ -818,6 +824,13 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
             _validation_error(path, "Invalid datetime format", "value_error.datetime")
 
     if tp is date:
+        if isinstance(val, datetime):
+            # Like Pydantic: a datetime at exactly midnight is accepted as its date.
+            if val.time() == time(0):
+                return val.date()
+            _validation_error(path, "Datetimes provided to dates should have zero time", "value_error.date.not_exact")
+        if isinstance(val, date):
+            return val
         if not isinstance(val, str):
             _validation_error(path, "Input should be a valid date string", "type_error.date")
         try:
@@ -826,6 +839,8 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
             _validation_error(path, "Invalid date format", "value_error.date")
 
     if tp is time:
+        if isinstance(val, time):
+            return val
         if not isinstance(val, str):
             _validation_error(path, "Input should be a valid time string", "type_error.time")
         try:
@@ -834,6 +849,8 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
             _validation_error(path, "Invalid time format", "value_error.time")
 
     if tp is UUID:
+        if isinstance(val, UUID):
+            return val
         if not isinstance(val, str):
             _validation_error(path, "Input should be a valid UUID string", "type_error.uuid")
         try:
