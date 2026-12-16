@@ -182,6 +182,17 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
     c.add_argument("name", nargs="?", default=None, metavar="NAME", help="the command to run")
     c.add_argument("args", nargs=argparse.REMAINDER, metavar="ARGS", help="the command's own arguments and options")
+    mg = sub.add_parser("migrate", help="apply, undo or check versioned SQL migrations", description="apply, undo or check versioned SQL migrations: uses app.add_migrations() when the app has it, else the --dir folder against the --database database added with app.add_database(); the app itself isn't started")
+    mg.add_argument("action", nargs="?", default="up", choices=("up", "down", "status", "validate", "repair"), help="up (default): apply pending migrations; down: undo the last one (or --steps/--to); status: list them; validate: fail if applied files changed; repair: record the files as they are now")
+    mg.add_argument("--app", dest="app", default=None, metavar="APP", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
+    mg.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
+    mg.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    mg.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
+    mg.add_argument("--dir", default=None, metavar="DIR", help="migrations folder when the app has no add_migrations() (default: migrations)")
+    mg.add_argument("--database", default=None, metavar="NAME", help="database name when the app has no add_migrations() (default: main)")
+    mg.add_argument("--to", type=int, default=None, metavar="VERSION", help="up: stop after this version; down: undo everything above it")
+    mg.add_argument("--steps", type=int, default=1, metavar="N", help="down: how many to undo (default: 1)")
+    mg.add_argument("--json", action="store_true", help="status: print JSON")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -356,6 +367,41 @@ def run_cli_command(args: argparse.Namespace, app_ref: str) -> int:
     return run_command(app, args.name, list(args.args or ()))
 
 
+def run_migrate(args: argparse.Namespace, app_ref: str) -> int:
+    from .migrations import MigrationError, Migrations
+
+    app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    migrations = getattr(app, "migrations", None)
+    if migrations is None or args.dir or args.database:
+        migrations = Migrations(args.dir or "migrations", database=args.database or "main").bind(app)
+    try:
+        if args.action == "up":
+            done = asyncio.run(migrations.migrate(to=args.to))
+            print(f"applied {len(done)} migration(s)" + (": " + ", ".join(f"V{v}" for v in done) if done else ", the database is up to date"))
+        elif args.action == "down":
+            done = asyncio.run(migrations.rollback(to=args.to, steps=args.steps))
+            print(f"undid {len(done)} migration(s)" + (": " + ", ".join(f"V{v}" for v in done) if done else ""))
+        elif args.action == "status":
+            rows = asyncio.run(migrations.status())
+            if args.json:
+                print(json.dumps(rows, indent=2, default=str))
+            else:
+                for r in rows:
+                    print(f"V{r['version']:<5} {r['state']:<8} {r['name']:<40} {r['applied_at'] or ''}")
+                if not rows:
+                    print("no migrations found")
+        elif args.action == "validate":
+            asyncio.run(migrations.validate())
+            print("migrations match the database")
+        else:
+            result = asyncio.run(migrations.repair())
+            print(f"updated checksums: {result['checksums_updated'] or 'none'}; forgot: {result['forgotten'] or 'none'}")
+    except MigrationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -370,6 +416,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_worker(args, app_ref)
     if args.command == "cmd":
         return run_cli_command(args, app_ref)
+    if args.command == "migrate":
+        return run_migrate(args, app_ref)
     if args.banner is not None:
         os.environ["CHEEMA_BANNER"] = "1" if args.banner else "0"
     else:

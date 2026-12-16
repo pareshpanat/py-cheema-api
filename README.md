@@ -38,6 +38,8 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 ### Security and auth
 - Security primitives: `api_key_auth()`, `bearer_auth()`, `jwt_auth()`, OAuth2 password/auth-code/client-credentials helpers with OpenAPI security schemas
 - Session + CSRF protection primitives (`SessionMiddleware`, `CSRFMiddleware`, CSRF helpers)
+- Role and scope checks on routes: `require_roles("admin", user=auth)`, `require_scopes("orders:write")`, any-of or all-of, nested claims and role hierarchies, with scopes shown in OpenAPI
+- Audit events: `app.audit("order.refunded", target=42)` and `@app.audit.audited(...)`, kept in memory, logs, a JSON-lines file or SQLite, searchable at `/actuator/auditevents`
 
 ### Errors
 - `HTTPException` (alias for `HTTPError`)
@@ -76,6 +78,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Cloud NoSQL: `DynamoDBDatabase`, `CosmosDatabase` and `FirestoreDatabase` as the `[dynamodb]`, `[cosmos]` and `[firestore]` extras, plus `DBAPIDatabase` for any other DB-API driver
 - Readiness route (`app.add_readiness_route("/ready")`) that pings every database, plus query counts, timings and a slow-query log
 - Async SQLAlchemy: `register_sqlalchemy()` takes `postgresql+asyncpg://` and other async URLs and hands out `AsyncSession`s
+- Versioned SQL migrations: `V001__create_users.sql` files run once in order with checksums, undo files, Python steps, `cheema migrate up|down|status|validate|repair` and an optional run at startup
 
 ### Production and operations
 - Reliability defaults: request timeout, max body size, max concurrency
@@ -114,6 +117,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
+- Translations from JSON or TOML files per language, picked from `?lang=`, a cookie or `Accept-Language`, with plurals and a `t()` helper for templates (`app.add_translations("locales")`, `use_translator()`)
 - `cheema dev` / `cheema run` command with stdlib-only file-polling reload (uvicorn via the `[server]` extra)
 - Your own commands with `@app.command()`: `cheema cmd seed-users 10 --admin`, with arguments and options read from the function's parameters and the app started for you
 
@@ -324,6 +328,10 @@ Open:
 - Retry, timeout and circuit breaker: `docs/resilience.md`
 - Feature flags: `docs/feature-flags.md`
 - Startup banner, hooks and commands: `docs/startup-and-commands.md`
+- Role and scope checks: `docs/access-control.md`
+- Audit events: `docs/audit.md`
+- Translations: `docs/translations.md`
+- Versioned SQL migrations: `docs/migrations.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`

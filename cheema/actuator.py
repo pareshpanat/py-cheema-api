@@ -31,8 +31,8 @@ from .request import Request
 from .response import JSONResponse, Response
 from .utils import call_callable
 
-ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "circuitbreakers", "features", "status", "admin")
-NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "features", "admin"})
+ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "circuitbreakers", "features", "auditevents", "migrations", "status", "admin")
+NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "features", "auditevents", "migrations", "admin"})
 LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
 _LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
 _SECRET_KEY = re.compile(r"(secret|passw|pwd|token|key|credential|auth|private|signature|cookie|session|dsn|salt)", re.I)
@@ -227,6 +227,41 @@ def features_payload(app: Any) -> dict:
     """What ``/actuator/features`` returns: every feature flag and where its value came from."""
     flags = getattr(app, "_features", None)
     return {"features": flags.info() if flags is not None else {}}
+
+
+async def audit_payload(app: Any, query: Any = None) -> dict:
+    """What ``/actuator/auditevents`` returns: recent audit events, newest first, filtered by
+    ``action`` (``order.*`` matches a prefix), ``actor``, ``outcome``, ``since`` and ``limit``."""
+    log = getattr(app, "_audit", None)
+    if log is None:
+        return {"events": [], "searchable": False, "recorded": 0}
+    q = query or {}
+    try:
+        limit = max(1, min(1000, int(q.get("limit") or 100)))
+    except ValueError:
+        raise HTTPError(400, "limit must be a number") from None
+    outcome = q.get("outcome") or None
+    if outcome not in (None, "success", "failure", "denied"):
+        raise HTTPError(400, "outcome must be success, failure or denied")
+    kwargs = {"action": q.get("action") or None, "actor": q.get("actor") or None, "outcome": outcome, "since": q.get("since") or None, "limit": limit}
+    try:
+        events = await asyncio.to_thread(log.query, **kwargs)
+    except ValueError as exc:
+        raise HTTPError(400, str(exc)) from None
+    return {"events": [e.as_dict() for e in events], **log.info()}
+
+
+async def migrations_payload(app: Any) -> dict:
+    """What ``/actuator/migrations`` returns: each versioned migration and whether it has run."""
+    migrations = getattr(app, "_migrations", None)
+    if migrations is None:
+        return {"migrations": [], "current_version": None}
+    from .migrations import MigrationError
+
+    try:
+        return await migrations.info()
+    except MigrationError as exc:
+        return {"migrations": [], "current_version": None, "error": str(exc)}
 
 
 def resilience_payload() -> dict:
@@ -477,6 +512,9 @@ class Actuator:
         features = features_payload(self.app)["features"]
         if features:
             data["features"] = features
+        audit = getattr(self.app, "_audit", None)
+        if audit is not None:
+            data["audit"] = audit.info()
         return data
 
     def prometheus_text(self) -> bytes:
@@ -771,6 +809,16 @@ class Actuator:
             self._route("get", "/features", "features", "features", features)
             self._route("get", "/features/{name}", "features", "features-name", feature_get)
             self._route("post", "/features/{name}", "features", "features-set", feature_set, with_body=True)
+        if "auditevents" in include:
+            async def auditevents(req: Request):
+                return _json(await audit_payload(self.app, req.query_params))
+
+            self._route("get", "/auditevents", "auditevents", "auditevents", auditevents)
+        if "migrations" in include:
+            async def migrations(req: Request):
+                return _json(await migrations_payload(self.app))
+
+            self._route("get", "/migrations", "migrations", "migrations", migrations)
         if "status" in include:
             async def status(req: Request):
                 return _json(await self.app._status_payload())

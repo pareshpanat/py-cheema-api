@@ -326,6 +326,10 @@ class Cheema:
         self._run_after_startup = True
         self._commands: dict[str, Any] = {}
         self._features: Any = None
+        self._audit: Any = None
+        self._translations: Any = None
+        self._migrations: Any = None
+        self._migrate_at_startup = False
         self.cache: CacheBackend = cache if cache is not None else default_cache
         self.log_format = log_format
         if log_format:
@@ -1006,6 +1010,72 @@ class Cheema:
         self._features = flags
         return flags
 
+    @property
+    def audit(self) -> Any:
+        """The app's ``AuditLog``. Made on first use, keeping events in memory and the log;
+        once it exists, failed role checks are recorded too."""
+        if self._audit is None:
+            from .audit import AuditLog
+
+            self._audit = AuditLog()
+        return self._audit
+
+    def use_audit(self, log: Any = None, **kwargs: Any) -> Any:
+        """Use ``log`` (or a new ``AuditLog(**kwargs)``) as ``app.audit``, and return it."""
+        if log is None:
+            from .audit import AuditLog
+
+            log = AuditLog(**kwargs)
+        elif kwargs:
+            raise TypeError("pass an AuditLog or its options, not both")
+        self._audit = log
+        return log
+
+    @property
+    def translations(self) -> Any:
+        """The ``Translations`` given to ``add_translations()``, or ``None``."""
+        return self._translations
+
+    def add_translations(self, translations: Any = "locales", **kwargs: Any) -> Any:
+        """Load translations (a folder, or a ``Translations``) for ``use_translator()`` and templates."""
+        from .i18n import Translations
+
+        if not isinstance(translations, Translations):
+            translations = Translations(translations, **kwargs)
+        elif kwargs:
+            raise TypeError("pass a Translations or its options, not both")
+        self._translations = translations
+        return translations
+
+    @property
+    def migrations(self) -> Any:
+        """The ``Migrations`` given to ``add_migrations()``, or ``None``."""
+        return self._migrations
+
+    def add_migrations(self, migrations: Any = "migrations", *, run_at_startup: bool = False, **kwargs: Any) -> Any:
+        """Use versioned SQL migrations (a folder, or a ``Migrations``) for ``cheema migrate``.
+
+        With ``run_at_startup=True`` pending migrations run once the databases are open, before
+        anything else starts. ``database=`` names the database (``"main"`` by default).
+        """
+        from .migrations import Migrations
+
+        if not isinstance(migrations, Migrations):
+            migrations = Migrations(migrations, **kwargs)
+        elif kwargs:
+            raise TypeError("pass a Migrations or its options, not both")
+        migrations.bind(self)
+        migrations.discover()
+        self._migrations = migrations
+        self._migrate_at_startup = bool(run_at_startup)
+        return migrations
+
+    async def _run_startup_migrations(self) -> None:
+        if self._migrations is not None and self._migrate_at_startup:
+            applied = await self._migrations.migrate()
+            if applied:
+                log_event("migrations.startup", applied=applied)
+
     def shutdown(self, fn: Callable[..., Any]):
         self._shutdown_handlers.append(fn)
         return fn
@@ -1659,6 +1729,8 @@ class Cheema:
         await timed("settings", self._bind_all_settings)
         await timed("state_resources", self._startup_state_resources)
         try:
+            if self._migrations is not None and self._migrate_at_startup:
+                await timed("migrations", self._run_startup_migrations)
             await timed("lifespan", self._enter_lifespan)
             try:
                 await timed("startup_handlers", lambda: self._run_event_handlers(self._startup_handlers))

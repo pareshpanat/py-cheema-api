@@ -183,5 +183,22 @@
   "Feature",
   "FeatureFlags",
   "require_feature",
-  "CLICommand"
+  "CLICommand",
+  "require_roles",
+  "require_scopes",
+  "roles_of",
+  "current_principal",
+  "RoleHierarchy",
+  "AuditEvent",
+  "AuditLog",
+  "MemoryAuditSink",
+  "LoggingAuditSink",
+  "JSONLinesAuditSink",
+  "SQLiteAuditSink",
+  "Translations",
+  "Translator",
+  "use_translator",
+  "Migration",
+  "MigrationError",
+  "Migrations"
 ]
