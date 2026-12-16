@@ -433,7 +433,7 @@ Property:
 
 Guide: [Data and dashboards](data-and-dashboards.md).
 
-- `CSVResponse(rows, *, columns=None, header=True, delimiter=",", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
+- `CSVResponse(rows, *, columns=None, header=True, delimiter=",", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None, escape_formulas=False)`
 - `NDJSONResponse(rows, *, columns=None, filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
 - `JSONArrayResponse(rows, *, columns=None, filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
 - `table_response(request, data, *, columns=None, format=None, formats=("json", "csv", "ndjson"), default="json", query_param="format", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`: picks the format from `format`, then `?format=`, then `Accept`; 400 for an unknown `?format=`, 406 when `Accept` allows none
@@ -715,7 +715,7 @@ Guide: [Logging and Caching](logging-and-caching.md).
 - `Cheema(log_format=None, log_level="INFO", access_log=None)`: `log_format` installs a JSON handler on the root logger and adds `LoggingMiddleware`. `access_log=True` without a format adds only the middleware.
 - `configure_logging(format="json", *, level="INFO", stream=None, handler=None, root=True, service=None, version=None, environment=None, project=None, static_fields=None)`: returns the handler. Calling it again replaces the handler it installed.
 - `JSONFormatter(preset="json", *, service=None, version=None, environment=None, project=None, host=None, static_fields=None)`: presets `json`, `datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure`, `otel` (`cheema.logs.LOG_FORMATS`).
-- `LoggingMiddleware(access_log=True, request_id_header="x-request-id", skip_paths=None, id_generator=None)`: ASGI middleware (`app.use_asgi(...)`) that sets the request and trace context and writes the access line on `cheema.access`.
+- `LoggingMiddleware(access_log=True, request_id_header="x-request-id", skip_paths=None, id_generator=None, redact_query=None)`: ASGI middleware (`app.use_asgi(...)`) that sets the request and trace context and writes the access line on `cheema.access`. `redact_query` names the query parameters written as `***` (tokens, passwords, codes, keys and signatures by default).
 - `TraceContext(trace_id, span_id, parent_span_id=None, sampled=False)` with `traceparent()`; `get_trace_context()` returns the current one or `None`.
 - `log_event(name, *, level=logging.INFO, message=None, **fields)` and `app.log_event(...)`: a line on `cheema.events` with `event=name`.
 - Loggers: `cheema` (has a `NullHandler`), `cheema.access`, `cheema.error` (unhandled exceptions), `cheema.events`.

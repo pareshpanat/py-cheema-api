@@ -110,7 +110,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - CloudEvents 1.0 (`CloudEvent`, `read_cloud_event`, `CloudEventResponse`) in structured and binary modes
 
 ### Data and dashboards
-- Streaming `CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` from lists, generators and async generators, with `table_response()` picking the format from `?format=` or `Accept`
+- Streaming `CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` from lists, generators and async generators, with `table_response()` picking the format from `?format=` or `Accept`, and `escape_formulas=True` so spreadsheets show typed text as text
 - Return a pandas or polars DataFrame, a pyarrow Table, a DuckDB relation or a DB-API cursor from a handler and it streams as JSON, CSV or NDJSON, with none of those libraries imported
 - Login gate for mounted apps (`app.mount(..., auth=login_required(login_url="/login"))`) that reuses the session login, WebSockets included
 - `mount_streamlit(app, "/dash", "dash.py")` with the `[streamlit]` extra: Streamlit's runtime starts and stops with the app, under the same login
@@ -129,6 +129,47 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
 
 ## What's New
+
+### v1.1.0
+
+New features, all optional and all on the standard library unless an extra is named:
+
+- **Logs and caching:** JSON logs with `Cheema(log_format="json")`, request and trace IDs on every line, an access log, presets for Datadog, New Relic, Graylog, CloudWatch, Google Cloud and Azure Monitor, per-route caching with `@app.get(..., cache=60)`, and `@cached` for any async function. See `docs/logging-and-caching.md`.
+- **Databases:** `app.add_database(...)` and `use_database()`, with a built-in `SQLiteDatabase` and extras for Postgres, MySQL, SQL Server, Oracle, Redis, MongoDB, DuckDB, Databricks SQL, Snowflake, BigQuery, DynamoDB, Cosmos DB and Firestore. Async SQLAlchemy URLs work with `register_sqlalchemy()`. See `docs/databases.md`.
+- **Versioned SQL migrations:** numbered `V001__name.sql` files, undo files and Python steps, run with `cheema migrate up|down|status|validate|repair` or at startup. See `docs/migrations.md`.
+- **Events across workers:** `@app.on(...)` and `app.emit(...)`, `Broadcast` channels on Redis or Postgres, durable job queues with `cheema worker`, CloudEvents, and brokers for RabbitMQ, SQS, SNS and Azure Service Bus. See `docs/events.md`.
+- **Data and dashboards:** streaming CSV, NDJSON and JSON arrays, DataFrames and query results returned straight from handlers, a login gate for mounted apps and `mount_streamlit()`. See `docs/data-and-dashboards.md`.
+- **Ops endpoints:** `app.add_actuator()` with health, info, metrics, Prometheus, log levels, env, thread dump, routes, startup timing, scheduled tasks, circuit breakers, feature flags, audit events and migrations, plus a small admin dashboard. See `docs/actuator.md`.
+- **Config files and profiles:** `app.toml` and `app-<profile>.toml`, `.env` files, `APP_*` overrides and typed settings checked at startup. See `docs/configuration.md`.
+- **Scheduled jobs:** `@app.every(minutes=5)` and `@app.cron("0 2 * * *")`, run once across workers with a SQLite or Redis lock. See `docs/scheduling.md`.
+- **Retry, timeout, circuit breaker and concurrency limits:** `@retry`, `@timeout`, `CircuitBreaker` and `@bulkhead`, and `HTTPError(..., headers=...)`. See `docs/resilience.md`.
+- **Startup and commands:** a startup banner, `@app.after_startup` hooks and your own `cheema cmd` commands. See `docs/startup-and-commands.md`.
+- **Feature flags:** `app.features` and `require_feature()`, with stable percentage rollouts. See `docs/feature-flags.md`.
+- **Role checks, audit events and translations:** `require_roles()`, `require_scopes()`, `app.audit(...)` and `app.add_translations("locales")`. See `docs/access-control.md`, `docs/audit.md` and `docs/translations.md`.
+
+Fixes:
+
+- Job handlers that take `payload` with `job` or `queue` were called with arguments they didn't accept and then a second time, and a `TypeError` raised inside a handler also made it run twice. Each handler now runs once with the arguments it asks for.
+- `SessionMiddleware` now loads the session for WebSocket connections (read-only), as `WebSocket.session`.
+- A pandas or polars DataFrame, pyarrow table, DuckDB relation or DB-API cursor returned from a handler now streams as a JSON array, instead of coming back as `{"ok": true, "result": "<DataFrame ...>"}`.
+- `TestClient` includes the app's startup error in `RuntimeError("lifespan startup failed: ...")`.
+- `RequestIDMiddleware` reuses the request ID that `LoggingMiddleware` set, so both report the same ID.
+
+#### Upgrading from 1.0.6
+
+Apps that use none of the new features behave as before, apart from the cases below:
+
+| Case | Before | 1.1.0 | What you may need to change |
+|---|---|---|---|
+| A job handler that takes `payload` with `job` or `queue`, or raises `TypeError` | could be called twice | is called once | Nothing, unless you relied on the second call |
+| A WebSocket route behind `SessionMiddleware` | no session | `websocket.session` is there, read-only | Nothing |
+| A handler returns a DataFrame, pyarrow table, DuckDB relation or DB-API cursor | `{"ok": true, "result": "<...>"}` | the rows, streamed as a JSON array (CSV or NDJSON when `Accept` asks) | Update clients that parsed the old shape |
+| An unhandled exception | logged by the server only | also logged on the `cheema.error` logger with its traceback | Nothing; filter `cheema.error` if you log errors yourself |
+| `Cheema(log_format=...)` under uvicorn or `cheema run` | uvicorn wrote the only access line | Cheema writes one too | Start uvicorn with `--no-access-log`, or set the `uvicorn.access` logger to `WARNING`, to keep one line per request |
+| `RequestIDMiddleware` together with `LoggingMiddleware` | two different IDs | one shared ID | Nothing |
+| Async SQLAlchemy URLs in `register_sqlalchemy()` | failed | `AsyncSession`s with `expire_on_commit=False` | Nothing |
+| Readiness probe while the app shuts down | ready until the server stopped | refuses traffic as soon as shutdown begins | Nothing; load balancers stop sending sooner |
+| `HTTPError` subclasses with their own `headers` attribute | ignored | sent with the error response | Rename the attribute if it wasn't meant for clients |
 
 ### v1.0.6
 
@@ -261,7 +302,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.0.6
+- Current status: v1.1.0
 
 ## Install
 
