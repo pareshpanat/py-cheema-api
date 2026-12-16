@@ -44,6 +44,8 @@ exposes only `health` over HTTP by default.
 | `GET /actuator/mappings` | Routes with their handler, plus mounts, static mounts and host mounts | no |
 | `GET /actuator/startup` | When startup began and ended, and how long each step took | no |
 | `GET /actuator/status` | The same payload as `add_status_route()` | no |
+| `GET /actuator/admin` | A Spring Boot Admin-style dashboard page (see [Admin dashboard](#admin-dashboard)) | the page holds no data |
+| `GET /actuator/admin/data` | The dashboard's summary: app, health, process, HTTP, databases, job queues, brokers | never |
 
 `include="*"` turns every endpoint on. All answers carry `Cache-Control: no-store`, and none
 appear in the OpenAPI document.
@@ -55,7 +57,7 @@ appear in the OpenAPI document.
   to send it instead, and anything else lets the request through.
 - Endpoints not listed in `public` (default `("health", "info")`) need `auth`. Including one
   without `auth` raises `ValueError` at setup, so nothing sensitive is opened by mistake.
-- `loggers`, `env` and `threaddump` can never be public.
+- `loggers`, `env`, `threaddump` and `admin` can never be public.
 - `show_details` controls health components: `"when_authorized"` (default), `"always"` or
   `"never"`. A caller that fails `auth` still gets the plain status, so load balancers can
   call `/actuator/health` without a token.
@@ -126,6 +128,64 @@ workers, each tries to bind the port with `SO_REUSEPORT`; where that isn't avail
 worker gets it and the others log `actuator port not opened` and carry on. `actuator.port` is
 the bound port (useful with `port=0` in tests).
 
+## Admin dashboard
+
+```python
+app.add_actuator(
+    include=["health", "metrics", "loggers", "env", "mappings", "startup", "threaddump", "admin"],
+    auth=ops_only,
+)
+```
+
+`/actuator/admin` is a small dashboard in the manner of Spring Boot Admin, built into the app
+and served from the standard library: one HTML page of about 16 KB with its own CSS and script,
+no build step, no CDN and no extra packages. It has an overview (status, uptime, CPU, memory,
+threads, open files, requests, server errors and the busiest routes, with charts of the last 60
+refreshes) and a tab for each other endpoint you include: health components, metrics, loggers
+(with a level picker that changes them while the app runs), environment and config with
+secrets masked, routes, startup steps and a thread dump.
+
+The page itself is a fixed shell with no data in it. Everything it shows comes from
+`/actuator/admin/data` and the other endpoints, which keep their `auth` check. The browser
+sends the session cookie it already has, so cookie or Basic auth works as is; for a Bearer
+token, the page asks for it and keeps it in the tab's `sessionStorage` until the tab closes.
+The page is served with a strict Content Security Policy (only its own inline style and script,
+fetches only from its own origin, no framing).
+
+### Memory and CPU
+
+The dashboard is built so that an open page costs next to nothing and a closed one costs
+nothing:
+
+- **Closed:** it starts no thread, no task and no middleware, and collects nothing. It holds
+  two small cached results at most.
+- **Open:** the overview asks for one summary every `admin_refresh` seconds (5 by default; the
+  page offers 2, 5, 10 or 30). Other tabs load once when opened, and a thread dump is taken
+  only when you press the button.
+- **Hidden or idle:** the page stops asking while its tab is hidden, and pauses after 30
+  minutes without a mouse or key press.
+- **Many viewers:** one summary is built at most once a second and shared by every open page,
+  and health checks (such as database pings) run at most once every `admin_health_ttl`
+  seconds (10 by default).
+- **Bounded:** the charts keep 60 points in the browser; the server keeps no history. The
+  busiest-routes list is capped at 10.
+
+`benchmarks/bench_admin.py` measures this and CI fails if it grows. A run on Python 3.13:
+
+| Measure | Result | CI limit |
+| --- | --- | --- |
+| Threads, tasks or middleware added with the page closed | 0 | 0 |
+| Memory to install it | about 200 KB | 512 KB |
+| Page size | 16 KB | 32 KB |
+| Summary size | about 1.3 KB | 16 KB |
+| CPU per summary (95th percentile) | about 0.3 ms | 5 ms |
+| One viewer at the default 5 s refresh | about 0.005% of one core | 0.1% |
+| Ten viewers at 2 s | about 0.08% of one core | 0.5% |
+| Memory growth after 2,000 refreshes | about 15 KB | 256 KB |
+
+Request counts and timings come from `PrometheusMiddleware`; without it, the page shows the rest
+and says how to add them.
+
 ## Startup timing
 
 `app.startup_info` (and `/actuator/startup`) reports when startup began, when the app was ready,
@@ -143,4 +203,4 @@ job workers.
 | `HealthIndicator` beans | `health_checks={...}` |
 | `info.*` properties, `git.properties` | `info={...}` or a function |
 | `ApplicationAvailability` | `app.availability`, `app.set_availability()` |
-| Spring Boot Admin UI | Not included; Prometheus and Grafana, or any client of these endpoints |
+| Spring Boot Admin UI | `include=[..., "admin"]`: a built-in dashboard for one app. For many apps or long-term graphs, use Prometheus and Grafana |

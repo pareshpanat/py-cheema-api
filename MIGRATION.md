@@ -86,6 +86,7 @@ table by skipping. uvicorn *is* the intended production path here.
 | OpenAPI + Swagger UI + ReDoc | ✅ | ✅ | Same `/docs`, `/redoc`, `/openapi.json` |
 | Background job queue | 3rd-party (Celery, etc.) | ✅ built-in | `InMemoryJobQueue` + Celery/RQ/Redis adapters |
 | Profiles and config files | 3rd-party (pydantic-settings) | ✅ built-in | `app.toml` + `app-<profile>.toml`, `.env`, `APP_*` overrides, typed settings checked at startup |
+| Admin dashboard page | 3rd-party | ✅ built-in | `include=[..., "admin"]` on the actuator; no extra packages, nothing runs while it's closed |
 | Actuator-style ops endpoints | 3rd-party | ✅ built-in | `app.add_actuator()`: health groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup, admin port |
 | `TestClient` (`json=`, path query strings) | ✅ | ✅ | Both accepted directly, matching FastAPI's `TestClient`/httpx usage |
 | `fastapi dev` / `fastapi run` | ✅ | ✅ | `cheema dev` / `cheema run`; stdlib file-polling reload, needs `[server]` extra for uvicorn |
