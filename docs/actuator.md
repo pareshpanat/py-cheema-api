@@ -47,6 +47,8 @@ reachable until you ask for it.
 | `GET /actuator/features` | Every feature flag: on or off, rollout share, and whether the default, config, an environment variable or a change at runtime set it (see [Feature flags](feature-flags.md)) | never |
 | `GET /actuator/features/{name}` | One flag | never |
 | `POST /actuator/features/{name}` | Change a flag while the app runs: `{"enabled": true}`, `{"rollout": 25}`, or both as `null` to undo the change; answers 204 | never |
+| `GET /actuator/auditevents` | Recent audit events, newest first, filtered by `action` (`order.*` for a prefix), `actor`, `outcome`, `since` and `limit` (see [Audit events](audit.md)) | never |
+| `GET /actuator/migrations` | Every versioned migration and whether it's applied, pending, changed or missing (see [Versioned SQL migrations](migrations.md)) | never |
 | `GET /actuator/status` | The same payload as `add_status_route()` | no |
 | `GET /actuator/admin` | A dashboard page (see [Admin dashboard](#admin-dashboard)) | the page holds no data |
 | `GET /actuator/admin/data` | The dashboard's summary: app, health, process, HTTP, databases, job queues, brokers | never |
@@ -61,7 +63,7 @@ appear in the OpenAPI document.
   to send it instead, and anything else lets the request through.
 - Endpoints not listed in `public` (default `("health", "info")`) need `auth`. Including one
   without `auth` raises `ValueError` at setup, so nothing sensitive is opened by mistake.
-- `loggers`, `env`, `threaddump`, `features` and `admin` can never be public.
+- `loggers`, `env`, `threaddump`, `features`, `auditevents`, `migrations` and `admin` can never be public.
 - `show_details` controls health components: `"when_authorized"` (default), `"always"` or
   `"never"`. A caller that fails `auth` still gets the plain status, so load balancers can
   call `/actuator/health` without a token.
@@ -142,13 +144,13 @@ app.add_actuator(
 ```
 
 `/actuator/admin` is a small dashboard built into the app
-and served from the standard library: one HTML page of about 20 KB with its own CSS and script,
+and served from the standard library: one HTML page of about 22 KB with its own CSS and script,
 no build step, no CDN and no extra packages. It has an overview (status, uptime, CPU, memory,
 threads, open files, requests, server errors and the busiest routes, with charts of the last 60
 refreshes) and a tab for each other endpoint you include: health components, metrics, loggers
 (with a level picker that changes them while the app runs), environment and config with
 secrets masked, routes, startup steps, scheduled jobs, circuit breakers, feature flags (with On, Off and Undo
-buttons) and a thread dump.
+buttons), audit events, migrations and a thread dump.
 
 The page itself is a fixed shell with no data in it. Everything it shows comes from
 `/actuator/admin/data` and the other endpoints, which keep their `auth` check. The browser

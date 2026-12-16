@@ -31,6 +31,10 @@ The package exports these symbols:
 - Retry and circuit breaker: `retry`, `timeout`, `TimeLimitError`, `CircuitBreaker`, `CircuitOpenError`, `Bulkhead`, `BulkheadFullError`, `bulkhead`, `circuit_breakers`, `bulkheads`
 - Feature flags: `FeatureFlags`, `Feature`, `require_feature`
 - Commands: `CLICommand`
+- Role and scope checks: `require_roles`, `require_scopes`, `roles_of`, `RoleHierarchy`, `current_principal`
+- Audit events: `AuditLog`, `AuditEvent`, `MemoryAuditSink`, `LoggingAuditSink`, `JSONLinesAuditSink`, `SQLiteAuditSink`
+- Translations: `Translations`, `Translator`, `use_translator`
+- Migrations: `Migrations`, `Migration`, `MigrationError`
 
 ## Usage Quickstart
 
@@ -755,7 +759,7 @@ Guide: [Databases](databases.md).
 - Loggers: `cheema.db` (slow queries with `event="db.slow_query"`, failed pings); `cheema.events` gets `db.connected` at startup.
 
 ### Actuator
-- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator", admin_refresh=5.0, admin_health_ttl=10.0)`: ops endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `scheduledtasks`, `circuitbreakers`, `status`, `admin` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env`, `threaddump` and `admin` are never public. `admin` serves a dashboard page at `path/admin` that polls `path/admin/data` every `admin_refresh` seconds while open; the summary is shared for a second and health checks are cached for `admin_health_ttl` seconds. See [Actuator](actuator.md).
+- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator", admin_refresh=5.0, admin_health_ttl=10.0)`: ops endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `scheduledtasks`, `circuitbreakers`, `features`, `auditevents`, `migrations`, `status`, `admin` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env`, `threaddump`, `features`, `auditevents`, `migrations` and `admin` are never public. `admin` serves a dashboard page at `path/admin` that polls `path/admin/data` every `admin_refresh` seconds while open; the summary is shared for a second and health checks are cached for `admin_health_ttl` seconds. See [Actuator](actuator.md).
 - `app.availability` -> `{"liveness": "CORRECT" | "BROKEN", "readiness": "ACCEPTING_TRAFFIC" | "REFUSING_TRAFFIC"}`; `app.set_availability(*, liveness=None, readiness=None)`. Readiness turns to `REFUSING_TRAFFIC` when shutdown begins.
 - `app.startup_info` -> `{"started_at", "ready_at", "startup_seconds", "steps": [{"step", "seconds"}]}`.
 - `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
@@ -767,7 +771,7 @@ Guide: [Databases](databases.md).
 - `Cheema.from_config(config=None, *, section="cheema", **load_kwargs)`: builds the app from the `[cheema]` table (strict `CheemaSettings` fields) and keeps the config on `app.config`.
 - `app.add_config(config=None, **load_kwargs)`, `app.config`.
 - `app.add_settings(cls, prefix="", *, strict=False)`: registers a dataclass or pydantic model; every registered class is bound in the `settings` startup step. `app.get_settings(cls)` returns the bound object; `use_settings(cls)` is the matching dependency.
-- CLI: `cheema run|dev|worker|openapi|cmd ... --profile dev,eu` sets `CHEEMA_PROFILE`.
+- CLI: `cheema run|dev|worker|openapi|cmd|migrate ... --profile dev,eu` sets `CHEEMA_PROFILE`.
 
 ### Feature flags
 - `app.features` -> `FeatureFlags` reading the `[features]` table of `app.config`; `app.use_features(flags)` replaces it.
@@ -780,6 +784,31 @@ Guide: [Databases](databases.md).
 - `Cheema(banner=None)`: `None` shows the built-in banner when `CHEEMA_BANNER` is on (set by `cheema run` / `cheema dev`, off with `--no-banner` or JSON logs), `False` never, `True` always, a string (text or a file path) or a function of the app. Placeholders: `${app.title}`, `${app.version}`, `${cheema.version}`, `${python.version}`, `${profiles}`, `${pid}`, `${startup.seconds}`.
 - `app.after_startup(fn=None, *, background=False)`: runs `fn` (optionally taking the app) after startup handlers, mounts, job workers, brokers and schedulers. Waited for by default, where an error fails startup; with `background=True` errors are logged as `app.after_startup_failed` and the task is cancelled at shutdown.
 - `app.command(name=None, *, help=None, startup=True)` and `app.commands`: commands for `cheema cmd [--app APP] [--app-dir DIR] [--factory] [--profile NAMES] [NAME [ARGS...]]`. Parameters without defaults are positional, others `--options` (`--x/--no-x` for `bool`, repeatable for `list[...]`), converted by annotation; `app` gets the app. An `int` result is the exit code; dicts and lists print as JSON. `CLICommand` holds one command. Guide: `docs/startup-and-commands.md`.
+
+### Role and scope checks
+- `require_roles(*roles, user=None, claim="roles", any_of=False, status=403, hierarchy=None)`: a dependency returning the user; no user answers 401, a user without the roles answers `status` and logs `auth.forbidden` (and records it when the app has an audit log). `user` is the dependency that finds the user; without it `request.state.user` is used. `claim` may be a dotted path.
+- `require_scopes(*scopes, user=None, claim="scope", any_of=False, status=403)`: the same for OAuth2 scopes; with an `oauth2_bearer(...)` user the scopes show in the route's OpenAPI `security`.
+- `roles_of(user, claim) -> set[str]`, `RoleHierarchy(includes).expand(roles)`, `current_principal()` (the user the last check let through in this request). Guide: `docs/access-control.md`.
+
+### Audit events
+- `app.audit` -> `AuditLog` (made on first use, memory and logging stores); `app.use_audit(log=None, **kwargs)`.
+- `AuditLog(sinks=None, *, mask=(), actor=None)`: `record(action, *, actor=None, target=None, outcome="success", details=None, request=None) -> AuditEvent` (also by calling the log), `record_nowait(...)`, `query(*, action=None, actor=None, outcome=None, since=None, limit=100)` (`action="order.*"` matches a prefix), `audited(action, *, target=None, details=None)` decorator, `info()`, `searchable`. Outcomes: `success`, `failure`, `denied`.
+- Stores: `MemoryAuditSink(keep=1000)`, `LoggingAuditSink(level=INFO)`, `JSONLinesAuditSink(path)`, `SQLiteAuditSink(path, *, table="audit_events")` with `prune(days)` and `close()`.
+- `AuditEvent`: `action`, `actor`, `target`, `outcome`, `details`, `request_id`, `trace_id`, `ip`, `method`, `path`, `timestamp`, `id`, `time`, `as_dict()`.
+- Actuator: `include=[..., "auditevents"]` adds `GET /auditevents?action=&actor=&outcome=&since=&limit=` (never public). Guide: `docs/audit.md`.
+
+### Translations
+- `app.add_translations(translations="locales", **kwargs)`, `app.translations`.
+- `Translations(directory=None, *, messages=None, default="en", param="lang", cookie="lang")`: `<locale>.json` / `.toml` files; `gettext(key, locale=None, *, count=None, default=None, **values)` (also `t`), `translator(locale)`, `locale_for(request)`, `best_match(locales)`, `locales`, `keys(locale)`, `missing()`, `reload()`, `install(templates)`.
+- `Translator`: `t(key, **values)` (also callable), `locale`. `use_translator(translations=None)`: a dependency giving the request's `Translator`.
+- `cheema.i18n.parse_accept_language(header)`, `normalize_locale(value)`. Guide: `docs/translations.md`.
+
+### Migrations
+- `app.add_migrations(migrations="migrations", *, run_at_startup=False, **kwargs)`, `app.migrations`.
+- `Migrations(directory="migrations", *, database="main", table="schema_migrations")`: `discover()`, `await status()`, `await migrate(to=None)`, `await rollback(to=None, *, steps=1)`, `await validate()`, `await repair()`, `await info()`. Files: `V<n>__<name>.sql` / `.py`, undo in `U<n>__<name>.sql` or after `-- cheema:down`; `-- cheema:no-transaction` runs a file outside a transaction.
+- `MigrationError`, `Migration`, `cheema.migrations.split_statements(sql)`.
+- CLI: `cheema migrate [up|down|status|validate|repair] [--to N] [--steps N] [--dir DIR] [--database NAME] [--json] [--app APP]`.
+- Actuator: `include=[..., "migrations"]` adds `GET /migrations` (never public). Guide: `docs/migrations.md`.
 
 ## 9. Testing Helpers
 

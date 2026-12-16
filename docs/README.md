@@ -18,6 +18,10 @@ PyPI package: https://pypi.org/project/py-cheema-api/
 - Retry, timeout and circuit breaker: `resilience.md`
 - Feature flags: `feature-flags.md`
 - Startup banner, hooks and commands: `startup-and-commands.md`
+- Role and scope checks: `access-control.md`
+- Audit events: `audit.md`
+- Translations: `translations.md`
+- Versioned SQL migrations: `migrations.md`
 - Data and dashboards: `data-and-dashboards.md`
 - Why py-cheema-api: `why-py-cheema-api.md`
 

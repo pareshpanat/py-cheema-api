@@ -8,6 +8,21 @@ except PackageNotFoundError:
 from . import status
 from .app import APIRouter, Cheema
 from .appconfig import Config, ConfigError, load_config, load_dotenv, use_settings
+from .audit import (
+    AuditEvent,
+    AuditLog,
+    JSONLinesAuditSink,
+    LoggingAuditSink,
+    MemoryAuditSink,
+    SQLiteAuditSink,
+)
+from .authz import (
+    RoleHierarchy,
+    current_principal,
+    require_roles,
+    require_scopes,
+    roles_of,
+)
 from .brokers import (
     AzureServiceBusBroker,
     Broker,
@@ -83,6 +98,7 @@ from .extensions import (
     run_extension_hooks,
 )
 from .features import Feature, FeatureFlags, require_feature
+from .i18n import Translations, Translator, use_translator
 from .jobs import (
     CeleryQueueAdapter,
     InMemoryJobQueue,
@@ -114,6 +130,7 @@ from .middleware import (
     SessionMiddleware,
     TrustedHostMiddleware,
 )
+from .migrations import Migration, MigrationError, Migrations
 from .models import Model, field, field_validator, model_validator, type_validator
 from .mounts import login_required, mount_streamlit
 from .observability import (
@@ -314,6 +331,23 @@ __all__ = [
     "FeatureFlags",
     "require_feature",
     "CLICommand",
+    "require_roles",
+    "require_scopes",
+    "roles_of",
+    "current_principal",
+    "RoleHierarchy",
+    "AuditEvent",
+    "AuditLog",
+    "MemoryAuditSink",
+    "LoggingAuditSink",
+    "JSONLinesAuditSink",
+    "SQLiteAuditSink",
+    "Translations",
+    "Translator",
+    "use_translator",
+    "Migration",
+    "MigrationError",
+    "Migrations",
     "JobQueue",
     "JobStore",
     "MemoryJobStore",
