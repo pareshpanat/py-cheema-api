@@ -44,6 +44,7 @@ exposes only `health` over HTTP by default.
 | `GET /actuator/mappings` | Routes with their handler, plus mounts, static mounts and host mounts | no |
 | `GET /actuator/startup` | When startup began and ended, and how long each step took | no |
 | `GET /actuator/scheduledtasks` | Every scheduler and its jobs: trigger, next and last run, counts, last error (see [Scheduled jobs](scheduling.md)) | no |
+| `GET /actuator/circuitbreakers` | Every named circuit breaker and bulkhead: state, counts, last error (see [Retry, timeout and circuit breaker](resilience.md)) | no |
 | `GET /actuator/status` | The same payload as `add_status_route()` | no |
 | `GET /actuator/admin` | A Spring Boot Admin-style dashboard page (see [Admin dashboard](#admin-dashboard)) | the page holds no data |
 | `GET /actuator/admin/data` | The dashboard's summary: app, health, process, HTTP, databases, job queues, brokers | never |
@@ -139,12 +140,12 @@ app.add_actuator(
 ```
 
 `/actuator/admin` is a small dashboard in the manner of Spring Boot Admin, built into the app
-and served from the standard library: one HTML page of about 17 KB with its own CSS and script,
+and served from the standard library: one HTML page of about 19 KB with its own CSS and script,
 no build step, no CDN and no extra packages. It has an overview (status, uptime, CPU, memory,
 threads, open files, requests, server errors and the busiest routes, with charts of the last 60
 refreshes) and a tab for each other endpoint you include: health components, metrics, loggers
 (with a level picker that changes them while the app runs), environment and config with
-secrets masked, routes, startup steps, scheduled jobs and a thread dump.
+secrets masked, routes, startup steps, scheduled jobs, circuit breakers and a thread dump.
 
 The page itself is a fixed shell with no data in it. Everything it shows comes from
 `/actuator/admin/data` and the other endpoints, which keep their `auth` check. The browser
@@ -205,4 +206,5 @@ job workers.
 | `info.*` properties, `git.properties` | `info={...}` or a function |
 | `ApplicationAvailability` | `app.availability`, `app.set_availability()` |
 | `/actuator/scheduledtasks` | `include=[..., "scheduledtasks"]`, with jobs from `app.every()` and `app.cron()` |
+| `/actuator/circuitbreakers` (Resilience4j) | `include=[..., "circuitbreakers"]`, with every named `CircuitBreaker` and `Bulkhead` |
 | Spring Boot Admin UI | `include=[..., "admin"]`: a built-in dashboard for one app. For many apps or long-term graphs, use Prometheus and Grafana |

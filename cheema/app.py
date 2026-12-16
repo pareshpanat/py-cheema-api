@@ -40,7 +40,7 @@ from .deps import (
     resolve_dependencies,
     warn_unresolved,
 )
-from .errors import HTTPError, NoMatchFound
+from .errors import HTTPError, NoMatchFound, error_headers
 from .events.bus import Event, EventBus
 from .extensions import setup_extension
 from .logs import LoggingMiddleware, configure_logging, error_logger, log_event
@@ -1034,6 +1034,14 @@ class Cheema:
             payload["brokers"] = {name: b.info() for name, b in self._brokers.items()}
         if self._schedulers:
             payload["schedulers"] = {name: s.info() for name, s in self._schedulers.items()}
+        from .resilience import bulkheads, circuit_breakers
+
+        breakers = circuit_breakers()
+        if breakers:
+            payload["circuit_breakers"] = {name: b.info() for name, b in breakers.items()}
+        heads = bulkheads()
+        if heads:
+            payload["bulkheads"] = {name: h.info() for name, h in heads.items()}
         if extra is not None:
             extra_value = extra()
             if inspect.isawaitable(extra_value):
@@ -1155,7 +1163,7 @@ class Cheema:
         """Ops endpoints under ``path``, in the manner of Spring Boot Actuator.
 
         ``include`` picks the endpoints (``"*"`` for all): ``health``, ``info``, ``metrics``,
-        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup``, ``scheduledtasks``,
+        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup``, ``scheduledtasks``, ``circuitbreakers``,
         ``status`` and ``admin`` (a Spring Boot Admin-style dashboard page at ``path/admin``
         that refreshes every ``admin_refresh`` seconds while open and caches health checks
         for ``admin_health_ttl`` seconds). Only ``health`` is on by default. Endpoints outside ``public`` need
@@ -1680,10 +1688,11 @@ class Cheema:
             value = await call_callable(fn, req, exc)
             return self._to_response(value, req=req)
         if isinstance(exc, HTTPError):
+            extra = error_headers(exc)
             if self._problem_details:
                 payload = problem_from_error(exc.status, exc.message, exc.detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
-                return ProblemDetailsResponse.from_payload(payload, encoders=self._json_encoders)
-            return JSONResponse({"error":exc.message,"detail":exc.detail}, status=exc.status, encoders=self._json_encoders)
+                return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
+            return JSONResponse({"error":exc.message,"detail":exc.detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
         if isinstance(exc, TimeoutError):
             return self._error_response(408, "Request Timeout", req.path)
         if error_logger.isEnabledFor(40):

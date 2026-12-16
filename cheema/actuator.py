@@ -31,7 +31,7 @@ from .request import Request
 from .response import JSONResponse, Response
 from .utils import call_callable
 
-ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "status", "admin")
+ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "circuitbreakers", "status", "admin")
 NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "admin"})
 LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
 _LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
@@ -192,7 +192,37 @@ def _prometheus_process_lines(app: Any) -> list[str]:
         lines += [f"cheema_scheduled_failures_total{{scheduler=\"{_label(n)}\",job=\"{_label(j.name)}\"}} {j.failures}" for n, j in jobs]
         lines += ["# HELP cheema_scheduled_skipped_total Scheduled runs skipped because the last run was still going or started too late", "# TYPE cheema_scheduled_skipped_total counter"]
         lines += [f"cheema_scheduled_skipped_total{{scheduler=\"{_label(n)}\",job=\"{_label(j.name)}\"}} {j.skipped}" for n, j in jobs]
+    from .resilience import bulkheads, circuit_breakers
+
+    breakers = circuit_breakers()
+    if breakers:
+        infos = [(n, b.info()) for n, b in breakers.items()]
+        lines += ["# HELP cheema_circuit_breaker_state 1 for the state each circuit breaker is in", "# TYPE cheema_circuit_breaker_state gauge"]
+        for n, info in infos:
+            lines += [f"cheema_circuit_breaker_state{{name=\"{_label(n)}\",state=\"{st}\"}} {1 if info['state'] == st else 0}" for st in ("closed", "open", "half_open")]
+        lines += ["# HELP cheema_circuit_breaker_calls_total Calls through each circuit breaker, by outcome", "# TYPE cheema_circuit_breaker_calls_total counter"]
+        for n, info in infos:
+            lines += [f"cheema_circuit_breaker_calls_total{{name=\"{_label(n)}\",outcome=\"{k}\"}} {v}" for k, v in info["calls"].items()]
+    heads = bulkheads()
+    if heads:
+        hinfos = [(n, h.info()) for n, h in heads.items()]
+        lines += ["# HELP cheema_bulkhead_active Calls running in each bulkhead now", "# TYPE cheema_bulkhead_active gauge"]
+        lines += [f"cheema_bulkhead_active{{name=\"{_label(n)}\"}} {i['active']}" for n, i in hinfos]
+        lines += ["# HELP cheema_bulkhead_max_concurrent Slots in each bulkhead", "# TYPE cheema_bulkhead_max_concurrent gauge"]
+        lines += [f"cheema_bulkhead_max_concurrent{{name=\"{_label(n)}\"}} {i['max_concurrent']}" for n, i in hinfos]
+        lines += ["# HELP cheema_bulkhead_rejected_total Calls turned away because a bulkhead was full", "# TYPE cheema_bulkhead_rejected_total counter"]
+        lines += [f"cheema_bulkhead_rejected_total{{name=\"{_label(n)}\"}} {i['calls']['rejected']}" for n, i in hinfos]
     return lines
+
+
+def resilience_payload() -> dict:
+    """What ``/actuator/circuitbreakers`` returns: every named breaker and bulkhead."""
+    from .resilience import bulkheads, circuit_breakers
+
+    return {
+        "circuitBreakers": {n: b.info() for n, b in circuit_breakers().items()},
+        "bulkheads": {n: h.info() for n, h in bulkheads().items()},
+    }
 
 
 def _label(value: str) -> str:
@@ -423,6 +453,11 @@ class Actuator:
             data["brokers"] = {n: b.info() for n, b in self.app._brokers.items()}
         if self.app._schedulers:
             data["schedulers"] = {n: s.info() for n, s in self.app._schedulers.items()}
+        resilience = resilience_payload()
+        if resilience["circuitBreakers"]:
+            data["circuit_breakers"] = resilience["circuitBreakers"]
+        if resilience["bulkheads"]:
+            data["bulkheads"] = resilience["bulkheads"]
         return data
 
     def prometheus_text(self) -> bytes:
@@ -675,6 +710,11 @@ class Actuator:
                 return _json({"schedulers": {name: s.info() for name, s in self.app._schedulers.items()}})
 
             self._route("get", "/scheduledtasks", "scheduledtasks", "scheduledtasks", scheduledtasks)
+        if "circuitbreakers" in include:
+            async def circuitbreakers(req: Request):
+                return _json(resilience_payload())
+
+            self._route("get", "/circuitbreakers", "circuitbreakers", "circuitbreakers", circuitbreakers)
         if "status" in include:
             async def status(req: Request):
                 return _json(await self.app._status_payload())

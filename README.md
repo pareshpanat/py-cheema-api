@@ -43,6 +43,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - `HTTPException` (alias for `HTTPError`)
 - Custom exception handlers with `@app.exception_handler(...)`
 - Opt-in RFC 9457 problem-details errors (`Cheema(problem_details=True)`, `application/problem+json`)
+- `HTTPError(..., headers={"Retry-After": "30"})` adds headers to the error response
 
 ### WebSockets and Server-Sent Events
 - WebSocket route support via `@app.websocket(...)`
@@ -76,6 +77,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Production and operations
 - Reliability defaults: request timeout, max body size, max concurrency
+- Retry, timeout, circuit breaker and concurrency limits in the manner of Resilience4j: `@retry(attempts=3)`, `@timeout(2.0)`, `CircuitBreaker("payments")`, `@bulkhead(10)`, for sync and async functions, with 503/504 answers and `/actuator/circuitbreakers`
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
 - Spring Boot-style config: `app.toml` + `app-<profile>.toml`, `.env` files, `APP_*` overrides, `${...}` placeholders and typed settings checked at startup (`Cheema.from_config()`, `app.add_settings()`, `use_settings()`)
 - Graceful shutdown request draining (`shutdown_drain_timeout`)
@@ -315,6 +317,7 @@ Open:
 - Actuator ops endpoints: `docs/actuator.md`
 - Profiles and config files: `docs/configuration.md`
 - Scheduled jobs: `docs/scheduling.md`
+- Retry, timeout and circuit breaker: `docs/resilience.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
