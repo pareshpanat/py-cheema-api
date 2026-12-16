@@ -182,6 +182,23 @@ def _set_path(data: dict[str, Any], path: list[str], value: Any) -> None:
     node[path[-1]] = value
 
 
+def _match_keys(data: dict[str, Any], parts: list[str]) -> list[str]:
+    """Spell each part of an environment key the way the files already spell it, so
+    ``APP__DB__POOLSIZE`` overrides ``[db] poolSize`` instead of adding ``poolsize``."""
+    out: list[str] = []
+    node: Any = data
+    for part in parts:
+        found = part
+        if isinstance(node, dict) and part not in node:
+            for existing in node:
+                if isinstance(existing, str) and existing.lower() == part:
+                    found = existing
+                    break
+        out.append(found)
+        node = node.get(found) if isinstance(node, dict) else None
+    return out
+
+
 class Config(Mapping[str, Any]):
     """Merged settings: ``config["database"]["url"]``, ``config.get("database.url")``, ``config.bind(DbSettings, "database")``.
 
@@ -372,6 +389,7 @@ def load_config(
             parts = [p.lower() for p in key[len(env_prefix):].split("__") if p]
             if not parts:
                 continue
+            parts = _match_keys(data, parts)
             _set_path(data, parts, env[key])
             dotted = ".".join(parts)
             for stale in [k for k in sources if k == dotted or k.startswith(dotted + ".")]:
@@ -469,7 +487,9 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
             return int(value)
         if isinstance(value, str):
             try:
-                return int(value.strip().replace("_", ""), 0)
+                text = value.strip().replace("_", "")
+                # Base 10, so "08080" is 8080; 0x, 0o and 0b prefixes still work.
+                return int(text, 0) if text.lower().lstrip("+-")[:2] in ("0x", "0o", "0b") else int(text, 10)
             except ValueError:
                 pass
         errors.append(f"{where}: expected a whole number, got {value!r}")

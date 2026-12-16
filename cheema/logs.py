@@ -21,7 +21,8 @@ import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional, TextIO
+from typing import Any, Callable, Iterable, Mapping, Optional, TextIO
+from urllib.parse import unquote_plus
 
 from .observability import _header_map, _request_id_ctx, get_request_id
 
@@ -595,6 +596,25 @@ def log_event(name: str, *, level: int = logging.INFO, message: Optional[str] = 
 # --- Middleware ---------------------------------------------------------------------------
 
 
+DEFAULT_REDACTED_QUERY = (
+    "token", "access_token", "refresh_token", "id_token", "password", "passwd", "secret",
+    "client_secret", "code", "key", "api_key", "apikey", "signature", "sig", "auth", "session",
+)
+
+
+def _redact_query(query: str, names: frozenset) -> str:
+    if not query or not names:
+        return query
+    parts = query.split("&")
+    changed = False
+    for i, part in enumerate(parts):
+        name, sep, _ = part.partition("=")
+        if sep and unquote_plus(name).lower() in names:
+            parts[i] = name + "=***"
+            changed = True
+    return "&".join(parts) if changed else query
+
+
 class LoggingMiddleware:
     """ASGI middleware that sets the request ID and trace context and writes an access log.
 
@@ -604,14 +624,17 @@ class LoggingMiddleware:
       request gets its own span ID. Read it with :func:`get_trace_context`.
     - Access log (``access_log=True``): one line per request on the ``cheema.access`` logger
       with method, path, query, route template, status, duration, response size, client IP,
-      user agent and protocol. ``5xx`` responses are logged at ``ERROR``.
+      user agent and protocol. ``5xx`` responses are logged at ``ERROR``. Values of query
+      parameters named in ``redact_query`` (tokens, passwords, codes, keys and signatures by
+      default) are written as ``***``.
 
     ``Cheema(log_format=...)`` installs it for you; add it with ``app.use_asgi(LoggingMiddleware())``
     if you configure logging yourself.
     """
 
-    def __init__(self, *, access_log: bool = True, request_id_header: str = "x-request-id", skip_paths: Optional[list[str]] = None, id_generator: Optional[Callable[[], str]] = None):
+    def __init__(self, *, access_log: bool = True, request_id_header: str = "x-request-id", skip_paths: Optional[list[str]] = None, id_generator: Optional[Callable[[], str]] = None, redact_query: Optional[Iterable[str]] = None):
         self.access_log = bool(access_log)
+        self.redact_query = frozenset(n.lower() for n in (DEFAULT_REDACTED_QUERY if redact_query is None else redact_query))
         self.request_id_header = request_id_header.lower()
         self.skip_paths = frozenset(skip_paths or ())
         self.id_generator = id_generator or (lambda: uuid.uuid4().hex)
@@ -656,18 +679,17 @@ class LoggingMiddleware:
                 error = exc
                 raise
             finally:
-                if log_access and access_logger.isEnabledFor(logging.INFO):
+                if log_access and access_logger.isEnabledFor(logging.ERROR if status_code >= 500 else logging.INFO):
                     self._write(scope, headers, status_code, size, (time.perf_counter() - started) * 1000.0, error)
                 _trace_ctx.reset(trace_token)
                 _request_id_ctx.reset(rid_token)
 
         return wrapped
 
-    @staticmethod
-    def _write(scope, headers, status_code, size, duration_ms, error):
+    def _write(self, scope, headers, status_code, size, duration_ms, error):
         method = scope.get("method", "")
         path = (scope.get("root_path", "") or "") + scope.get("path", "")
-        query = (scope.get("query_string") or b"").decode("latin1")
+        query = _redact_query((scope.get("query_string") or b"").decode("latin1"), self.redact_query)
         client = scope.get("client")
         client_ip = client[0] if isinstance(client, (tuple, list)) and client else None
         host = headers.get("host", "")

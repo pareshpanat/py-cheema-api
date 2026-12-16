@@ -134,3 +134,16 @@ def test_actuator_features_endpoint():
 def test_features_never_public():
     with pytest.raises(ValueError, match="features"):
         Cheema().add_actuator(include=["features"], public=["features"])
+
+
+def test_bad_config_turns_the_flag_off_and_logs_once(caplog):
+    flags = FeatureFlags(
+        config={"features": {"bad": {"enabled": True, "rollout": "150"}, "off": {"enabled": "false"}, "on": {"enabled": "yes", "rollout": "25"}, "odd": {"enabled": "maybe"}}},
+        environ={},
+    )
+    with caplog.at_level("WARNING", logger="cheema.events"):
+        assert flags.enabled("bad", "u1") is False and flags.enabled("bad", "u2") is False
+        assert flags.enabled("off") is False
+        assert flags.enabled("odd") is False
+    assert flags.enabled("on", "someone") in (True, False)
+    assert [getattr(r, "feature", "") for r in caplog.records if getattr(r, "event", "") == "feature.bad_config"] == ["bad", "odd"]

@@ -18,11 +18,13 @@ Works with ``SQLiteDatabase``, ``PostgresDatabase`` and the DB-API databases. St
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
 import inspect
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -38,6 +40,7 @@ _DOWN = re.compile(r"(?im)^\s*--\s*cheema:down\s*$")
 _NO_TX = re.compile(r"(?im)^\s*--\s*cheema:no-transaction\s*$")
 _DOLLAR = re.compile(r"\$[A-Za-z_]*\$")
 # A fixed key so every app process using pg_advisory_lock agrees on the lock.
+_LOCK_NAME = "cheema_migrations"
 _PG_LOCK_KEY = 7253810441
 
 
@@ -298,15 +301,12 @@ class Migrations:
             opened = True
         try:
             async with db.acquire() as conn:
-                locked = getattr(db, "kind", "") == "postgres"
-                if locked:
-                    await conn.execute(f"SELECT pg_advisory_lock({_PG_LOCK_KEY})")
+                unlock = await _lock(db, conn)
                 try:
                     await self._ensure_table(conn)
                     return await fn(conn)
                 finally:
-                    if locked:
-                        await conn.execute(f"SELECT pg_advisory_unlock({_PG_LOCK_KEY})")
+                    await unlock()
         finally:
             if opened:
                 await db.close()
@@ -464,3 +464,69 @@ class Migrations:
             "migrations": rows,
             "last_run": self.last_run,
         }
+
+
+async def _lock(db: Any, conn: Any) -> Callable[[], Any]:
+    """Hold a lock that every process migrating the same database agrees on, so workers that
+    run migrations at startup take turns. Returns the function that gives it back."""
+    kind = getattr(db, "kind", "")
+    if kind == "postgres":
+        await conn.execute(f"SELECT pg_advisory_lock({_PG_LOCK_KEY})")
+        return lambda: conn.execute(f"SELECT pg_advisory_unlock({_PG_LOCK_KEY})")
+    if kind == "mysql":
+        await conn.fetch_one(f"SELECT GET_LOCK('{_LOCK_NAME}', 600)")
+        return lambda: conn.fetch_one(f"SELECT RELEASE_LOCK('{_LOCK_NAME}')")
+    if kind == "sqlserver":
+        await conn.execute(f"EXEC sp_getapplock @Resource = '{_LOCK_NAME}', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 600000")
+        return lambda: conn.execute(f"EXEC sp_releaseapplock @Resource = '{_LOCK_NAME}', @LockOwner = 'Session'")
+    path = str(getattr(db, "path", "") or "") if kind == "sqlite" else ""
+    if path and path != ":memory:" and not path.startswith("file::memory:"):
+        handle = await asyncio.to_thread(_file_lock, path + ".migrate.lock")
+
+        async def release() -> None:
+            await asyncio.to_thread(_file_unlock, handle)
+
+        return release
+
+    async def nothing() -> None:
+        return None
+
+    return nothing
+
+
+def _file_lock(path: str) -> Any:
+    handle = open(path, "a+b")  # noqa: SIM115 - kept open while the lock is held
+    try:
+        if sys.platform == "win32":  # pragma: no cover - Windows
+            import msvcrt
+
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def _file_unlock(handle: Any) -> None:
+    try:
+        if sys.platform == "win32":  # pragma: no cover - Windows
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()

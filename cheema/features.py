@@ -78,6 +78,20 @@ def _check_rollout(value: Any) -> Optional[float]:
     return number
 
 
+def _as_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE:
+            return True
+        if text in _FALSE:
+            return False
+    return None
+
+
 def _parse_env(raw: str) -> Optional[tuple[bool, Optional[float]]]:
     text = raw.strip().lower()
     if text in _TRUE:
@@ -189,9 +203,16 @@ class FeatureFlags:
         raw = self._config_table().get(name, _UNSET)
         if raw is not _UNSET:
             if isinstance(raw, Mapping):
-                enabled = raw.get("enabled", value.enabled if value else True)
-                rollout = raw.get("rollout", base_rollout)
-                value = _Value(bool(enabled), _check_rollout(rollout), "config")
+                enabled = _as_bool(raw.get("enabled", value.enabled if value else True))
+                try:
+                    rollout = _check_rollout(raw.get("rollout", base_rollout))
+                except ValueError:
+                    enabled, rollout = None, None
+                if enabled is None:
+                    # A typo in the config turns the flag off rather than failing every request.
+                    self._warn_bad(name, raw)
+                    enabled = False
+                value = _Value(enabled, rollout, "config")
             elif isinstance(raw, bool):
                 value = _Value(raw, base_rollout, "config")
             elif isinstance(raw, (int, float, str)):
@@ -211,6 +232,12 @@ class FeatureFlags:
             rollout = current.rollout if override.rollout is None else override.rollout
             value = _Value(enabled, rollout, "override")
         return value
+
+    def _warn_bad(self, name: str, raw: Any) -> None:
+        if name in self._warned:
+            return
+        self._warned.add(name)
+        log_event("feature.bad_config", level=30, feature=name, value=repr(dict(raw))[:200])
 
     def enabled(self, name: str, key: Any = None) -> bool:
         """Whether ``name`` is on (for ``key``, when the flag rolls out to a share of keys).

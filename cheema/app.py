@@ -306,8 +306,10 @@ class Cheema:
         self._lifespan = lifespan
         self._lifespan_exit: Optional[Callable[[], Awaitable[Any]]] = None
         self._lifespan_state_keys: list[str] = []
-        self._mount_full_path: dict[int, bool] = {}
-        self._mount_auth: dict[int, Callable[..., Any]] = {}
+        # Keyed by the mount ("path", prefix) or ("host", pattern), so one app mounted twice
+        # can have different options at each place.
+        self._mount_full_path: dict[tuple[str, str], bool] = {}
+        self._mount_auth: dict[tuple[str, str], Callable[..., Any]] = {}
         self._mount_lifespans: dict[int, MountedLifespan] = {}
         self._mount_lifespan_order: list[MountedLifespan] = []
         self._started_mounts: list[MountedLifespan] = []
@@ -811,9 +813,12 @@ class Cheema:
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
         self._subapps.append((prefix.rstrip("/"), app))
-        self._mount_full_path[id(app)] = is_starlette_app(app) if full_path is None else bool(full_path)
+        key = ("path", prefix.rstrip("/"))
+        self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
         if auth is not None:
-            self._mount_auth[id(app)] = auth
+            self._mount_auth[key] = auth
+        else:
+            self._mount_auth.pop(key, None)
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
         if name:
@@ -922,7 +927,9 @@ class Cheema:
         """
         self._host_mounts.append((host_pattern.lower(), app))
         if auth is not None:
-            self._mount_auth[id(app)] = auth
+            self._mount_auth[("host", host_pattern.lower())] = auth
+        else:
+            self._mount_auth.pop(("host", host_pattern.lower()), None)
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
 
@@ -1944,6 +1951,10 @@ class Cheema:
                     # Dependencies (auth checks, parameter validation) have run; only the handler is skipped.
                     cache_hit, cache_state = await self._route_cache_lookup(route.cache, req)
                     if cache_hit is not None:
+                        # Headers and cookies set by dependencies still apply to a cached answer.
+                        hit_sub = req.scope.get("cheema.response")
+                        if hit_sub is not None and hit_sub.headers:
+                            cache_hit.headers = [*list(cache_hit.headers or []), *list(hit_sub.headers)]
                         return cache_hit
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
                 res = await call_callable(route.handler, **call_kwargs)
@@ -1991,7 +2002,8 @@ class Cheema:
         if query:
             query = urlencode(sorted(parse_qsl(query, keep_blank_values=True)))
         full_path = (req.scope.get("root_path", "") or "") + req.path
-        return f"cheema:route:GET:{full_path}?{query}"
+        host = (Cheema._request_header(req, b"host") or "").lower()
+        return f"cheema:route:{req.method}:{host}{full_path}?{query}"
 
     def _route_cache_vary_key(self, base: str, names: tuple[str, ...], req: Request) -> str:
         if not names:
@@ -2002,7 +2014,10 @@ class Cheema:
     async def _route_cache_lookup(self, rc: RouteCache, req: Request):
         if req.method not in ("GET", "HEAD"):
             return None, None
-        if rc.skip_authorized and self._request_header(req, b"authorization") is not None:
+        if rc.skip_authorized and (
+            self._request_header(req, b"authorization") is not None
+            or self._request_header(req, b"cookie") is not None
+        ):
             return None, None
         backend = rc.backend if rc.backend is not None else self.cache
         base = self._route_cache_base_key(rc, req)
@@ -2028,6 +2043,16 @@ class Cheema:
                 (k.encode("latin1") if isinstance(k, str) else bytes(k), v.encode("latin1") if isinstance(v, str) else bytes(v))
                 for k, v in (resp.headers or [])
             ]
+            # Headers that dependencies added are per request: keep them out of the stored entry,
+            # since they are added again on each hit.
+            sub = req.scope.get("cheema.response")
+            per_request = [
+                (k.encode("latin1") if isinstance(k, str) else bytes(k), v.encode("latin1") if isinstance(v, str) else bytes(v))
+                for k, v in ((sub.headers or []) if sub is not None else [])
+            ]
+            for pair in per_request:
+                if pair in headers:
+                    headers.remove(pair)
         except (TypeError, ValueError, UnicodeEncodeError):
             return resp
         vary_names = list(rc.vary)
@@ -2068,10 +2093,10 @@ class Cheema:
             await backend.set("cheema:vary:" + base, list(names), ttl=rc.ttl)
         tags = rc.tags_for(req)
         await backend.set(self._route_cache_vary_key(base, names, req), (int(resp.status), headers, body, etag), ttl=rc.ttl, tags=tags or None)
-        resp.headers = headers
+        resp.headers = [*headers, *per_request]
         if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
             kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
-            return Response(status=304, headers=kept, body=b"")
+            return Response(status=304, headers=[*kept, *per_request], body=b"")
         return resp
 
     def _serve_static(self, path: str, req: Optional[Request] = None):
@@ -2168,8 +2193,8 @@ class Cheema:
             return
         mounted = self._select_mounted_app(scope)
         if mounted is not None:
-            app, child_scope = mounted
-            gate = self._mount_auth.get(id(app))
+            app, child_scope, mount_key = mounted
+            gate = self._mount_auth.get(mount_key)
             if gate is not None:
                 allowed, result = await self._check_mount_auth(gate, scope, receive, send)
                 if not allowed:
@@ -2266,13 +2291,13 @@ class Cheema:
                 handle = self._mount_lifespans.get(id(app))
                 if handle is not None and handle.state:
                     child_scope["state"] = dict(handle.state)
-                return app, child_scope
+                return app, child_scope, ("host", pattern)
         path = scope.get("path", "")
         for prefix, app in self._subapps:
             if path == prefix or path.startswith(prefix + "/"):
                 child_scope = dict(scope)
                 root_path = scope.get("root_path", "")
-                if self._mount_full_path.get(id(app)):
+                if self._mount_full_path.get(("path", prefix)):
                     child_scope["path"] = root_path + path
                 else:
                     child_scope["path"] = path[len(prefix):] or "/"
@@ -2280,7 +2305,7 @@ class Cheema:
                 handle = self._mount_lifespans.get(id(app))
                 if handle is not None and handle.state:
                     child_scope["state"] = dict(handle.state)
-                return app, child_scope
+                return app, child_scope, ("path", prefix)
         return None
 
 def _extract_security(specs: list[ParamSpec]):

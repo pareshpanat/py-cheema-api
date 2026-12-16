@@ -313,3 +313,11 @@ def test_iter_rows_reads_every_kind():
         yield "x"
 
     assert asyncio.run(collect(agen())) == ["x"]
+
+
+def test_csv_can_escape_cells_that_look_like_formulas():
+    rows = [{"name": "=HYPERLINK(1)", "n": -5, "note": "-ok", "at": "@x", "plain": "fine"}]
+    plain = asyncio.run(_body(CSVResponse(rows)))
+    safe = asyncio.run(_body(CSVResponse(rows, escape_formulas=True)))
+    assert plain.split("\r\n")[1] == "=HYPERLINK(1),-5,-ok,@x,fine"
+    assert safe.split("\r\n")[1] == "'=HYPERLINK(1),-5,'-ok,'@x,fine"

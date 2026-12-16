@@ -73,6 +73,10 @@ async def _call_job_handler(handler: Callable[..., Any], payload: Any, *, job: J
     except (TypeError, ValueError):
         return await call_callable(handler, payload)
     if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        first = [p for name, p in params.items() if name not in kwargs and p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        if first:
+            # def handle(data, **kw): the payload goes to the first parameter.
+            return await call_callable(handler, payload, job=job, queue=queue)
         return await call_callable(handler, **kwargs)
     named = {k: v for k, v in kwargs.items() if k in params}
     if named:

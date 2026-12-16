@@ -163,3 +163,63 @@ def _cli_steps(mig, capsys):
     assert cli_main(["migrate", "validate"]) == 1
     assert "changed" in capsys.readouterr().err
     assert cli_main(["migrate", "repair"]) == 0
+
+
+# --- fixes found in the 1.1.0 release check ---------------------------------------------------
+
+
+def test_workers_migrating_one_sqlite_file_take_turns(mig, tmp_path):
+    import threading
+
+    db_path = str(tmp_path / "shared.db")
+    results, errors = [], []
+
+    def worker():
+        async def go():
+            m = Migrations(mig, database=SQLiteDatabase(db_path))
+            return await m.migrate()
+
+        try:
+            results.append(asyncio.run(go()))
+        except Exception as exc:  # pragma: no cover - the failure being tested for
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert sorted(len(r) for r in results) == [0, 0, 0, 3]
+    assert rows(db_path, "SELECT COUNT(*) FROM users WHERE name = 'py'") == [(1,)]
+
+
+def test_server_databases_take_a_named_lock():
+    from cheema.migrations import _lock
+
+    class Conn:
+        def __init__(self):
+            self.sql = []
+
+        async def execute(self, sql, params=None):
+            self.sql.append(sql)
+
+        async def fetch_one(self, sql, params=None):
+            self.sql.append(sql)
+            return {"x": 1}
+
+    seen = {}
+    for kind in ("postgres", "mysql", "sqlserver", "snowflake"):
+        db = type("DB", (), {"kind": kind})()
+        conn = Conn()
+
+        async def go():
+            release = await _lock(db, conn)
+            await release()
+
+        run(go())
+        seen[kind] = conn.sql
+    assert "pg_advisory_lock" in seen["postgres"][0] and "pg_advisory_unlock" in seen["postgres"][1]
+    assert "GET_LOCK('cheema_migrations'" in seen["mysql"][0] and "RELEASE_LOCK" in seen["mysql"][1]
+    assert "sp_getapplock" in seen["sqlserver"][0] and "sp_releaseapplock" in seen["sqlserver"][1]
+    assert seen["snowflake"] == []

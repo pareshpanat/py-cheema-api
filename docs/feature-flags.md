@@ -45,7 +45,9 @@ Highest first:
 4. The `default` given to `define()` (off when not given).
 
 A flag that nothing defines is off, and the first check of it is logged as `feature.unknown`, so
-a typo shows up in the logs instead of quietly hiding a feature.
+a typo shows up in the logs instead of quietly hiding a feature. A config entry that can't be
+read, such as `rollout = 150` or `enabled = "maybe"`, turns that flag off and is logged once as
+`feature.bad_config`, so one bad value never turns into errors on every request.
 
 ## Rolling out to a share of users
 

@@ -187,6 +187,9 @@ def _row_dict(row: Any, columns: Optional[Sequence[str]], encoders: Optional[dic
     return value
 
 
+_FORMULA_STARTS = frozenset("=+-@\t\r")
+
+
 def _csv_cell(value: Any, encoders: Optional[dict[type, Encoder]]) -> Any:
     if value is None:
         return ""
@@ -237,6 +240,9 @@ class CSVResponse(StreamingResponse):
     header and the column order; without it the header comes from the first dict row,
     and tuple rows go out with no header. ``header=False`` leaves the header out.
     ``filename`` adds a ``Content-Disposition`` header so browsers save the file.
+    ``escape_formulas=True`` puts a ``'`` before text cells that start with ``=``, ``+``,
+    ``-``, ``@``, a tab or a carriage return, so a spreadsheet shows them as text instead of
+    running them as formulas. Use it when cells hold text that users typed.
     """
 
     media_type = CSV_MEDIA_TYPE
@@ -254,9 +260,11 @@ class CSVResponse(StreamingResponse):
         encoders: Optional[dict[type, Encoder]] = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
         background: Optional[Background] = None,
+        escape_formulas: bool = False,
     ):
         hdrs = _with_filename(headers, filename)
         self._rows = _Rows(rows, columns, batch_size)
+        self._escape = bool(escape_formulas)
         self._header = header
         self._delimiter = delimiter
         self._encoders = encoders
@@ -290,6 +298,12 @@ class CSVResponse(StreamingResponse):
             yield rest
 
     def _cells(self, row: Any, columns: Optional[list[str]]) -> list[Any]:
+        cells = self._raw_cells(row, columns)
+        if self._escape:
+            return [("'" + c) if isinstance(c, str) and c[:1] in _FORMULA_STARTS else c for c in cells]
+        return cells
+
+    def _raw_cells(self, row: Any, columns: Optional[list[str]]) -> list[Any]:
         enc = self._encoders
         if not isinstance(row, (dict, list, tuple)):
             converted = to_jsonable(row, encoders=enc)

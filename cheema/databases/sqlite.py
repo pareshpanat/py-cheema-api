@@ -210,7 +210,7 @@ class SQLiteDatabase(BaseDatabase):
             for key, value in self.pragmas.items():
                 if not str(key).replace("_", "").isalnum():
                     raise ValueError(f"invalid pragma name: {key!r}")
-                raw.execute(f"PRAGMA {key} = {value!r}" if isinstance(value, str) else f"PRAGMA {key} = {int(value)}").close()
+                _pragma(raw, f"PRAGMA {key} = {value!r}" if isinstance(value, str) else f"PRAGMA {key} = {int(value)}", self.timeout)
             if self.on_connect is not None:
                 self.on_connect(raw)
         except BaseException:
@@ -262,3 +262,19 @@ class SQLiteDatabase(BaseDatabase):
         data = super().info()
         data.update({"pool_size": self.pool_size, "idle": self._idle.qsize() if self._idle is not None else 0})
         return data
+
+
+def _pragma(raw: sqlite3.Connection, sql: str, timeout: float) -> None:
+    # Switching a new file to WAL needs an exclusive lock, and SQLite answers "database is
+    # locked" at once (without waiting) when several processes open the file together. Retry.
+    deadline = time.monotonic() + max(timeout, 0.1)
+    delay = 0.005
+    while True:
+        try:
+            raw.execute(sql).close()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.1)

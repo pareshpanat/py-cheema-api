@@ -426,3 +426,38 @@ def test_otel_span_wins_when_opentelemetry_is_loaded(monkeypatch):
     monkeypatch.setitem(sys.modules, "opentelemetry.trace", fake)
     ctx = get_trace_context()
     assert ctx.trace_id == "0af7651916cd43dd8448eb211c80319c" and ctx.span_id == "00f067aa0ba902b7" and ctx.sampled
+
+
+def test_access_log_hides_secret_query_values_and_keeps_errors_at_warning(log_buffer):
+    import logging as _logging
+
+    buf = log_buffer("json")
+    app = Cheema()
+    app.use_asgi(LoggingMiddleware())
+
+    @app.get("/reset")
+    async def reset():
+        return {"ok": True}
+
+    @app.get("/boom")
+    async def boom():
+        raise RuntimeError("kaput")
+
+    client = TestClient(app)
+    client.get("/reset?token=abc123&user=7&Password=hunter2")
+    access = [x for x in lines(buf) if x["logger"] == "cheema.access"][-1]
+    assert access["http"]["query"] == "token=***&user=7&Password=***"
+    assert "abc123" not in access["message"] and "hunter2" not in access["http"]["url"]
+
+    access_logger = _logging.getLogger("cheema.access")
+    old = access_logger.level
+    access_logger.setLevel(_logging.WARNING)
+    try:
+        buf.seek(0)
+        buf.truncate()
+        client.get("/reset")
+        client.get("/boom")
+        out = [x for x in lines(buf) if x["logger"] == "cheema.access"]
+        assert [x["http"]["status_code"] for x in out] == [500]
+    finally:
+        access_logger.setLevel(old)

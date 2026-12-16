@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+import weakref
 from typing import Any, Optional
 
 from ..databases.extras import _need
@@ -33,7 +34,8 @@ class RabbitMQBroker(Broker):
         self._aio_pika: Any = None
         self._connection: Any = None
         self._channel: Any = None
-        self._exchanges: dict[str, Any] = {}
+        # Per channel object, so a new channel never sees an exchange declared on an old one.
+        self._exchanges: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 
     async def connect(self) -> None:
         if self._connected:
@@ -53,12 +55,15 @@ class RabbitMQBroker(Broker):
     async def _exchange(self, channel: Any, name: str) -> Any:
         if not name:
             return channel.default_exchange
-        key = f"{id(channel)}:{name}"
-        exchange = self._exchanges.get(key)
+        declared = self._exchanges.get(channel)
+        if declared is None:
+            declared = {}
+            self._exchanges[channel] = declared
+        exchange = declared.get(name)
         if exchange is None:
             exchange_type = getattr(self._aio_pika.ExchangeType, self.exchange_type.upper())
             exchange = await channel.declare_exchange(name, exchange_type, durable=self.durable)
-            self._exchanges[key] = exchange
+            declared[name] = exchange
         return exchange
 
     async def publish(self, target: str, message: Any, *, headers: Optional[dict[str, Any]] = None, content_type: Optional[str] = None, exchange: str = "", message_id: Optional[str] = None, **options: Any) -> Any:

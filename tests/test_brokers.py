@@ -391,6 +391,9 @@ def test_sqs_rejects_too_many_attributes(monkeypatch):
         async with SQSBroker() as broker:
             with pytest.raises(ValueError):
                 await broker.publish("q", "x", headers={f"h{i}": i for i in range(10)})
+            with pytest.raises(ValueError, match="base64"):
+                await broker.publish("q", b"\x89PNG\xff\xfe")
+            await broker.publish("q", b"plain text bytes")
 
     run(scenario())
 

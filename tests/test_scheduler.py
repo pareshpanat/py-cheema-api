@@ -563,3 +563,87 @@ def test_worker_command_runs_schedulers(tmp_path, capsys):
     assert started == [({"cron": True}, ["scheduler cron"])]
     assert app is not None
     sys.modules.pop("schedapp", None)
+
+
+# -- fixes found in the 1.1.0 release check ---------------------------------------------------------
+
+
+def test_a_job_that_raises_its_own_timeout_error_is_a_failure():
+    async def main():
+        s = Scheduler()
+
+        def job():
+            raise TimeoutError("upstream took too long")
+
+        s.add(job, Every(3600), name="t")
+        return s, await s.run_now("t")
+
+    s, status = asyncio.run(main())
+    job = _by_name(s)["t"]
+    assert status == "failed" and job["last_error"] == "TimeoutError: upstream took too long"
+
+
+def test_two_runs_in_one_process_never_overlap():
+    async def main():
+        s = Scheduler()
+        live, peak = [0], [0]
+
+        async def job():
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+            await asyncio.sleep(0.05)
+            live[0] -= 1
+
+        s.add(job, Every(3600), name="once")
+        return await asyncio.gather(s.run_now("once"), s.run_now("once"), s.run_now("once")), peak[0]
+
+    statuses, peak = asyncio.run(main())
+    assert peak == 1 and sorted(statuses) == ["skipped", "skipped", "succeeded"]
+
+
+def test_a_timed_out_thread_still_counts_as_running_until_it_ends():
+    async def main():
+        s = Scheduler()
+        live, peak = [0], [0]
+
+        def job():
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+            time.sleep(0.2)
+            live[0] -= 1
+
+        s.add(job, Every(3600), name="slow", timeout=0.05)
+        first = asyncio.create_task(s.run_now("slow"))
+        await asyncio.sleep(0.1)  # timed out by now, but the thread is still working
+        second = await s.run_now("slow")
+        return await first, second, peak[0], s.jobs["slow"].running
+
+    first, second, peak, running = asyncio.run(main())
+    assert first == "timed_out" and second == "skipped" and peak == 1 and running == 0
+
+
+def test_the_running_lock_is_refreshed_during_a_long_run(monkeypatch):
+    import cheema.scheduler as mod
+
+    monkeypatch.setattr(mod, "_renew_interval", lambda ttl: 0.01)
+
+    async def main():
+        s = Scheduler()
+        taken = []
+        real = s._take
+
+        async def take(key, ttl):
+            taken.append(key)
+            return await real(key, ttl)
+
+        s._take = take
+
+        async def job():
+            await asyncio.sleep(0.1)
+
+        s.add(job, Every(3600), name="long")
+        await s.run_now("long")
+        return taken
+
+    taken = asyncio.run(main())
+    assert taken.count("running:long") >= 3

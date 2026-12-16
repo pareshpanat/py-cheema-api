@@ -60,7 +60,9 @@ Fields passed with `extra=` are added to the line. Exceptions logged with `log.e
 
 ### Access log
 
-One line per request on the `cheema.access` logger, with an `http` object: method, path, query, route template, status code, duration in milliseconds, response size, client IP, user agent and protocol. 5xx responses are logged at `ERROR`. Unhandled exceptions are also logged on `cheema.error` with their traceback.
+One line per request on the `cheema.access` logger, with an `http` object: method, path, query, route template, status code, duration in milliseconds, response size, client IP, user agent and protocol. 5xx responses are logged at `ERROR`, so setting `cheema.access` to `WARNING` keeps server errors and drops the rest. Unhandled exceptions are also logged on `cheema.error` with their traceback.
+
+Values of query parameters that usually carry secrets (`token`, `access_token`, `password`, `secret`, `code`, `key`, `api_key`, `signature`, `session` and a few more) are written as `***`. Pass your own list with `LoggingMiddleware(redact_query=[...])`, or `redact_query=()` to log every value.
 
 For more control, add the middleware yourself:
 
@@ -147,14 +149,14 @@ async def catalog():
 
 What is **not** cached:
 
-- requests with an `Authorization` header (set `skip_authorized=False` and `vary=("authorization",)` if you want per-token entries)
+- requests with an `Authorization` or `Cookie` header, since their answers are usually per user (set `skip_authorized=False` with a `key` or `vary` that names the user if you want per-user entries)
 - responses other than 200 (change with `statuses=`)
 - responses with `Set-Cookie`, `Cache-Control: no-store` or `private`, or `Vary: *`
 - streaming responses and responses with background tasks
 
 A `Vary` header set by the handler is respected: entries are kept per value of those headers.
 
-The cache key is the method, path and sorted query string. If the response depends on something else, such as the user from a cookie, pass `key=` (a function of the request) or don't cache the route.
+The cache key is the method, host, path and sorted query string. If the response depends on something else, pass `key=` (a function of the request) or don't cache the route. Headers and cookies that dependencies set through `response: Response` are added to cached answers too.
 
 ### Clear by tag
 
