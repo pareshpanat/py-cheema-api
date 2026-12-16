@@ -13,4 +13,5 @@ venv/
 .coverage
 coverage.xml
 benchmarks/latest.json
+benchmarks/admin-latest.json
 .DS_Store

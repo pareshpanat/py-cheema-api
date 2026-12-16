@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import inspect
+import json
 import logging
 import os
 import platform
@@ -30,8 +31,8 @@ from .request import Request
 from .response import JSONResponse, Response
 from .utils import call_callable
 
-ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "status")
-NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump"})
+ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "status", "admin")
+NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "admin"})
 LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
 _LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
 _SECRET_KEY = re.compile(r"(secret|passw|pwd|token|key|credential|auth|private|signature|cookie|session|dsn|salt)", re.I)
@@ -207,6 +208,8 @@ class Actuator:
         port: Optional[int] = None,
         host: str = "127.0.0.1",
         name: str = "actuator",
+        admin_refresh: float = 5.0,
+        admin_health_ttl: float = 10.0,
     ):
         if not path.startswith("/"):
             raise ValueError("actuator path must start with /")
@@ -238,6 +241,15 @@ class Actuator:
         self.port: Optional[int] = None
         self._server: Optional[Any] = None
         self._target: Any = app
+        if float(admin_refresh) < 1.0:
+            raise ValueError("admin_refresh must be at least 1 second")
+        self.admin_refresh = float(admin_refresh)
+        self.admin_health_ttl = max(0.0, float(admin_health_ttl))
+        # The dashboard keeps two small cached results and nothing else: no history, no
+        # background task. One summary serves every open page for up to a second.
+        self._admin_cache: Optional[tuple[float, bytes]] = None
+        self._health_cache: Optional[tuple[float, str, dict[str, str]]] = None
+        self._admin_lock: Optional[asyncio.Lock] = None
 
     # -- auth -------------------------------------------------------------------------------------
     async def _gate(self, req: Request, endpoint: str) -> Optional[Response]:
@@ -308,6 +320,13 @@ class Actuator:
         }
 
     async def health(self, req: Request, group: Optional[str] = None) -> Response:
+        status, components = await self._health_components(group)
+        body: dict[str, Any] = {"status": status}
+        if self.show_details == "always" or (self.show_details == "when_authorized" and await self._authorized(req)):
+            body["components"] = components
+        return _json(body, 200 if status == "UP" else 503)
+
+    async def _health_components(self, group: Optional[str] = None) -> tuple[str, dict[str, dict[str, Any]]]:
         availability = self.app.availability
         components: dict[str, dict[str, Any]] = {}
         if group == "liveness":
@@ -329,10 +348,7 @@ class Actuator:
             status = "OUT_OF_SERVICE"
         else:
             status = "UP"
-        body: dict[str, Any] = {"status": status}
-        if self.show_details == "always" or (self.show_details == "when_authorized" and await self._authorized(req)):
-            body["components"] = components
-        return _json(body, 200 if status == "UP" else 503)
+        return status, components
 
     async def info_payload(self) -> dict[str, Any]:
         from . import __version__
@@ -467,6 +483,72 @@ class Actuator:
         hosts = [{"host": pattern, "app": type(sub).__name__} for pattern, sub in self.app._host_mounts]
         return {"routes": routes, "mounts": mounts, "static": static, "hosts": hosts}
 
+    # -- admin dashboard --------------------------------------------------------------------------
+    async def _admin_health(self) -> tuple[str, dict[str, str]]:
+        now = time.monotonic()
+        cached = self._health_cache
+        if cached is not None and now - cached[0] < self.admin_health_ttl:
+            return cached[1], cached[2]
+        status, components = await self._health_components()
+        summary = {name: str(c.get("status", "UNKNOWN")) for name, c in components.items()}
+        self._health_cache = (now, status, summary)
+        return status, summary
+
+    async def admin_data(self) -> bytes:
+        """The dashboard's one summary, as JSON bytes, shared by every open page for a second."""
+        cached = self._admin_cache
+        if cached is not None and time.monotonic() - cached[0] < 1.0:
+            return cached[1]
+        if self._admin_lock is None:
+            self._admin_lock = asyncio.Lock()
+        async with self._admin_lock:
+            cached = self._admin_cache
+            if cached is not None and time.monotonic() - cached[0] < 1.0:
+                return cached[1]
+            body = json.dumps(await self.admin_payload(), separators=(",", ":"), default=str).encode("utf-8")
+            self._admin_cache = (time.monotonic(), body)
+            return body
+
+    async def admin_payload(self) -> dict[str, Any]:
+        from . import __version__
+
+        status, components = await self._admin_health()
+        http = self._http_metrics()
+        routes = http.pop("routes", None) or {}
+        busiest = sorted(routes.items(), key=lambda kv: kv[1]["count"], reverse=True)[:10]
+        http["routes"] = [{"route": key, **value} for key, value in busiest]
+        config = getattr(self.app, "config", None)
+        profiles = list(getattr(config, "profiles", ()) or ()) or [p for p in re.split(r"[,\s]+", os.environ.get("CHEEMA_PROFILE", "")) if p]
+        data: dict[str, Any] = {
+            "time": time.time(),
+            "refresh_seconds": self.admin_refresh,
+            "endpoints": list(self.include),
+            "app": {
+                "title": self.app._title,
+                "version": self.app._version,
+                "cheema": __version__,
+                "python": platform.python_version(),
+                "pid": os.getpid(),
+                "started_at": self.app._started_at,
+            },
+            "profiles": profiles,
+            "uptime_seconds": round(time.time() - self.app._started_at, 3),
+            "availability": self.app.availability,
+            "status": status,
+            "components": components,
+            "process": process_metrics(),
+            "http": http,
+        }
+        if self.app._databases:
+            from .app import _database_info
+
+            data["databases"] = {n: _database_info(db) for n, db in self.app._databases.items()}
+        if self.app._job_queues:
+            data["job_queues"] = {n: await q.stats() for n, q in self.app._job_queues.items()}
+        if self.app._brokers:
+            data["brokers"] = {n: b.info() for n, b in self.app._brokers.items()}
+        return data
+
     # -- installation -----------------------------------------------------------------------------
     def install(self) -> None:
         if self.requested_port is None:
@@ -579,6 +661,31 @@ class Actuator:
                 return _json(await self.app._status_payload())
 
             self._route("get", "/status", "status", "status", status)
+        if "admin" in include:
+            from . import _admin_page as page
+
+            page_headers = [
+                (b"content-type", b"text/html; charset=utf-8"),
+                (b"cache-control", b"no-cache"),
+                (b"etag", page.ETAG.encode()),
+                (b"content-security-policy", page.CSP.encode()),
+                (b"x-content-type-options", b"nosniff"),
+                (b"referrer-policy", b"no-referrer"),
+                (b"x-frame-options", b"DENY"),
+            ]
+
+            async def admin_page(req: Request):
+                # The page is a fixed shell with no data in it; what it shows comes from
+                # endpoints that keep their auth check.
+                if req.headers.get("if-none-match") == page.ETAG:
+                    return Response(304, [h for h in page_headers if h[0] != b"content-type"], b"")
+                return Response(200, list(page_headers), page.HTML)
+
+            async def admin_data(req: Request):
+                return Response(200, [(b"content-type", b"application/json"), *_NO_STORE], await self.admin_data())
+
+            self._route("get", "/admin", None, "admin", admin_page)
+            self._route("get", "/admin/data", "admin", "admin-data", admin_data)
 
     # -- separate admin port ----------------------------------------------------------------------
     async def start_server(self) -> None:

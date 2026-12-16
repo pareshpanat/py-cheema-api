@@ -65,6 +65,7 @@
 - Health with liveness and readiness groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup and status
 - Health only by default; sensitive endpoints refuse to start without `auth`; `port=` serves them on an internal port
 - `app.availability` and `app.set_availability()` for probes; readiness drops when shutdown begins
+- `include=[..., "admin"]` adds a Spring Boot Admin-style dashboard page that costs nothing while closed
 - Details: [Actuator](actuator.md)
 
 ## Profiles and config files

@@ -1145,14 +1145,18 @@ class Cheema:
         port: Optional[int] = None,
         host: str = "127.0.0.1",
         name: str = "actuator",
+        admin_refresh: float = 5.0,
+        admin_health_ttl: float = 10.0,
     ):
         """Ops endpoints under ``path``, in the manner of Spring Boot Actuator.
 
         ``include`` picks the endpoints (``"*"`` for all): ``health``, ``info``, ``metrics``,
-        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup`` and
-        ``status``. Only ``health`` is on by default. Endpoints outside ``public`` need
+        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup``,
+        ``status`` and ``admin`` (a Spring Boot Admin-style dashboard page at ``path/admin``
+        that refreshes every ``admin_refresh`` seconds while open and caches health checks
+        for ``admin_health_ttl`` seconds). Only ``health`` is on by default. Endpoints outside ``public`` need
         ``auth``, called with the ``Request`` like the status route's gate; ``loggers``,
-        ``env`` and ``threaddump`` are never public. Health details are shown per
+        ``env``, ``threaddump`` and ``admin`` are never public. Health details are shown per
         ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``port`` serves
         the endpoints on their own port (bound to ``host``) instead of the app's.
         Returns the ``Actuator``. See ``docs/actuator.md``.
@@ -1175,6 +1179,8 @@ class Cheema:
             port=port,
             host=host,
             name=name,
+            admin_refresh=admin_refresh,
+            admin_health_ttl=admin_health_ttl,
         )
         actuator.install()
         return actuator
