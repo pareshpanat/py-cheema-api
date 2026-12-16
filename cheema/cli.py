@@ -162,12 +162,14 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
     o.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
     o.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    o.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
     o.add_argument("--output", "-o", default=None, metavar="FILE", help="write to FILE instead of standard output")
     o.add_argument("--indent", type=int, default=2, help="JSON indent (default: 2; 0 for compact)")
     w = sub.add_parser("worker", help="run the app's job queues and broker consumers (no HTTP server)", description="run the app's job queues and broker consumers (no HTTP server): starts the app, runs the workers of every queue added with app.add_job_queue() and the subscribers of every broker added with app.add_broker(), and stops cleanly on Ctrl+C or SIGTERM")
     w.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
     w.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
     w.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    w.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
     w.add_argument("--queue", action="append", default=None, metavar="NAME", help="only run this queue (repeatable; default: every queue)")
     w.add_argument("--concurrency", type=int, default=None, metavar="N", help="workers per queue (default: the queue's own workers setting)")
     w.add_argument("--broker", action="append", default=None, metavar="NAME", help="only consume this broker (repeatable; default: every broker added with app.add_broker())")
@@ -191,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--proxy-headers", action=argparse.BooleanOptionalAction, default=True, help="trust X-Forwarded-* headers (default: on)")
         p.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
         p.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+        p.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
     return parser
 
 
@@ -332,6 +335,8 @@ def serve(args: argparse.Namespace, app_ref: str) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "profile", None):
+        os.environ["CHEEMA_PROFILE"] = args.profile
     app_ref = _normalize_app_ref(args.app) if args.app else _detect_app(args.app_dir)
     if app_ref is None:
         parser.error("no app given and no main.py, app.py or api.py found; pass one like: cheema dev main:app")

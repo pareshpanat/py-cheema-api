@@ -7,6 +7,7 @@ except PackageNotFoundError:
 
 from . import status
 from .app import APIRouter, Cheema
+from .appconfig import Config, ConfigError, load_config, load_dotenv, use_settings
 from .brokers import (
     AzureServiceBusBroker,
     Broker,
@@ -173,6 +174,11 @@ __all__ = [
     "Cheema",
     "APIRouter",
     "CheemaSettings",
+    "Config",
+    "ConfigError",
+    "load_config",
+    "load_dotenv",
+    "use_settings",
     "Request",
     "WebSocket",
     "UploadFile",

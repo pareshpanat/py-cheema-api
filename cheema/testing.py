@@ -100,8 +100,10 @@ class TestClient:
         while True:
             if any(m.get("type") == "lifespan.startup.complete" for m in sent):
                 break
-            if any(m.get("type") == "lifespan.startup.failed" for m in sent):
-                raise RuntimeError("lifespan startup failed")
+            failed = [m for m in sent if m.get("type") == "lifespan.startup.failed"]
+            if failed:
+                reason = failed[0].get("message")
+                raise RuntimeError(f"lifespan startup failed: {reason}" if reason else "lifespan startup failed")
             if task.done():
                 break
             await asyncio.sleep(0)
@@ -374,8 +376,10 @@ class AsyncTestClient:
         while True:
             if any(m.get("type") == "lifespan.startup.complete" for m in sent):
                 break
-            if any(m.get("type") == "lifespan.startup.failed" for m in sent):
-                raise RuntimeError("lifespan startup failed")
+            failed = [m for m in sent if m.get("type") == "lifespan.startup.failed"]
+            if failed:
+                reason = failed[0].get("message")
+                raise RuntimeError(f"lifespan startup failed: {reason}" if reason else "lifespan startup failed")
             if task.done():
                 break
             await asyncio.sleep(0)

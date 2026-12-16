@@ -313,6 +313,9 @@ class Cheema:
         self._startup_began_at: Optional[float] = None
         self._ready_at: Optional[float] = None
         self._liveness = "CORRECT"
+        self._config: Any = None
+        self._settings_defs: dict[Any, tuple[str, bool]] = {}
+        self._settings_values: dict[Any, Any] = {}
         self._readiness = "ACCEPTING_TRAFFIC"
         self.cache: CacheBackend = cache if cache is not None else default_cache
         self.log_format = log_format
@@ -329,6 +332,23 @@ class Cheema:
             kwargs = settings.to_cheema_kwargs()
             return cls(**kwargs)
         raise TypeError("settings must provide to_cheema_kwargs()")
+
+    @classmethod
+    def from_config(cls, config: Any = None, *, section: str = "cheema", **load_kwargs: Any):
+        """Build an app from the ``[cheema]`` table of a config (``load_config(**load_kwargs)`` when ``None``).
+
+        The table takes ``CheemaSettings`` fields (``title``, ``version``, ``request_timeout``,
+        ``log_format``...); unknown keys are an error. The config becomes ``app.config``.
+        """
+        from .appconfig import bind_settings, load_config
+        from .config import CheemaSettings
+
+        if config is None:
+            config = load_config(**load_kwargs)
+        settings = bind_settings(CheemaSettings, config.get(section, {}) if section else {}, prefix=section, strict=True)
+        app = cls.from_settings(settings)
+        app.add_config(config)
+        return app
 
     @classmethod
     def from_env(cls, *, prefix: str = "CHEEMA_"):
@@ -1017,6 +1037,62 @@ class Cheema:
             payload["extra"] = extra_value
         return payload
 
+    # -- config and settings --------------------------------------------------------------------
+    @property
+    def config(self) -> Any:
+        """The ``Config`` given to ``add_config()`` or ``from_config()``, or ``None``."""
+        return self._config
+
+    def add_config(self, config: Any = None, **load_kwargs: Any):
+        """Use ``config`` (or ``load_config(**load_kwargs)``) as ``app.config``, and return it."""
+        if config is None:
+            from .appconfig import load_config
+
+            config = load_config(**load_kwargs)
+        self._config = config
+        self._settings_values.clear()
+        return config
+
+    def add_settings(self, cls: Any, prefix: str = "", *, strict: bool = False):
+        """Bind ``cls`` (a dataclass or pydantic model) to the config section at ``prefix``.
+
+        Every class added this way is checked when the app starts, and startup fails with a
+        ``ConfigError`` that lists each missing or invalid value. Handlers get the instance
+        with ``use_settings(cls)``; code gets it with ``app.get_settings(cls)``. Returns ``cls``.
+        """
+        self._settings_defs[cls] = (prefix, bool(strict))
+        self._settings_values.pop(cls, None)
+        return cls
+
+    def get_settings(self, cls: Any) -> Any:
+        """The bound instance of a class added with ``add_settings()``."""
+        if cls in self._settings_values:
+            return self._settings_values[cls]
+        if cls not in self._settings_defs:
+            raise KeyError(f"{getattr(cls, '__name__', cls)} wasn't added with app.add_settings()")
+        from .appconfig import Config
+
+        prefix, strict = self._settings_defs[cls]
+        config = self._config if self._config is not None else Config()
+        value = config.bind(cls, prefix, strict=strict)
+        self._settings_values[cls] = value
+        return value
+
+    async def _bind_all_settings(self):
+        if not self._settings_defs:
+            return
+        from .appconfig import ConfigError
+
+        errors: list[str] = []
+        for cls in self._settings_defs:
+            self._settings_values.pop(cls, None)
+            try:
+                self.get_settings(cls)
+            except ConfigError as exc:
+                errors.extend(exc.errors)
+        if errors:
+            raise ConfigError(errors)
+
     # -- availability and actuator --------------------------------------------------------------
     @property
     def availability(self) -> dict[str, str]:
@@ -1440,6 +1516,7 @@ class Cheema:
             finally:
                 self._startup_steps.append({"step": step, "seconds": round(time.perf_counter() - began, 6)})
 
+        await timed("settings", self._bind_all_settings)
         await timed("state_resources", self._startup_state_resources)
         try:
             await timed("lifespan", self._enter_lifespan)

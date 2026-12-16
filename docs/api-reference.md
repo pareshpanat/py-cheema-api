@@ -755,6 +755,15 @@ Guide: [Databases](databases.md).
 - `app.startup_info` -> `{"started_at", "ready_at", "startup_seconds", "steps": [{"step", "seconds"}]}`.
 - `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
 
+### Configuration
+- `load_config(name="app", *, directory=".", profiles=None, env_prefix="APP_", dotenv=True, defaults=None, environ=None, required=False) -> Config`: reads `.env`, `.env.<profile>`, `app.toml`, `app-<profile>.toml` and prefixed environment variables, then resolves `${...}` placeholders. Raises `ConfigError` (a `ValueError` with `.errors`). See [Configuration](configuration.md).
+- `Config`: a read-only mapping with `get("a.b", default)`, `section(prefix)`, `require(*keys)`, `bind(cls, prefix="", *, strict=False)`, `as_dict()`, `flat()`, and `profiles`, `files`, `sources` (dotted key -> file or `env:NAME`).
+- `load_dotenv(path=".env", *, override=False, environ=None)`; `cheema.appconfig.parse_dotenv(text, *, environ=None)`, `active_profiles(profiles=None, *, environ=None)`, `bind_settings(cls, data, *, prefix="", strict=False)`.
+- `Cheema.from_config(config=None, *, section="cheema", **load_kwargs)`: builds the app from the `[cheema]` table (strict `CheemaSettings` fields) and keeps the config on `app.config`.
+- `app.add_config(config=None, **load_kwargs)`, `app.config`.
+- `app.add_settings(cls, prefix="", *, strict=False)`: registers a dataclass or pydantic model; every registered class is bound in the `settings` startup step. `app.get_settings(cls)` returns the bound object; `use_settings(cls)` is the matching dependency.
+- CLI: `cheema run|dev|worker|openapi ... --profile dev,eu` sets `CHEEMA_PROFILE`.
+
 ## 9. Testing Helpers
 
 ### `TestClient`

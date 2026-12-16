@@ -39,7 +39,7 @@ exposes only `health` over HTTP by default.
 | `GET /actuator/loggers` | Every logger with its configured and effective level | never |
 | `GET /actuator/loggers/{name}` | One logger (`ROOT` for the root logger) | never |
 | `POST /actuator/loggers/{name}` | Change a level while the app runs: `{"configuredLevel": "DEBUG"}`, or `null` to clear it; answers 204 | never |
-| `GET /actuator/env` | Environment variables with secrets masked, and the active profiles from `CHEEMA_PROFILE` | never |
+| `GET /actuator/env` | Environment variables with secrets masked, the active profiles, and with `app.config` set, the config files read and each key with the file or variable it came from (see [Configuration](configuration.md)) | never |
 | `GET /actuator/threaddump` | The stack of every thread and every asyncio task | never |
 | `GET /actuator/mappings` | Routes with their handler, plus mounts, static mounts and host mounts | no |
 | `GET /actuator/startup` | When startup began and ended, and how long each step took | no |
