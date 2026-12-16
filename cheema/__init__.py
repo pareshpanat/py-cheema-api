@@ -17,6 +17,7 @@ from .brokers import (
     SQSBroker,
 )
 from .cache import CacheBackend, MemoryCache, RouteCache, cached, make_etag
+from .commands import CLICommand
 from .config import CheemaSettings
 from .data import (
     CSVResponse,
@@ -81,6 +82,7 @@ from .extensions import (
     register_extension_hook,
     run_extension_hooks,
 )
+from .features import Feature, FeatureFlags, require_feature
 from .jobs import (
     CeleryQueueAdapter,
     InMemoryJobQueue,
@@ -308,6 +310,10 @@ __all__ = [
     "circuit_breakers",
     "retry",
     "timeout",
+    "Feature",
+    "FeatureFlags",
+    "require_feature",
+    "CLICommand",
     "JobQueue",
     "JobStore",
     "MemoryJobStore",

@@ -1,7 +1,7 @@
 # Retry, timeout, circuit breaker and concurrency limits
 
 Guard calls to things that can be slow or down (another HTTP service, a database, a broker) with
-four decorators, in the manner of Resilience4j and Spring Retry. Standard library only. Each works
+four decorators. Standard library only. Each works
 on plain functions and `async def` functions, and on any function, not only route handlers.
 
 ```python
@@ -131,16 +131,3 @@ the [actuator](actuator.md) without any setup:
   `cheema_circuit_breaker_calls_total{name,outcome}`, `cheema_bulkhead_active{name}`,
   `cheema_bulkhead_max_concurrent{name}` and `cheema_bulkhead_rejected_total{name}`.
 - The admin dashboard has a Breakers tab.
-
-## Compared with Resilience4j
-
-| Resilience4j / Spring | py-cheema-api |
-| --- | --- |
-| `@Retry`, `RetryConfig.maxAttempts`, `waitDuration`, exponential backoff | `@retry(attempts=..., backoff=..., multiplier=...)` |
-| `retryExceptions`, `ignoreExceptions`, `retryOnException` | `on=`, `retry_if=` |
-| `@TimeLimiter` | `@timeout(seconds)` |
-| `@CircuitBreaker`, `failureRateThreshold`, `waitDurationInOpenState`, `permittedNumberOfCallsInHalfOpenState` | `CircuitBreaker(failure_threshold=..., reset_timeout=..., half_open_calls=...)`; counts failures in a row, not a rate over a window |
-| `ignoreExceptions`, `recordExceptions` | `exclude=`, `on=` |
-| `@Bulkhead` (semaphore), `maxConcurrentCalls`, `maxWaitDuration` | `@bulkhead(max_concurrent, max_wait=...)` |
-| `/actuator/circuitbreakers` | `include=[..., "circuitbreakers"]` |
-| Fallback methods | `try` / `except CircuitOpenError:` around the call |

@@ -63,11 +63,11 @@
 - Details: [Events across workers](events.md)
 
 ## Actuator ops endpoints
-- `app.add_actuator("/actuator", include=[...], auth=...)` in the manner of Spring Boot Actuator
+- `app.add_actuator("/actuator", include=[...], auth=...)` for ops endpoints
 - Health with liveness and readiness groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup, scheduled tasks, circuit breakers and status
 - Health only by default; sensitive endpoints refuse to start without `auth`; `port=` serves them on an internal port
 - `app.availability` and `app.set_availability()` for probes; readiness drops when shutdown begins
-- `include=[..., "admin"]` adds a Spring Boot Admin-style dashboard page that costs nothing while closed
+- `include=[..., "admin"]` adds a dashboard page that costs nothing while closed
 - Details: [Actuator](actuator.md)
 
 ## Profiles and config files

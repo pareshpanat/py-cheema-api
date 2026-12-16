@@ -226,7 +226,7 @@ class APIRouter:
         return endpoint
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -319,6 +319,13 @@ class Cheema:
         self._settings_defs: dict[Any, tuple[str, bool]] = {}
         self._settings_values: dict[Any, Any] = {}
         self._readiness = "ACCEPTING_TRAFFIC"
+        self.banner: Any = banner
+        self._banner_shown = False
+        self._after_startup: list[tuple[Callable[..., Any], bool]] = []
+        self._after_startup_tasks: list[asyncio.Task] = []
+        self._run_after_startup = True
+        self._commands: dict[str, Any] = {}
+        self._features: Any = None
         self.cache: CacheBackend = cache if cache is not None else default_cache
         self.log_format = log_format
         if log_format:
@@ -940,6 +947,65 @@ class Cheema:
         self._startup_handlers.append(fn)
         return fn
 
+    def after_startup(self, fn: Optional[Callable[..., Any]] = None, *, background: bool = False):
+        """Run ``fn`` once the app has fully started: after startup handlers, mounted apps,
+        job workers, brokers and schedulers. ``fn`` may take the app as its one argument.
+
+        By default the app waits for it, and an error fails startup. With
+        ``background=True`` it runs as a task while the app serves requests; an error is
+        logged as ``app.after_startup_failed`` and an unfinished task is cancelled at
+        shutdown. ``cheema cmd`` doesn't run these hooks.
+        """
+        def deco(func: Callable[..., Any]):
+            self._after_startup.append((func, bool(background)))
+            return func
+        return deco(fn) if fn is not None else deco
+
+    def command(self, name: Optional[str] = None, *, help: Optional[str] = None, startup: bool = True):
+        """Add a command to ``cheema cmd``: ``cheema cmd seed-users --count 10``.
+
+        The command line comes from the function's parameters: those without a default
+        are positional arguments, those with one are ``--options`` (``--flag/--no-flag``
+        for ``bool``), converted with the annotation (``int``, ``float``, ``str``,
+        ``pathlib.Path``, ``list[...]``). A parameter named ``app`` gets the app. The
+        command name defaults to the function name with ``_`` as ``-``; ``help`` defaults
+        to the docstring. With ``startup`` (the default) the app starts first, so databases
+        and state resources are ready, without job workers, brokers, schedulers or
+        ``after_startup`` hooks, and stops after. An ``int`` result is the exit code;
+        any other result is printed (as JSON when it's a dict or list).
+        """
+        from .commands import CLICommand
+
+        def deco(fn: Callable[..., Any]):
+            cmd = CLICommand.from_function(fn, name=name, help=help, startup=startup)
+            if cmd.name in self._commands and self._commands[cmd.name].fn is not fn:
+                raise ValueError(f"a command named {cmd.name!r} already exists")
+            self._commands[cmd.name] = cmd
+            return fn
+        if callable(name):
+            fn, name = name, None
+            return deco(fn)
+        return deco
+
+    @property
+    def commands(self) -> dict[str, Any]:
+        """Commands added with ``@app.command()``, by name."""
+        return dict(self._commands)
+
+    @property
+    def features(self) -> Any:
+        """The app's ``FeatureFlags``, reading the ``[features]`` table of ``app.config``."""
+        if self._features is None:
+            from .features import FeatureFlags
+
+            self._features = FeatureFlags(config=lambda: self._config)
+        return self._features
+
+    def use_features(self, flags: Any) -> Any:
+        """Use your own ``FeatureFlags`` as ``app.features``, and return it."""
+        self._features = flags
+        return flags
+
     def shutdown(self, fn: Callable[..., Any]):
         self._shutdown_handlers.append(fn)
         return fn
@@ -1160,15 +1226,15 @@ class Cheema:
         admin_refresh: float = 5.0,
         admin_health_ttl: float = 10.0,
     ):
-        """Ops endpoints under ``path``, in the manner of Spring Boot Actuator.
+        """Ops endpoints under ``path``.
 
         ``include`` picks the endpoints (``"*"`` for all): ``health``, ``info``, ``metrics``,
         ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup``, ``scheduledtasks``, ``circuitbreakers``,
-        ``status`` and ``admin`` (a Spring Boot Admin-style dashboard page at ``path/admin``
+        ``features``, ``status`` and ``admin`` (a dashboard page at ``path/admin``
         that refreshes every ``admin_refresh`` seconds while open and caches health checks
         for ``admin_health_ttl`` seconds). Only ``health`` is on by default. Endpoints outside ``public`` need
         ``auth``, called with the ``Request`` like the status route's gate; ``loggers``,
-        ``env``, ``threaddump`` and ``admin`` are never public. Health details are shown per
+        ``env``, ``threaddump``, ``features`` and ``admin`` are never public. Health details are shown per
         ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``port`` serves
         the endpoints on their own port (bound to ``host``) instead of the app's.
         Returns the ``Actuator``. See ``docs/actuator.md``.
@@ -1598,9 +1664,13 @@ class Cheema:
                 await timed("startup_handlers", lambda: self._run_event_handlers(self._startup_handlers))
                 await timed("mounts", self._startup_mounts)
                 await timed("job_workers", self._start_job_workers)
+                if self._after_startup and self._run_after_startup:
+                    await timed("after_startup", self._run_after_startup_hooks)
                 self._ready_at = time.time()
                 self._readiness = "ACCEPTING_TRAFFIC"
+                self._show_banner()
             except BaseException:
+                await self._cancel_after_startup_tasks()
                 try:
                     await self._stop_job_workers()
                 except Exception:
@@ -1620,7 +1690,7 @@ class Cheema:
     async def _run_shutdown(self):
         """The reverse of startup. Every step runs; the first error is raised at the end."""
         primary_exc: Exception | None = None
-        for step in (self._stop_job_workers, self._drain_events, self._shutdown_mounts, lambda: self._run_event_handlers(self._shutdown_handlers), self._exit_lifespan, self._shutdown_state_resources):
+        for step in (self._cancel_after_startup_tasks, self._stop_job_workers, self._drain_events, self._shutdown_mounts, lambda: self._run_event_handlers(self._shutdown_handlers), self._exit_lifespan, self._shutdown_state_resources):
             try:
                 await step()
             except Exception as exc:
@@ -1628,6 +1698,47 @@ class Cheema:
                     primary_exc = exc
         if primary_exc is not None:
             raise primary_exc
+
+    async def _run_after_startup_hooks(self) -> None:
+        for fn, background in list(self._after_startup):
+            if background:
+                task = asyncio.ensure_future(self._background_after_startup(fn))
+                self._after_startup_tasks.append(task)
+            else:
+                await self._invoke_resource_factory(fn)
+
+    async def _background_after_startup(self, fn: Callable[..., Any]) -> None:
+        try:
+            await self._invoke_resource_factory(fn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_event("app.after_startup_failed", level=40, hook=getattr(fn, "__qualname__", repr(fn)), error_kind=type(exc).__name__, error_message=str(exc)[:200])
+
+    async def _cancel_after_startup_tasks(self) -> None:
+        tasks, self._after_startup_tasks = self._after_startup_tasks, []
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except BaseException:
+                pass
+
+    def _show_banner(self) -> None:
+        from .banner import render_banner, should_show_banner
+
+        if self._banner_shown or not should_show_banner(self):
+            return
+        self._banner_shown = True
+        text = render_banner(self)
+        if text:
+            try:
+                sys.stderr.write(text if text.endswith("\n") else text + "\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
 
     async def _drain_events(self) -> None:
         if not await self._event_bus.drain(timeout=max(0.0, self._shutdown_drain_timeout)):

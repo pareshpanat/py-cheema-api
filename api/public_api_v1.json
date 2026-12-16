@@ -179,5 +179,9 @@
   "bulkheads",
   "circuit_breakers",
   "retry",
-  "timeout"
+  "timeout",
+  "Feature",
+  "FeatureFlags",
+  "require_feature",
+  "CLICommand"
 ]
