@@ -238,3 +238,21 @@ def test_mount_streamlit_without_streamlit(monkeypatch):
     monkeypatch.setitem(sys.modules, "streamlit.starlette", None)
     with pytest.raises(RuntimeError, match=r"py-cheema-api\[streamlit\]"):
         mount_streamlit(Cheema(), "/dash", "dash.py")
+
+
+def test_one_app_mounted_twice_keeps_each_mounts_gate():
+    app = Cheema()
+    docs = echo_app()
+    app.mount("/public", docs)
+    app.mount("/internal", docs, auth=lambda req: req.headers.get("x-token") == "ok" or False)
+    client = TestClient(app)
+    assert client.get("/public/x").status_code == 200
+    assert client.get("/internal/x").status_code == 401
+    assert client.get("/internal/x", headers={"x-token": "ok"}).status_code == 200
+
+    other = Cheema()
+    other.mount("/internal", docs, auth=lambda req: False)
+    other.mount("/public", docs)
+    client = TestClient(other)
+    assert client.get("/public/x").status_code == 200
+    assert client.get("/internal/x").status_code == 401

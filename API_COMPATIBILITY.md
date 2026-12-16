@@ -1,7 +1,7 @@
 # API Compatibility And Stability Policy
 
 ## Status
-- Current maturity: v1.0.6.
+- Current maturity: v1.1.0.
 - Public API stabilized under SemVer as of `v1.0.0`; see `README.md` "What's New" for release-by-release changes.
 
 ## Public API Surface

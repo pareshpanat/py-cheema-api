@@ -284,9 +284,9 @@ class RouteCache:
     - ``etag``: add an ``ETag`` to cached responses and answer a matching ``If-None-Match``
       with ``304 Not Modified``.
     - ``statuses``: which status codes are stored (``200`` by default).
-    - ``skip_authorized``: don't cache requests that send an ``Authorization`` header,
-      since their responses are usually per user. Pass ``False`` with a ``key`` that
-      includes the user if you want them cached.
+    - ``skip_authorized``: don't cache requests that send an ``Authorization`` or
+      ``Cookie`` header, since their responses are usually per user. Pass ``False``
+      with a ``key`` or ``vary`` that includes the user if you want them cached.
     - ``backend``: a cache to use instead of ``app.cache``.
 
     Only ``GET`` and ``HEAD`` requests are cached. Streamed and file responses, responses

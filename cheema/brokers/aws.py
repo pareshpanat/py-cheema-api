@@ -110,7 +110,7 @@ class SQSBroker(_AWSBroker):
     async def publish(self, target: str, message: Any, *, headers: Optional[dict[str, Any]] = None, content_type: Optional[str] = None, delay_seconds: Optional[int] = None, message_group_id: Optional[str] = None, deduplication_id: Optional[str] = None, **options: Any) -> Any:
         client = self._require()
         body, ctype = encode_payload(message, content_type)
-        kwargs: dict[str, Any] = {"QueueUrl": await self.queue_url(target), "MessageBody": body.decode("utf-8"), "MessageAttributes": _attributes(headers, ctype), **options}
+        kwargs: dict[str, Any] = {"QueueUrl": await self.queue_url(target), "MessageBody": _text_body(body, "SQS"), "MessageAttributes": _attributes(headers, ctype), **options}
         if delay_seconds is not None:
             kwargs["DelaySeconds"] = int(delay_seconds)
         if message_group_id is not None:
@@ -192,7 +192,7 @@ class SNSBroker(_AWSBroker):
     async def publish(self, target: str, message: Any, *, headers: Optional[dict[str, Any]] = None, content_type: Optional[str] = None, subject: Optional[str] = None, message_group_id: Optional[str] = None, deduplication_id: Optional[str] = None, **options: Any) -> Any:
         client = self._require()
         body, ctype = encode_payload(message, content_type)
-        kwargs: dict[str, Any] = {"TopicArn": self.topic_arn(target), "Message": body.decode("utf-8"), "MessageAttributes": _attributes(headers, ctype), **options}
+        kwargs: dict[str, Any] = {"TopicArn": self.topic_arn(target), "Message": _text_body(body, "SNS"), "MessageAttributes": _attributes(headers, ctype), **options}
         if subject is not None:
             kwargs["Subject"] = subject
         if message_group_id is not None:
@@ -205,3 +205,10 @@ class SNSBroker(_AWSBroker):
 
     async def _consume(self, sub: Subscription, worker: int) -> None:  # pragma: no cover - SNS has no subscribers here
         raise TypeError("SNSBroker has no subscribers")
+
+
+def _text_body(body: bytes, service: str) -> str:
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{service} messages are text: base64-encode binary payloads (images, protobuf, gzip) before publishing") from None

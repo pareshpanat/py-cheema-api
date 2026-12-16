@@ -253,6 +253,8 @@ def test_loggers_view_and_change():
         assert c.get("/actuator/loggers/root", headers=ADMIN).json()["configuredLevel"] == "ERROR"
         assert c.post("/actuator/loggers/ROOT", json={"configuredLevel": None}, headers=ADMIN).status_code == 400
         assert c.get("/actuator/loggers/no.such.logger", headers=ADMIN).status_code == 404
+        assert c.post("/actuator/loggers/no.such.logger", json={"configuredLevel": "DEBUG"}, headers=ADMIN).status_code == 404
+        assert "no.such.logger" not in logging.Logger.manager.loggerDict
 
 
 def test_env_masks_secrets(monkeypatch):

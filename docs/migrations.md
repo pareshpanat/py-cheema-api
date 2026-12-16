@@ -68,10 +68,12 @@ migration there can leave earlier statements applied; keep each file to one chan
 
 ## Several processes
 
-On Postgres, migrations take an advisory lock, so two processes starting together take turns.
-Elsewhere each migration checks again inside its transaction that it hasn't run yet, and the
-version is the table's primary key. Running `cheema migrate` once in your deploy step, before
-the app starts, avoids the question.
+Processes that migrate the same database at the same time take turns. Postgres uses an advisory
+lock, MySQL `GET_LOCK`, SQL Server `sp_getapplock`, and a SQLite file a lock file beside it
+(`app.db.migrate.lock`), so `cheema run --workers 4` with `run_at_startup=True` applies each
+migration once. Other databases have no such lock: each migration only checks again inside its
+transaction that it hasn't run, and the version is the table's primary key. For those, run
+`cheema migrate up` once in your deploy step, before the app starts.
 
 ## Seeing them
 

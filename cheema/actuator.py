@@ -730,6 +730,8 @@ class Actuator:
 
             async def logger_set(req: Request, body: Any):
                 logger_name = unquote((req.path_params or {}).get("name", ""))
+                if logger_name.upper() != "ROOT" and logger_name not in logging.Logger.manager.loggerDict:
+                    raise HTTPError(404, "Unknown logger", {"name": logger_name})
                 if not isinstance(body, dict) or "configuredLevel" not in body:
                     raise HTTPError(400, "Expected a JSON body like {\"configuredLevel\": \"DEBUG\"}")
                 try:

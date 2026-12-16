@@ -24,6 +24,8 @@ if the last run is still going, anywhere, the next slot is skipped.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import inspect
 import os
 import random
@@ -648,29 +650,53 @@ class Scheduler:
         elif not manual and not await self._take(f"slot:{job.name}:{int(slot * 1000)}", ttl):
             return "taken"
         running_key = f"running:{job.name}"
+        lock_ttl = job.timeout + 60 if job.timeout else ttl
+        renewer: Optional[asyncio.Task] = None
         if not job.overlap:
-            if job.running or not await self._take(running_key, job.timeout + 60 if job.timeout else ttl):
-                job.skipped += 1
-                job.last_status = "skipped"
-                log_event("scheduler.skipped", job=job.name, reason="still running")
-                return "skipped"
-        job.running += 1
+            # Count the run before waiting on the shared lock, so a second run in this process
+            # (run on start, run now) can't slip in while the lock call is in flight.
+            if job.running:
+                return self._skip(job)
+            job.running += 1
+            try:
+                taken = await self._take(running_key, lock_ttl)
+            except BaseException:
+                job.running -= 1
+                raise
+            if not taken:
+                job.running -= 1
+                return self._skip(job)
+            renewer = asyncio.create_task(self._keep_lock(running_key, lock_ttl))
+        else:
+            job.running += 1
         started = self._clock()
         job.last_run = started
         perf = time.perf_counter()
         status = "succeeded"
         try:
-            call = _call(job.fn)
-            if job.timeout is not None:
-                await asyncio.wait_for(call, job.timeout)
+            work = _start(job.fn)
+            try:
+                done, _ = await asyncio.wait({work}, timeout=job.timeout)
+            except asyncio.CancelledError:
+                work.cancel()
+                raise
+            if work in done:
+                result = work.result()
+                if inspect.isawaitable(result):
+                    await result
+                job.last_error = None
             else:
-                await call
-            job.last_error = None
-        except asyncio.TimeoutError:
-            status = "timed_out"
-            job.failures += 1
-            job.last_error = f"took longer than {job.timeout:g} s"
-            log_event("scheduler.timed_out", level=40, job=job.name, timeout_seconds=job.timeout)
+                status = "timed_out"
+                job.failures += 1
+                job.last_error = f"took longer than {job.timeout:g} s"
+                log_event("scheduler.timed_out", level=40, job=job.name, timeout_seconds=job.timeout)
+                if isinstance(work, asyncio.Task):
+                    work.cancel()
+                # A thread can't be stopped. Keep the run counted, and the lock held, until it
+                # ends, so the next slot doesn't start a second copy next to it.
+                await asyncio.wait({work})
+                if not work.cancelled():
+                    work.exception()
         except asyncio.CancelledError:
             status = "cancelled"
             job.last_error = "cancelled at shutdown"
@@ -681,6 +707,8 @@ class Scheduler:
             job.last_error = f"{type(exc).__name__}: {exc}"[:500]
             log_event("scheduler.failed", level=40, job=job.name, error_kind=type(exc).__name__, error_message=str(exc))
         finally:
+            if renewer is not None:
+                renewer.cancel()
             job.running -= 1
             job.runs += 1
             job.last_duration = time.perf_counter() - perf
@@ -693,6 +721,18 @@ class Scheduler:
         if status == "succeeded":
             log_event("scheduler.ran", level=10, job=job.name, seconds=round(job.last_duration, 6), manual=manual)
         return status
+
+    def _skip(self, job: ScheduledJob) -> str:
+        job.skipped += 1
+        job.last_status = "skipped"
+        log_event("scheduler.skipped", job=job.name, reason="still running")
+        return "skipped"
+
+    async def _keep_lock(self, key: str, ttl: float) -> None:
+        # Refresh the running lock while a long run goes on, so it doesn't expire mid-run.
+        while True:
+            await asyncio.sleep(_renew_interval(ttl))
+            await self._take(key, ttl)
 
     async def _take(self, key: str, ttl: float) -> bool:
         try:
@@ -713,13 +753,16 @@ def _lock_ttl(job: ScheduledJob) -> float:
     return float(min(max(2 * period, 300.0), 86400.0))
 
 
-async def _call(fn: Callable[[], Any]) -> Any:
+def _renew_interval(ttl: float) -> float:
+    return max(ttl / 3.0, 1.0)
+
+
+def _start(fn: Callable[[], Any]) -> "asyncio.Future[Any]":
+    """Start a job: a task for a coroutine function, a thread for anything else."""
     if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
-        return await fn()
-    result = await asyncio.to_thread(fn)
-    if inspect.isawaitable(result):
-        return await result
-    return result
+        return asyncio.ensure_future(fn())
+    loop = asyncio.get_running_loop()
+    return loop.run_in_executor(None, functools.partial(contextvars.copy_context().run, fn))
 
 
 async def _sleep_until(clock: Callable[[], float], deadline: float) -> None:

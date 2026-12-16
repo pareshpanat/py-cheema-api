@@ -404,3 +404,19 @@ def test_cli_profile_option(monkeypatch, tmp_path):
     assert cli_main(["openapi", "main:app", "--app-dir", str(tmp_path), "--profile", "dev", "-o", str(out)]) == 0
     assert '"dev title"' in out.read_text()
     sys.modules.pop("main", None)
+
+
+def test_env_overrides_match_mixed_case_keys_and_numbers_are_base_ten(tmp_path):
+    write(tmp_path, "app.toml", "[db]\npoolSize = 5\n[server]\nport = 80\n")
+    env = {"APP_DB__POOLSIZE": "20", "APP_SERVER__PORT": "08080"}
+    config = load_config(directory=tmp_path, environ=env)
+    assert config["db"] == {"poolSize": "20"}
+    assert config.sources["db.poolSize"] == "env:APP_DB__POOLSIZE"
+
+    @dataclasses.dataclass
+    class Server:
+        port: int
+
+    assert bind_settings(Server, config["server"]).port == 8080
+    assert bind_settings(Server, {"port": "0x10"}).port == 16
+    assert bind_settings(Server, {"port": "-0b11"}).port == -3

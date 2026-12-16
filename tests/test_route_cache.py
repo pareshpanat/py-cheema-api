@@ -440,3 +440,74 @@ def test_cached_rejects_sync_functions_and_bare_use():
         @cached
         async def bare():
             return 1
+
+
+# --- fixes found in the 1.1.0 release check ---------------------------------------------------
+
+
+def test_route_cache_skips_requests_with_cookies():
+    app, calls = make_app(cache=60)
+    client = TestClient(app)
+    client.get("/items", headers={"cookie": "session=alice"})
+    client.get("/items", headers={"cookie": "session=bob"})
+    assert calls["n"] == 2
+    client.get("/items")
+    client.get("/items")
+    assert calls["n"] == 3
+
+
+def test_route_cache_keys_include_the_host_and_method():
+    app = Cheema(cache=MemoryCache())
+    calls = {"get": 0, "head": 0}
+
+    @app.get("/page", cache=60)
+    async def page(request: Request):
+        calls["get"] += 1
+        return {"host": request.headers.get("host")}
+
+    @app.head("/page", cache=60)
+    async def page_head():
+        calls["head"] += 1
+        return Response(body=b"", status=200)
+
+    client = TestClient(app)
+    assert client.get("/page", headers={"host": "a.example.com"}).json() == {"host": "a.example.com"}
+    assert client.get("/page", headers={"host": "b.example.com"}).json() == {"host": "b.example.com"}
+    client.request("HEAD", "/page", headers={"host": "c.example.com"})
+    assert client.get("/page", headers={"host": "c.example.com"}).json() == {"host": "c.example.com"}
+    assert calls == {"get": 3, "head": 1}
+
+
+def test_route_cache_hit_keeps_headers_set_by_dependencies():
+    app = Cheema(cache=MemoryCache())
+    calls = {"n": 0}
+
+    async def stamp(response: Response):
+        response.headers = [*list(response.headers or []), (b"x-checked", b"yes")]
+
+    @app.get("/stamped", cache=60, dependencies=[Depends(stamp)])
+    async def stamped():
+        calls["n"] += 1
+        return {"ok": True}
+
+    client = TestClient(app)
+    first = client.get("/stamped")
+    second = client.get("/stamped")
+    assert calls["n"] == 1
+    assert first.headers.get("x-checked") == "yes" and second.headers.get("x-checked") == "yes"
+
+    async def raw_get():
+        sent = []
+        scope = {"type": "http", "method": "GET", "path": "/stamped", "raw_path": b"/stamped", "query_string": b"", "headers": [], "root_path": "", "scheme": "http", "server": ("t", 80), "client": ("c", 1), "http_version": "1.1", "asgi": {"version": "3.0"}}
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        await app(scope, receive, send)
+        return sent[0]["headers"]
+
+    raw = asyncio.run(raw_get())
+    assert calls["n"] == 1 and [k for k, _ in raw if k.lower() == b"x-checked"] == [b"x-checked"]
