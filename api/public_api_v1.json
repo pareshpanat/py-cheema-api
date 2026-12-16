@@ -169,5 +169,15 @@
   "ScheduledJob",
   "Scheduler",
   "SchedulerLock",
-  "SQLiteLock"
+  "SQLiteLock",
+  "Bulkhead",
+  "BulkheadFullError",
+  "CircuitBreaker",
+  "CircuitOpenError",
+  "TimeLimitError",
+  "bulkhead",
+  "bulkheads",
+  "circuit_breakers",
+  "retry",
+  "timeout"
 ]

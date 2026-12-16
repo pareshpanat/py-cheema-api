@@ -24,6 +24,7 @@
 - Request/app mutable state via `request.state` and `app.state`
 - Lifespan resource registration with cleanup (`app.add_state_resource(...)`)
 - App state dependency helpers (`app.state_dependency(...)`, `app_state_dependency(...)`)
+- `@retry`, `@timeout`, `CircuitBreaker` and `@bulkhead` around calls to other services (see [Retry, timeout and circuit breaker](resilience.md))
 
 ## Security
 - API key / Bearer / JWT / OAuth2 dependencies
@@ -63,7 +64,7 @@
 
 ## Actuator ops endpoints
 - `app.add_actuator("/actuator", include=[...], auth=...)` in the manner of Spring Boot Actuator
-- Health with liveness and readiness groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup and status
+- Health with liveness and readiness groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup, scheduled tasks, circuit breakers and status
 - Health only by default; sensitive endpoints refuse to start without `auth`; `port=` serves them on an internal port
 - `app.availability` and `app.set_availability()` for probes; readiness drops when shutdown begins
 - `include=[..., "admin"]` adds a Spring Boot Admin-style dashboard page that costs nothing while closed
