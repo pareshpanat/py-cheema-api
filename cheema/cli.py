@@ -175,6 +175,13 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--broker", action="append", default=None, metavar="NAME", help="only consume this broker (repeatable; default: every broker added with app.add_broker())")
     w.add_argument("--scheduler", action="append", default=None, metavar="NAME", help="only run this scheduler (repeatable; default: every scheduler added with app.add_scheduler())")
     w.add_argument("--burst", action="store_true", help="run the jobs that are due now, then exit (brokers aren't consumed and schedulers don't run)")
+    c = sub.add_parser("cmd", help="run a command added with @app.command() (no name: list them)", description="run a command added with @app.command(); with no NAME it lists the app's commands")
+    c.add_argument("--app", dest="app", default=None, metavar="APP", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
+    c.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
+    c.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    c.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
+    c.add_argument("name", nargs="?", default=None, metavar="NAME", help="the command to run")
+    c.add_argument("args", nargs=argparse.REMAINDER, metavar="ARGS", help="the command's own arguments and options")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -195,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
         p.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
         p.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
+        p.add_argument("--banner", action=argparse.BooleanOptionalAction, default=None, help="print the startup banner (default: on, unless CHEEMA_BANNER is set or JSON logs are on)")
     return parser
 
 
@@ -341,6 +349,13 @@ def serve(args: argparse.Namespace, app_ref: str) -> int:
     return 0
 
 
+def run_cli_command(args: argparse.Namespace, app_ref: str) -> int:
+    from .commands import run_command
+
+    app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    return run_command(app, args.name, list(args.args or ()))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -353,6 +368,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return write_openapi(args, app_ref)
     if args.command == "worker":
         return run_worker(args, app_ref)
+    if args.command == "cmd":
+        return run_cli_command(args, app_ref)
+    if args.banner is not None:
+        os.environ["CHEEMA_BANNER"] = "1" if args.banner else "0"
+    else:
+        os.environ.setdefault("CHEEMA_BANNER", "1")
     if args.reload and args.workers and args.workers > 1:
         parser.error("--reload and --workers can't be used together")
     if args.reload:

@@ -15,7 +15,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Request parameters and validation
 - Parameter source markers: `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, with `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` constraints shown in OpenAPI
-- `default=` on `Query`/`Header`/`Cookie`/`Form`/`File`/`Host`/`Body` for FastAPI-style optional params (e.g. `Query(default=10)`)
+- `default=` on `Query`/`Header`/`Cookie`/`Form`/`File`/`Host`/`Body` for optional params (e.g. `Query(default=10)`)
 - `Annotated` style for every marker and `Depends`, including reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]`
 - Built-in validation with `Model` + `field()` (supports `Annotated`, `Literal`, `Enum`, `datetime`, `UUID`, `Decimal`)
 - Native `Model`/`field()` validated data supports both `item["field"]` and `item.field` access
@@ -26,7 +26,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - App-state dependency helpers (`app.state_dependency(...)`, `app_state_dependency(...)`, `get_app_state(...)`)
 
 ### Responses
-- `response_class=` on route decorators (`@app.get(..., response_class=HTMLResponse)`), matching FastAPI's pattern for wrapping plain return values
+- `response_class=` on route decorators (`@app.get(..., response_class=HTMLResponse)`), wrapping plain return values in that response class
 - `response: Response` parameters for headers, cookies and status, and a `status` module of named codes
 - `StreamingResponse`, `FileResponse` and `BackgroundTask`
 - Response primitives: `RedirectResponse`, `NegotiatedResponse` and cache header helpers
@@ -52,7 +52,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Testing
 - Testing utilities: sync `TestClient` and async `AsyncTestClient` with WebSocket test sessions
-- `TestClient`/`AsyncTestClient` accept `json=` and query strings embedded in the path, matching FastAPI's `TestClient`
+- `TestClient`/`AsyncTestClient` accept `json=` and query strings embedded in the path
 
 ### File uploads and static files
 - Multipart/form-data parsing with `UploadFile`
@@ -64,6 +64,8 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 ### App lifecycle and state
 - Lifespan startup/shutdown handlers, and a `Cheema(lifespan=...)` async context manager
 - Lifespan state resources with cleanup guarantees (`app.add_state_resource(...)`)
+- `@app.after_startup` hooks that run once everything has started, waited for or in the background
+- A startup banner from `cheema run` / `cheema dev` with the app's version, profiles and startup time; your own text with `Cheema(banner=...)`
 
 ### Databases
 - `app.add_database(...)` opens a pool at startup and closes it at shutdown; `use_database()` gives each request a connection, with `transaction=True` to commit or roll back with the handler
@@ -77,13 +79,14 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Production and operations
 - Reliability defaults: request timeout, max body size, max concurrency
-- Retry, timeout, circuit breaker and concurrency limits in the manner of Resilience4j: `@retry(attempts=3)`, `@timeout(2.0)`, `CircuitBreaker("payments")`, `@bulkhead(10)`, for sync and async functions, with 503/504 answers and `/actuator/circuitbreakers`
+- Retry, timeout, circuit breaker and concurrency limits: `@retry(attempts=3)`, `@timeout(2.0)`, `CircuitBreaker("payments")`, `@bulkhead(10)`, for sync and async functions, with 503/504 answers and `/actuator/circuitbreakers`
+- Feature flags (`app.features`, `require_feature("new-checkout")`) from config, `FEATURE_*` variables or a change at runtime, with stable percentage rollouts by user or tenant
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
-- Spring Boot-style config: `app.toml` + `app-<profile>.toml`, `.env` files, `APP_*` overrides, `${...}` placeholders and typed settings checked at startup (`Cheema.from_config()`, `app.add_settings()`, `use_settings()`)
+- Config files and profiles: `app.toml` + `app-<profile>.toml`, `.env` files, `APP_*` overrides, `${...}` placeholders and typed settings checked at startup (`Cheema.from_config()`, `app.add_settings()`, `use_settings()`)
 - Graceful shutdown request draining (`shutdown_drain_timeout`)
 - Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
-- A built-in Spring Boot Admin-style dashboard at `/actuator/admin` (`include=[..., "admin"]`): one small page with no extra packages that costs nothing while closed and about 0.3 ms of CPU per refresh while open
-- Spring Boot Actuator-style ops endpoints with `app.add_actuator()`: health with liveness and readiness, info, metrics, Prometheus, log levels changed at runtime, env with secrets masked, thread dump, route list and startup timing, behind one `auth` gate and optionally on a separate admin port
+- A built-in admin dashboard at `/actuator/admin` (`include=[..., "admin"]`): one small page with no extra packages that costs nothing while closed and about 0.3 ms of CPU per refresh while open
+- Ops endpoints with `app.add_actuator()`: health with liveness and readiness, info, metrics, Prometheus, log levels changed at runtime, env with secrets masked, thread dump, route list and startup timing, behind one `auth` gate and optionally on a separate admin port
 - Pluggable `MemoryCache` primitive, shareable between `ResponseCacheMiddleware` and your own route handlers, with tags and `invalidate(tag=...)`
 - JSON logs with one switch (`Cheema(log_format="json")`): request and trace IDs on every line, W3C `traceparent` continuation and a default access log
 - Log presets for Datadog, New Relic, Graylog (GELF), CloudWatch, Google Cloud and Azure Monitor, plus OpenTelemetry field names
@@ -112,11 +115,12 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
 - `cheema dev` / `cheema run` command with stdlib-only file-polling reload (uvicorn via the `[server]` extra)
+- Your own commands with `@app.command()`: `cheema cmd seed-users 10 --admin`, with arguments and options read from the function's parameters and the app started for you
 
 ### Performance, typing and tooling
 - Compiled route plans (signature inspection happens at route registration, not per request)
 - Typed package (`py.typed`), with route options typed on every verb helper
-- `py_cheema_api` import alias for FastAPI-style migrations
+- `py_cheema_api` import alias
 - Benchmark suite + perf regression gates in CI (`benchmarks/bench_runtime.py`)
 - CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
 
@@ -145,7 +149,7 @@ Nothing changes at runtime except that response models accept date, time and UUI
 
 ### v1.0.5
 
-Closer FastAPI parity:
+Annotated parameters and a routing fix:
 
 - `Annotated` parameters and dependencies: `item_id: Annotated[int, Path(ge=1)]`, `q: Annotated[str | None, Query(max_length=50)] = None`, and reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]` (also accepted in `dependencies=[...]`). `Annotated[Pager, Depends()]` uses the class itself.
 - `Cheema(lifespan=...)`: an `@asynccontextmanager` (or a generator) run at startup and shutdown. It may yield a dict that becomes `app.state` values. `on_event()` and `add_state_resource()` keep working; the order is state resources, lifespan, startup handlers, mounted apps.
@@ -234,7 +238,7 @@ If you removed `from __future__ import annotations` to work around this bug, you
 - Fix: a handler function registered on two paths (for example shared by `/v1` and `/v2`) now serves both instead of 404ing on the first one.
 
 ### v1.0.1
-FastAPI migration parity fixes — see `MIGRATION.md` for the full guide:
+Parameter and testing fixes — see `MIGRATION.md` for the migration guide:
 - `HTTPException` alias for `HTTPError`
 - `default=` support on all parameter markers (`Query`, `Header`, `Cookie`, `Form`, `File`, `Host`, `Body`)
 - Pydantic `BaseModel` responses now serialize cleanly instead of being wrapped in an envelope
@@ -318,6 +322,8 @@ Open:
 - Profiles and config files: `docs/configuration.md`
 - Scheduled jobs: `docs/scheduling.md`
 - Retry, timeout and circuit breaker: `docs/resilience.md`
+- Feature flags: `docs/feature-flags.md`
+- Startup banner, hooks and commands: `docs/startup-and-commands.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`

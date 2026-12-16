@@ -1,7 +1,6 @@
 # Scheduled jobs
 
-Run a function every few seconds, minutes or hours, or on a cron line, in the manner of Spring's
-`@Scheduled`. Workers that share a lock run each run once, so `cheema run --workers 4` doesn't run
+Run a function every few seconds, minutes or hours, or on a cron line. Workers that share a lock run each run once, so `cheema run --workers 4` doesn't run
 your nightly report four times. Standard library only; `RedisLock` uses the `[redis]` extra.
 
 ```python
@@ -162,12 +161,3 @@ app.add_actuator(include=["health", "scheduledtasks", "prometheus"], auth=check_
 | `scheduler.missed` | a run started more than `misfire_grace` seconds late |
 | `scheduler.lock_failed` | the lock raised; the run is skipped rather than risk running twice |
 | `scheduler.cancelled` | runs were cancelled at shutdown |
-
-## Compared with Spring
-
-| Spring | py-cheema-api |
-| --- | --- |
-| `@Scheduled(fixedRate = 300000)` | `@app.every(minutes=5)` |
-| `@Scheduled(cron = "0 0 2 * * *", zone = "America/Phoenix")` | `@app.cron("0 2 * * *", timezone="America/Phoenix")` (five fields, no seconds) |
-| ShedLock | `Scheduler(lock=SQLiteLock(...))` or `RedisLock(...)` |
-| `/actuator/scheduledtasks` | `/actuator/scheduledtasks` |

@@ -1,6 +1,6 @@
 # Configuration: profiles, config files and typed settings
 
-py-cheema-api reads configuration the way Spring Boot does, with the standard library only
+py-cheema-api reads configuration from files, `.env` and the environment, with the standard library only
 (`tomllib`, `dataclasses`, `os.environ`):
 
 - `app.toml` holds the defaults, and `app-<profile>.toml` overrides them for a profile such as `dev` or `prod`.
@@ -77,7 +77,7 @@ From lowest to highest:
 4. Environment variables with the prefix (`APP_` by default)
 
 Before that, `.env` and then `.env.<profile>` are loaded into the environment. Variables that are
-already set win over both files, as with Spring Boot and most dotenv loaders, so a real deploy
+already set win over both files, as with most dotenv loaders, so a real deploy
 environment always beats a file checked into the repo.
 
 Active profiles come from `profiles=`, or else `CHEEMA_PROFILE` (which `.env` may set), as a comma
@@ -179,16 +179,4 @@ config.profiles, config.files
 ## With the actuator
 
 `/actuator/env` lists the active profiles, the files that were read and every config key with
-the file or variable it came from, with secrets masked, much like Spring Boot's `env` endpoint.
-
-## Compared with Spring Boot
-
-| Spring Boot | py-cheema-api |
-| --- | --- |
-| `application.yml` / `application.properties` | `app.toml` |
-| `application-dev.yml` | `app-dev.toml` |
-| `spring.profiles.active` / `SPRING_PROFILES_ACTIVE` | `CHEEMA_PROFILE`, `--profile` |
-| `@ConfigurationProperties(prefix = "database")` | `app.add_settings(DatabaseSettings, "database")` |
-| Relaxed binding (`DATABASE_POOL_SIZE`) | `APP_DATABASE__POOL__SIZE` |
-| `${...}` placeholders | `${...}` placeholders, with `:-` defaults |
-| `@Validated` settings fail startup | settings bound in the `settings` startup step |
+the file or variable it came from, with secrets masked.

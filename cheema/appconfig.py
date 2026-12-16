@@ -1,4 +1,4 @@
-"""Config files, profiles and typed settings, in the manner of Spring Boot's externalized config.
+"""Config files, profiles and typed settings.
 
 ``load_config()`` reads ``app.toml``, then ``app-<profile>.toml`` for each active profile, then
 environment variables with a prefix (``APP_DATABASE__URL`` sets ``database.url``). ``.env`` and

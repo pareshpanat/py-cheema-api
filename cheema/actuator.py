@@ -1,4 +1,4 @@
-"""Ops endpoints in the manner of Spring Boot Actuator: ``app.add_actuator()``.
+"""Ops endpoints: ``app.add_actuator()``.
 
 Everything here uses the standard library only. The endpoints reuse what the app already
 knows (databases, job queues, brokers, the status payload, ``PrometheusMiddleware``) and add
@@ -31,8 +31,8 @@ from .request import Request
 from .response import JSONResponse, Response
 from .utils import call_callable
 
-ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "circuitbreakers", "status", "admin")
-NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "admin"})
+ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "circuitbreakers", "features", "status", "admin")
+NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "features", "admin"})
 LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
 _LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
 _SECRET_KEY = re.compile(r"(secret|passw|pwd|token|key|credential|auth|private|signature|cookie|session|dsn|salt)", re.I)
@@ -212,7 +212,21 @@ def _prometheus_process_lines(app: Any) -> list[str]:
         lines += [f"cheema_bulkhead_max_concurrent{{name=\"{_label(n)}\"}} {i['max_concurrent']}" for n, i in hinfos]
         lines += ["# HELP cheema_bulkhead_rejected_total Calls turned away because a bulkhead was full", "# TYPE cheema_bulkhead_rejected_total counter"]
         lines += [f"cheema_bulkhead_rejected_total{{name=\"{_label(n)}\"}} {i['calls']['rejected']}" for n, i in hinfos]
+    flags = getattr(app, "_features", None)
+    if flags is not None and flags.names():
+        lines += ["# HELP cheema_feature_enabled 1 when a feature flag is on for everyone, 0 when it is off or on for only a share of keys", "# TYPE cheema_feature_enabled gauge"]
+        lines += [f"cheema_feature_enabled{{name=\"{_label(n)}\"}} {1 if i['enabled'] and (i['rollout'] is None or i['rollout'] >= 100) else 0}" for n, i in flags.info().items()]
+        rollouts = [(n, i["rollout"]) for n, i in flags.info().items() if i["rollout"] is not None]
+        if rollouts:
+            lines += ["# HELP cheema_feature_rollout_percent Share of keys a feature flag is on for", "# TYPE cheema_feature_rollout_percent gauge"]
+            lines += [f"cheema_feature_rollout_percent{{name=\"{_label(n)}\"}} {r}" for n, r in rollouts]
     return lines
+
+
+def features_payload(app: Any) -> dict:
+    """What ``/actuator/features`` returns: every feature flag and where its value came from."""
+    flags = getattr(app, "_features", None)
+    return {"features": flags.info() if flags is not None else {}}
 
 
 def resilience_payload() -> dict:
@@ -325,6 +339,8 @@ class Actuator:
                 links["health-readiness"] = {"href": f"{base}/health/readiness"}
             if ep == "loggers":
                 links["loggers-name"] = {"href": f"{base}/loggers/{{name}}", "templated": True}
+            if ep == "features":
+                links["features-name"] = {"href": f"{base}/features/{{name}}", "templated": True}
         return {"_links": links}
 
     async def _run_checks(self) -> dict[str, dict[str, Any]]:
@@ -458,6 +474,9 @@ class Actuator:
             data["circuit_breakers"] = resilience["circuitBreakers"]
         if resilience["bulkheads"]:
             data["bulkheads"] = resilience["bulkheads"]
+        features = features_payload(self.app)["features"]
+        if features:
+            data["features"] = features
         return data
 
     def prometheus_text(self) -> bytes:
@@ -715,6 +734,43 @@ class Actuator:
                 return _json(resilience_payload())
 
             self._route("get", "/circuitbreakers", "circuitbreakers", "circuitbreakers", circuitbreakers)
+        if "features" in include:
+            async def features(req: Request):
+                return _json(features_payload(self.app))
+
+            async def feature_get(req: Request):
+                feature_name = unquote((req.path_params or {}).get("name", ""))
+                try:
+                    return _json(self.app.features.info(feature_name))
+                except KeyError:
+                    raise HTTPError(404, "Unknown feature", {"name": feature_name}) from None
+
+            async def feature_set(req: Request, body: Any):
+                feature_name = unquote((req.path_params or {}).get("name", ""))
+                if not isinstance(body, dict) or not ({"enabled", "rollout"} & set(body)):
+                    raise HTTPError(400, "Expected a JSON body like {\"enabled\": true} or {\"rollout\": 25}; {\"enabled\": null, \"rollout\": null} clears the change")
+                enabled = body.get("enabled", ...)
+                rollout = body.get("rollout", ...)
+                if enabled not in (..., None, True, False):
+                    raise HTTPError(400, "enabled must be true, false or null")
+                flags = self.app.features
+                try:
+                    if enabled is None and rollout in (..., None):
+                        flags.clear(feature_name)
+                    else:
+                        kwargs: dict[str, Any] = {}
+                        if enabled is not ...:
+                            kwargs["enabled"] = enabled
+                        if rollout is not ...:
+                            kwargs["rollout"] = rollout
+                        flags.set(feature_name, **kwargs)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPError(400, str(exc)) from None
+                return Response(204, list(_NO_STORE))
+
+            self._route("get", "/features", "features", "features", features)
+            self._route("get", "/features/{name}", "features", "features-name", feature_get)
+            self._route("post", "/features/{name}", "features", "features-set", feature_set, with_body=True)
         if "status" in include:
             async def status(req: Request):
                 return _json(await self.app._status_payload())

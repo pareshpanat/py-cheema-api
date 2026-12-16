@@ -1,7 +1,6 @@
 # Actuator: ops endpoints
 
-`app.add_actuator()` adds a set of ops endpoints under one path, in the manner of Spring Boot
-Actuator. It needs nothing beyond the standard library and reuses what the app already knows:
+`app.add_actuator()` adds a set of ops endpoints under one path. It needs nothing beyond the standard library and reuses what the app already knows:
 its databases, job queues, brokers, the status payload and `PrometheusMiddleware`.
 
 ```python
@@ -22,8 +21,8 @@ app.add_actuator(
 )
 ```
 
-With no arguments, `app.add_actuator()` serves `/actuator/health` only, much as Spring Boot
-exposes only `health` over HTTP by default.
+With no arguments, `app.add_actuator()` serves `/actuator/health` only, so nothing else is
+reachable until you ask for it.
 
 ## Endpoints
 
@@ -45,8 +44,11 @@ exposes only `health` over HTTP by default.
 | `GET /actuator/startup` | When startup began and ended, and how long each step took | no |
 | `GET /actuator/scheduledtasks` | Every scheduler and its jobs: trigger, next and last run, counts, last error (see [Scheduled jobs](scheduling.md)) | no |
 | `GET /actuator/circuitbreakers` | Every named circuit breaker and bulkhead: state, counts, last error (see [Retry, timeout and circuit breaker](resilience.md)) | no |
+| `GET /actuator/features` | Every feature flag: on or off, rollout share, and whether the default, config, an environment variable or a change at runtime set it (see [Feature flags](feature-flags.md)) | never |
+| `GET /actuator/features/{name}` | One flag | never |
+| `POST /actuator/features/{name}` | Change a flag while the app runs: `{"enabled": true}`, `{"rollout": 25}`, or both as `null` to undo the change; answers 204 | never |
 | `GET /actuator/status` | The same payload as `add_status_route()` | no |
-| `GET /actuator/admin` | A Spring Boot Admin-style dashboard page (see [Admin dashboard](#admin-dashboard)) | the page holds no data |
+| `GET /actuator/admin` | A dashboard page (see [Admin dashboard](#admin-dashboard)) | the page holds no data |
 | `GET /actuator/admin/data` | The dashboard's summary: app, health, process, HTTP, databases, job queues, brokers | never |
 
 `include="*"` turns every endpoint on. All answers carry `Cache-Control: no-store`, and none
@@ -59,7 +61,7 @@ appear in the OpenAPI document.
   to send it instead, and anything else lets the request through.
 - Endpoints not listed in `public` (default `("health", "info")`) need `auth`. Including one
   without `auth` raises `ValueError` at setup, so nothing sensitive is opened by mistake.
-- `loggers`, `env`, `threaddump` and `admin` can never be public.
+- `loggers`, `env`, `threaddump`, `features` and `admin` can never be public.
 - `show_details` controls health components: `"when_authorized"` (default), `"always"` or
   `"never"`. A caller that fails `auth` still gets the plain status, so load balancers can
   call `/actuator/health` without a token.
@@ -105,7 +107,7 @@ curl -X POST localhost:8000/actuator/loggers/cheema.access \
      -d '{"configuredLevel": "WARNING"}'
 ```
 
-Level names are Python's (`CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET`); Spring's
+Level names are Python's (`CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET`);
 `FATAL`, `WARN`, `TRACE`, `OFF` and `ALL` are accepted too. The change applies to the worker
 process that handled the request; with several workers, send it to each or set levels at startup.
 
@@ -139,13 +141,14 @@ app.add_actuator(
 )
 ```
 
-`/actuator/admin` is a small dashboard in the manner of Spring Boot Admin, built into the app
-and served from the standard library: one HTML page of about 19 KB with its own CSS and script,
+`/actuator/admin` is a small dashboard built into the app
+and served from the standard library: one HTML page of about 20 KB with its own CSS and script,
 no build step, no CDN and no extra packages. It has an overview (status, uptime, CPU, memory,
 threads, open files, requests, server errors and the busiest routes, with charts of the last 60
 refreshes) and a tab for each other endpoint you include: health components, metrics, loggers
 (with a level picker that changes them while the app runs), environment and config with
-secrets masked, routes, startup steps, scheduled jobs, circuit breakers and a thread dump.
+secrets masked, routes, startup steps, scheduled jobs, circuit breakers, feature flags (with On, Off and Undo
+buttons) and a thread dump.
 
 The page itself is a fixed shell with no data in it. Everything it shows comes from
 `/actuator/admin/data` and the other endpoints, which keep their `auth` check. The browser
@@ -193,18 +196,3 @@ and says how to add them.
 `app.startup_info` (and `/actuator/startup`) reports when startup began, when the app was ready,
 and the time spent in each step: state resources, `lifespan=`, startup handlers, mounted apps and
 job workers.
-
-## Compared with Spring Boot Actuator
-
-| Spring Boot | py-cheema-api |
-| --- | --- |
-| `management.endpoints.web.exposure.include` | `include=[...]` or `include="*"` |
-| `management.endpoint.health.show-details=when-authorized` | `show_details="when_authorized"` |
-| `management.server.port=8081` | `port=8081` |
-| Spring Security on actuator endpoints | `auth=` |
-| `HealthIndicator` beans | `health_checks={...}` |
-| `info.*` properties, `git.properties` | `info={...}` or a function |
-| `ApplicationAvailability` | `app.availability`, `app.set_availability()` |
-| `/actuator/scheduledtasks` | `include=[..., "scheduledtasks"]`, with jobs from `app.every()` and `app.cron()` |
-| `/actuator/circuitbreakers` (Resilience4j) | `include=[..., "circuitbreakers"]`, with every named `CircuitBreaker` and `Bulkhead` |
-| Spring Boot Admin UI | `include=[..., "admin"]`: a built-in dashboard for one app. For many apps or long-term graphs, use Prometheus and Grafana |

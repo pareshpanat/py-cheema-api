@@ -89,7 +89,7 @@ table by skipping. uvicorn *is* the intended production path here.
 | Retry, timeout, circuit breaker, bulkhead | 3rd-party (tenacity, pybreaker, etc.) | ✅ built-in | `@retry`, `@timeout`, `CircuitBreaker`, `@bulkhead`; open circuits and full bulkheads answer 503 with `Retry-After` |
 | Profiles and config files | 3rd-party (pydantic-settings) | ✅ built-in | `app.toml` + `app-<profile>.toml`, `.env`, `APP_*` overrides, typed settings checked at startup |
 | Admin dashboard page | 3rd-party | ✅ built-in | `include=[..., "admin"]` on the actuator; no extra packages, nothing runs while it's closed |
-| Actuator-style ops endpoints | 3rd-party | ✅ built-in | `app.add_actuator()`: health groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup, admin port |
+| Ops endpoints (health, metrics, log levels) | 3rd-party | ✅ built-in | `app.add_actuator()`: health groups, info, metrics, Prometheus, loggers, env, thread dump, mappings, startup, admin port |
 | `TestClient` (`json=`, path query strings) | ✅ | ✅ | Both accepted directly, matching FastAPI's `TestClient`/httpx usage |
 | `fastapi dev` / `fastapi run` | ✅ | ✅ | `cheema dev` / `cheema run`; stdlib file-polling reload, needs `[server]` extra for uvicorn |
 | Export the OpenAPI document from the command line | 3rd-party | ✅ | `cheema openapi main:app > openapi.json` |

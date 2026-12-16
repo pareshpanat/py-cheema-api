@@ -26,6 +26,11 @@ The package exports these symbols:
 - Events and broadcast: `EventBus`, `Event`, `Broadcast`, `BroadcastBackend`, `BroadcastMessage`, `MemoryBroadcast`, `RedisBroadcast`, `PostgresBroadcast`, `Subscriber`
 - Message brokers: `Broker`, `BrokerMessage`, `RabbitMQBroker`, `SQSBroker`, `SNSBroker`, `AzureServiceBusBroker`
 - CloudEvents: `CloudEvent`, `CloudEventResponse`, `read_cloud_event`
+- Config files and profiles: `load_config`, `Config`, `ConfigError`, `load_dotenv`
+- Scheduled jobs: `Scheduler`, `ScheduledJob`, `Every`, `Cron`, `SchedulerLock`, `MemoryLock`, `SQLiteLock`, `RedisLock`
+- Retry and circuit breaker: `retry`, `timeout`, `TimeLimitError`, `CircuitBreaker`, `CircuitOpenError`, `Bulkhead`, `BulkheadFullError`, `bulkhead`, `circuit_breakers`, `bulkheads`
+- Feature flags: `FeatureFlags`, `Feature`, `require_feature`
+- Commands: `CLICommand`
 
 ## Usage Quickstart
 
@@ -750,7 +755,7 @@ Guide: [Databases](databases.md).
 - Loggers: `cheema.db` (slow queries with `event="db.slow_query"`, failed pings); `cheema.events` gets `db.connected` at startup.
 
 ### Actuator
-- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator", admin_refresh=5.0, admin_health_ttl=10.0)`: Spring Boot Actuator-style endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `scheduledtasks`, `circuitbreakers`, `status`, `admin` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env`, `threaddump` and `admin` are never public. `admin` serves a dashboard page at `path/admin` that polls `path/admin/data` every `admin_refresh` seconds while open; the summary is shared for a second and health checks are cached for `admin_health_ttl` seconds. See [Actuator](actuator.md).
+- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator", admin_refresh=5.0, admin_health_ttl=10.0)`: ops endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `scheduledtasks`, `circuitbreakers`, `status`, `admin` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env`, `threaddump` and `admin` are never public. `admin` serves a dashboard page at `path/admin` that polls `path/admin/data` every `admin_refresh` seconds while open; the summary is shared for a second and health checks are cached for `admin_health_ttl` seconds. See [Actuator](actuator.md).
 - `app.availability` -> `{"liveness": "CORRECT" | "BROKEN", "readiness": "ACCEPTING_TRAFFIC" | "REFUSING_TRAFFIC"}`; `app.set_availability(*, liveness=None, readiness=None)`. Readiness turns to `REFUSING_TRAFFIC` when shutdown begins.
 - `app.startup_info` -> `{"started_at", "ready_at", "startup_seconds", "steps": [{"step", "seconds"}]}`.
 - `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
@@ -762,7 +767,19 @@ Guide: [Databases](databases.md).
 - `Cheema.from_config(config=None, *, section="cheema", **load_kwargs)`: builds the app from the `[cheema]` table (strict `CheemaSettings` fields) and keeps the config on `app.config`.
 - `app.add_config(config=None, **load_kwargs)`, `app.config`.
 - `app.add_settings(cls, prefix="", *, strict=False)`: registers a dataclass or pydantic model; every registered class is bound in the `settings` startup step. `app.get_settings(cls)` returns the bound object; `use_settings(cls)` is the matching dependency.
-- CLI: `cheema run|dev|worker|openapi ... --profile dev,eu` sets `CHEEMA_PROFILE`.
+- CLI: `cheema run|dev|worker|openapi|cmd ... --profile dev,eu` sets `CHEEMA_PROFILE`.
+
+### Feature flags
+- `app.features` -> `FeatureFlags` reading the `[features]` table of `app.config`; `app.use_features(flags)` replaces it.
+- `FeatureFlags(flags=None, *, config=None, section="features", env_prefix="FEATURE_", environ=None)`: `define(name, default=False, *, description="", rollout=None) -> Feature`, `enabled(name, key=None)` (also `is_enabled`), `set(name, enabled=..., *, rollout=...)`, `clear(name=None)`, `info(name=None)`, `names()`, `require(name, *, key=None, status=404)`. Order: runtime change, `FEATURE_<NAME>`, config, default. An unknown flag is off.
+- `require_feature(name, *, key=None, status=404, flags=None)`: a dependency that answers `status` while the flag is off; `key(request)` picks the rollout key.
+- `Feature(name, default, description, rollout)`.
+- Actuator: `include=[..., "features"]` adds `GET /features`, `GET|POST /features/{name}` (never public). Guide: `docs/feature-flags.md`.
+
+### Startup banner, hooks and commands
+- `Cheema(banner=None)`: `None` shows the built-in banner when `CHEEMA_BANNER` is on (set by `cheema run` / `cheema dev`, off with `--no-banner` or JSON logs), `False` never, `True` always, a string (text or a file path) or a function of the app. Placeholders: `${app.title}`, `${app.version}`, `${cheema.version}`, `${python.version}`, `${profiles}`, `${pid}`, `${startup.seconds}`.
+- `app.after_startup(fn=None, *, background=False)`: runs `fn` (optionally taking the app) after startup handlers, mounts, job workers, brokers and schedulers. Waited for by default, where an error fails startup; with `background=True` errors are logged as `app.after_startup_failed` and the task is cancelled at shutdown.
+- `app.command(name=None, *, help=None, startup=True)` and `app.commands`: commands for `cheema cmd [--app APP] [--app-dir DIR] [--factory] [--profile NAMES] [NAME [ARGS...]]`. Parameters without defaults are positional, others `--options` (`--x/--no-x` for `bool`, repeatable for `list[...]`), converted by annotation; `app` gets the app. An `int` result is the exit code; dicts and lists print as JSON. `CLICommand` holds one command. Guide: `docs/startup-and-commands.md`.
 
 ## 9. Testing Helpers
 
