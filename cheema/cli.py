@@ -165,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
     o.add_argument("--output", "-o", default=None, metavar="FILE", help="write to FILE instead of standard output")
     o.add_argument("--indent", type=int, default=2, help="JSON indent (default: 2; 0 for compact)")
-    w = sub.add_parser("worker", help="run the app's job queues and broker consumers (no HTTP server)", description="run the app's job queues and broker consumers (no HTTP server): starts the app, runs the workers of every queue added with app.add_job_queue() and the subscribers of every broker added with app.add_broker(), and stops cleanly on Ctrl+C or SIGTERM")
+    w = sub.add_parser("worker", help="run the app's job queues, broker consumers and scheduled jobs (no HTTP server)", description="run the app's job queues, broker consumers and scheduled jobs (no HTTP server): starts the app, runs the workers of every queue added with app.add_job_queue(), the subscribers of every broker added with app.add_broker() and the jobs of every scheduler added with app.add_scheduler(), and stops cleanly on Ctrl+C or SIGTERM")
     w.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
     w.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
     w.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
@@ -173,7 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--queue", action="append", default=None, metavar="NAME", help="only run this queue (repeatable; default: every queue)")
     w.add_argument("--concurrency", type=int, default=None, metavar="N", help="workers per queue (default: the queue's own workers setting)")
     w.add_argument("--broker", action="append", default=None, metavar="NAME", help="only consume this broker (repeatable; default: every broker added with app.add_broker())")
-    w.add_argument("--burst", action="store_true", help="run the jobs that are due now, then exit (brokers aren't consumed)")
+    w.add_argument("--scheduler", action="append", default=None, metavar="NAME", help="only run this scheduler (repeatable; default: every scheduler added with app.add_scheduler())")
+    w.add_argument("--burst", action="store_true", help="run the jobs that are due now, then exit (brokers aren't consumed and schedulers don't run)")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -243,8 +244,9 @@ def run_worker(args: argparse.Namespace, app_ref: str) -> int:
         return 1
     queues = dict(getattr(app, "job_queues", None) or {})
     brokers = dict(getattr(app, "brokers", None) or {})
-    if not queues and not brokers:
-        print(f"cheema: {app_ref} has no job queues or brokers; add one with app.add_job_queue(queue) or app.add_broker(broker)", file=sys.stderr)
+    schedulers = dict(getattr(app, "schedulers", None) or {})
+    if not queues and not brokers and not schedulers:
+        print(f"cheema: {app_ref} has no job queues, brokers or schedulers; add one with app.add_job_queue(queue), app.add_broker(broker) or app.add_scheduler()", file=sys.stderr)
         return 1
     names = list(dict.fromkeys(args.queue or queues))
     unknown = [n for n in names if n not in queues]
@@ -255,6 +257,11 @@ def run_worker(args: argparse.Namespace, app_ref: str) -> int:
     unknown = [n for n in broker_names if n not in brokers]
     if unknown:
         print(f"cheema: no broker named {', '.join(unknown)} (the app has: {', '.join(brokers) or 'none'})", file=sys.stderr)
+        return 1
+    scheduler_names = list(dict.fromkeys(args.scheduler or schedulers))
+    unknown = [n for n in scheduler_names if n not in schedulers]
+    if unknown:
+        print(f"cheema: no scheduler named {', '.join(unknown)} (the app has: {', '.join(schedulers) or 'none'})", file=sys.stderr)
         return 1
     if args.burst and not queues:
         print("cheema: --burst runs job queues, and this app has none", file=sys.stderr)
@@ -269,7 +276,9 @@ def run_worker(args: argparse.Namespace, app_ref: str) -> int:
             app._job_queue_workers[queue_name] = args.concurrency if args.concurrency is not None else True
     for broker_name in brokers:
         app._broker_consume[broker_name] = not args.burst and broker_name in broker_names
-    running = [f"job queue {n}" for n in names] + ([] if args.burst else [f"broker {n}" for n in broker_names])
+    for scheduler_name in schedulers:
+        app._scheduler_run[scheduler_name] = not args.burst and scheduler_name in scheduler_names
+    running = [f"job queue {n}" for n in names] + ([] if args.burst else [f"broker {n}" for n in broker_names] + [f"scheduler {n}" for n in scheduler_names])
     return asyncio.run(_worker_main(app, queues, names, burst=args.burst, running=running))
 
 

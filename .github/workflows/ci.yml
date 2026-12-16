@@ -42,7 +42,7 @@ jobs:
           python -m pip install -e ".[dev]"
       - name: Static typing gate
         run: |
-          mypy --follow-imports=skip --ignore-missing-imports cheema/config.py cheema/security.py cheema/request.py cheema/observability.py cheema/response.py cheema/logs.py cheema/cache.py cheema/databases/ cheema/events/ cheema/jobs.py cheema/jobstore.py cheema/brokers/ cheema/data.py cheema/mounts.py cheema/actuator.py cheema/_admin_page.py cheema/appconfig.py
+          mypy --follow-imports=skip --ignore-missing-imports cheema/config.py cheema/security.py cheema/request.py cheema/observability.py cheema/response.py cheema/logs.py cheema/cache.py cheema/databases/ cheema/events/ cheema/jobs.py cheema/jobstore.py cheema/brokers/ cheema/data.py cheema/mounts.py cheema/actuator.py cheema/_admin_page.py cheema/scheduler.py cheema/appconfig.py
 
   coverage-gate:
     runs-on: ubuntu-latest

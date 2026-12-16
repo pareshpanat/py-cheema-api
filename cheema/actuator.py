@@ -31,7 +31,7 @@ from .request import Request
 from .response import JSONResponse, Response
 from .utils import call_callable
 
-ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "status", "admin")
+ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "status", "admin")
 NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "admin"})
 LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
 _LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
@@ -184,7 +184,19 @@ def _prometheus_process_lines(app: Any) -> list[str]:
             "# TYPE process_open_fds gauge",
             f"process_open_fds {data['open_fds']}",
         ]
+    jobs = [(name, job) for name, s in getattr(app, "_schedulers", {}).items() for job in s.jobs.values()]
+    if jobs:
+        lines += ["# HELP cheema_scheduled_runs_total Scheduled job runs in this process", "# TYPE cheema_scheduled_runs_total counter"]
+        lines += [f"cheema_scheduled_runs_total{{scheduler=\"{_label(n)}\",job=\"{_label(j.name)}\"}} {j.runs}" for n, j in jobs]
+        lines += ["# HELP cheema_scheduled_failures_total Scheduled job runs that failed or timed out", "# TYPE cheema_scheduled_failures_total counter"]
+        lines += [f"cheema_scheduled_failures_total{{scheduler=\"{_label(n)}\",job=\"{_label(j.name)}\"}} {j.failures}" for n, j in jobs]
+        lines += ["# HELP cheema_scheduled_skipped_total Scheduled runs skipped because the last run was still going or started too late", "# TYPE cheema_scheduled_skipped_total counter"]
+        lines += [f"cheema_scheduled_skipped_total{{scheduler=\"{_label(n)}\",job=\"{_label(j.name)}\"}} {j.skipped}" for n, j in jobs]
     return lines
+
+
+def _label(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
 
 
 class Actuator:
@@ -409,6 +421,8 @@ class Actuator:
             data["job_queues"] = {n: await q.stats() for n, q in self.app._job_queues.items()}
         if self.app._brokers:
             data["brokers"] = {n: b.info() for n, b in self.app._brokers.items()}
+        if self.app._schedulers:
+            data["schedulers"] = {n: s.info() for n, s in self.app._schedulers.items()}
         return data
 
     def prometheus_text(self) -> bytes:
@@ -656,6 +670,11 @@ class Actuator:
                 return _json(self.app.startup_info)
 
             self._route("get", "/startup", "startup", "startup", startup)
+        if "scheduledtasks" in include:
+            async def scheduledtasks(req: Request):
+                return _json({"schedulers": {name: s.info() for name, s in self.app._schedulers.items()}})
+
+            self._route("get", "/scheduledtasks", "scheduledtasks", "scheduledtasks", scheduledtasks)
         if "status" in include:
             async def status(req: Request):
                 return _json(await self.app._status_payload())

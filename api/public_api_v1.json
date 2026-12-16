@@ -160,5 +160,14 @@
   "load_config",
   "load_dotenv",
   "use_settings",
-  "use_database"
+  "use_database",
+  "Cron",
+  "CronExpression",
+  "Every",
+  "MemoryLock",
+  "RedisLock",
+  "ScheduledJob",
+  "Scheduler",
+  "SchedulerLock",
+  "SQLiteLock"
 ]

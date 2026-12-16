@@ -13,6 +13,7 @@
 - [Events across workers](events.md)
 - [Actuator ops endpoints](actuator.md)
 - [Profiles and config files](configuration.md)
+- [Scheduled jobs](scheduling.md)
 - [Data and dashboards](data-and-dashboards.md)
 - [Deployment](deployment.md)
 - [Why py-cheema-api](why-py-cheema-api.md)

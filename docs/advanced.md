@@ -57,6 +57,7 @@
 - App events with `@app.on()` and `app.emit()`
 - `Broadcast` channels on Redis or Postgres, relayed to WebSockets or streamed as SSE
 - Durable `JobQueue` on SQLite or Redis, with leases, a dead-letter list and `cheema worker`
+- Scheduled jobs on intervals and cron lines, once across workers (see [Scheduled jobs](scheduling.md))
 - RabbitMQ, SQS, SNS and Azure Service Bus brokers, CloudEvents, and a FastStream recipe for Kafka and NATS
 - Details: [Events across workers](events.md)
 
