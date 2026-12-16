@@ -155,5 +155,10 @@
   "iter_rows",
   "login_required",
   "mount_streamlit",
+  "Config",
+  "ConfigError",
+  "load_config",
+  "load_dotenv",
+  "use_settings",
   "use_database"
 ]

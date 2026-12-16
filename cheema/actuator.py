@@ -431,17 +431,25 @@ class Actuator:
 
     def env_payload(self) -> dict[str, Any]:
         environ = {k: mask_value(k, v, extra=self.env_mask) for k, v in sorted(os.environ.items())}
-        settings = getattr(self.app, "settings", None)
-        data: dict[str, Any] = {
-            "activeProfiles": [p for p in re.split(r"[,\s]+", os.environ.get("CHEEMA_PROFILE", "")) if p],
-            "environment": environ,
-        }
-        if settings is not None:
-            to_dict = getattr(settings, "as_dict", None)
-            raw = to_dict() if callable(to_dict) else {}
-            if isinstance(raw, dict):
-                data["settings"] = {k: (mask_value(k, str(v), extra=self.env_mask) if isinstance(v, str) else v) for k, v in raw.items()}
+        config = getattr(self.app, "config", None)
+        profiles = list(getattr(config, "profiles", ()) or ()) or [p for p in re.split(r"[,\s]+", os.environ.get("CHEEMA_PROFILE", "")) if p]
+        data: dict[str, Any] = {"activeProfiles": profiles, "environment": environ}
+        if config is not None:
+            sources = getattr(config, "sources", {}) or {}
+            data["configFiles"] = list(getattr(config, "files", ()) or ())
+            data["config"] = {
+                key: {"value": self._mask_config(key, value), "source": sources.get(key)}
+                for key, value in sorted(config.flat().items())
+            }
         return data
+
+    def _mask_config(self, key: str, value: Any) -> Any:
+        if isinstance(value, str):
+            return mask_value(key, value, extra=self.env_mask)
+        lowered = key.lower()
+        if value is not None and (_SECRET_KEY.search(key) or any(w.lower() in lowered for w in self.env_mask)):
+            return MASK
+        return value
 
     def mappings_payload(self) -> dict[str, Any]:
         routes = []

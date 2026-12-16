@@ -77,6 +77,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 ### Production and operations
 - Reliability defaults: request timeout, max body size, max concurrency
 - Runtime settings model (`CheemaSettings`) + `Cheema.from_env()` for env-driven deploy config
+- Spring Boot-style config: `app.toml` + `app-<profile>.toml`, `.env` files, `APP_*` overrides, `${...}` placeholders and typed settings checked at startup (`Cheema.from_config()`, `app.add_settings()`, `use_settings()`)
 - Graceful shutdown request draining (`shutdown_drain_timeout`)
 - Built-in ops status endpoint via `app.add_status_route()` (route table, middleware stack, uptime, inflight requests, optional auth gate and custom `extra` payload)
 - Spring Boot Actuator-style ops endpoints with `app.add_actuator()`: health with liveness and readiness, info, metrics, Prometheus, log levels changed at runtime, env with secrets masked, thread dump, route list and startup timing, behind one `auth` gate and optionally on a separate admin port
@@ -310,6 +311,7 @@ Open:
 - Databases: `docs/databases.md`
 - Events across workers: `docs/events.md`
 - Actuator ops endpoints: `docs/actuator.md`
+- Profiles and config files: `docs/configuration.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`

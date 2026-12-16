@@ -306,7 +306,7 @@ def test_threaddump_mappings_startup_status(tmp_path):
         assert maps["mounts"] == [{"prefix": "/sub", "app": "Cheema"}]
         assert maps["static"][0]["prefix"] == "/static"
         startup = c.get("/actuator/startup", headers=ADMIN).json()
-        assert [s["step"] for s in startup["steps"]] == ["state_resources", "lifespan", "startup_handlers", "mounts", "job_workers"]
+        assert [s["step"] for s in startup["steps"]] == ["settings", "state_resources", "lifespan", "startup_handlers", "mounts", "job_workers"]
         assert startup["startup_seconds"] >= 0 and startup["ready_at"] >= startup["started_at"]
         status = c.get("/actuator/status", headers=ADMIN).json()
         assert status["route_count"] >= 1

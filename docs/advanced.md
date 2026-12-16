@@ -67,6 +67,12 @@
 - `app.availability` and `app.set_availability()` for probes; readiness drops when shutdown begins
 - Details: [Actuator](actuator.md)
 
+## Profiles and config files
+- `app.toml` plus `app-<profile>.toml`, picked with `CHEEMA_PROFILE` or `cheema run --profile dev`
+- `.env` and `.env.<profile>` files, `APP_DATABASE__POOL__SIZE`-style overrides and `${...}` placeholders
+- `app.add_settings(DatabaseSettings, "database")` binds a dataclass or pydantic model and stops startup on a bad value
+- Details: [Configuration](configuration.md)
+
 ## Data and dashboards
 - `CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` stream rows; `table_response()` lets `?format=` or `Accept` choose
 - Handlers can return pandas, polars, pyarrow, DuckDB or DB-API cursor results as they are
