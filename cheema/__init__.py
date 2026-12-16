@@ -153,6 +153,17 @@ from .response import (
     register_json_encoder,
     with_cache_headers,
 )
+from .scheduler import (
+    Cron,
+    CronExpression,
+    Every,
+    MemoryLock,
+    RedisLock,
+    ScheduledJob,
+    Scheduler,
+    SchedulerLock,
+    SQLiteLock,
+)
 from .security import (
     JWKSCache,
     api_key_auth,
@@ -266,6 +277,15 @@ __all__ = [
     "CeleryQueueAdapter",
     "RQQueueAdapter",
     "RedisQueueAdapter",
+    "Cron",
+    "CronExpression",
+    "Every",
+    "MemoryLock",
+    "RedisLock",
+    "ScheduledJob",
+    "Scheduler",
+    "SchedulerLock",
+    "SQLiteLock",
     "JobQueue",
     "JobStore",
     "MemoryJobStore",

@@ -750,7 +750,7 @@ Guide: [Databases](databases.md).
 - Loggers: `cheema.db` (slow queries with `event="db.slow_query"`, failed pings); `cheema.events` gets `db.connected` at startup.
 
 ### Actuator
-- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator", admin_refresh=5.0, admin_health_ttl=10.0)`: Spring Boot Actuator-style endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `status`, `admin` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env`, `threaddump` and `admin` are never public. `admin` serves a dashboard page at `path/admin` that polls `path/admin/data` every `admin_refresh` seconds while open; the summary is shared for a second and health checks are cached for `admin_health_ttl` seconds. See [Actuator](actuator.md).
+- `app.add_actuator(path="/actuator", *, include=("health",), auth=None, public=("health", "info"), show_details="when_authorized", info=None, health_checks=None, health_timeout=2.0, disk_space_path=".", disk_space_threshold=10485760, env_mask=(), port=None, host="127.0.0.1", name="actuator", admin_refresh=5.0, admin_health_ttl=10.0)`: Spring Boot Actuator-style endpoints; returns the `Actuator` (`actuator.port` is the bound admin port). `include` takes `health`, `info`, `metrics`, `prometheus`, `loggers`, `env`, `threaddump`, `mappings`, `startup`, `scheduledtasks`, `status`, `admin` or `"*"`. Endpoints outside `public` need `auth`; `loggers`, `env`, `threaddump` and `admin` are never public. `admin` serves a dashboard page at `path/admin` that polls `path/admin/data` every `admin_refresh` seconds while open; the summary is shared for a second and health checks are cached for `admin_health_ttl` seconds. See [Actuator](actuator.md).
 - `app.availability` -> `{"liveness": "CORRECT" | "BROKEN", "readiness": "ACCEPTING_TRAFFIC" | "REFUSING_TRAFFIC"}`; `app.set_availability(*, liveness=None, readiness=None)`. Readiness turns to `REFUSING_TRAFFIC` when shutdown begins.
 - `app.startup_info` -> `{"started_at", "ready_at", "startup_seconds", "steps": [{"step", "seconds"}]}`.
 - `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
@@ -846,7 +846,17 @@ Guide: [Events across workers](events.md#durable-jobs).
 - Enqueue: `await enqueue(name, payload=None, *, delay_seconds=None, run_at=None, retry=None, idempotency_key=None)` returns the job ID
 - Inspection: `get_job(id)`, `jobs(status="queued", limit=100)`, `failed_jobs(limit=100)`, `counts()`, `stats()`; `replay(job_id)` queues a failed job again
 - Running: `start(workers=None)`, `stop()`, `run_once()`, `run_until_empty(timeout=None)`
-- App: `app.add_job_queue(queue, *, workers=True)`, `app.job_queues`; `cheema worker app:app [--queue NAME] [--broker NAME] [--concurrency N] [--burst]`
+- App: `app.add_job_queue(queue, *, workers=True)`, `app.job_queues`; `cheema worker app:app [--queue NAME] [--broker NAME] [--scheduler NAME] [--concurrency N] [--burst]`
+
+### Scheduled jobs
+
+Guide: [Scheduled jobs](scheduling.md).
+
+- App: `@app.every(seconds=None, *, minutes=None, hours=None, days=None, offset=0, name=None, timeout=None, overlap=False, jitter=0, run_on_start=False)`, `@app.cron(expression, *, timezone=None, name=None, timeout=None, overlap=False, jitter=0, run_on_start=False)`; `app.add_scheduler(scheduler=None, *, run=True)` returns the scheduler, `app.schedulers`
+- `Scheduler(*, lock=None, name="scheduler", misfire_grace=60.0, shutdown_timeout=30.0)`: `every(...)` and `cron(...)` decorators, `add(fn, trigger, *, name=None, timeout=None, overlap=False, jitter=0, run_on_start=False)`, `remove(name)`, `pause(name)`, `resume(name)`, `await run_now(name)`, `jobs`, `running`, `info()`, `start()`, `stop(timeout=None)`, `connect()`, `close()`
+- Triggers: `Every(seconds, *, offset=0)`, `Cron(expression, *, timezone=None)`; `CronExpression(expression, timezone=None).next_after(datetime)`
+- Locks: `MemoryLock()`, `SQLiteLock(path="cheema-scheduler.db", *, table="cheema_scheduler_locks")`, `RedisLock(url=None, *, client=None, database=None, prefix="cheema:scheduler")`; your own lock implements `SchedulerLock`: `acquire(key, owner, ttl) -> bool`, `release(key, owner)`
+- `ScheduledJob.info()`: `name`, `target`, `trigger`, `paused`, `running`, `next_run`, `last_run`, `last_duration_seconds`, `last_status`, `last_error`, `runs`, `failures`, `skipped`
 
 ## 10a. Events, Broadcast, Brokers and CloudEvents
 

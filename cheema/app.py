@@ -296,6 +296,8 @@ class Cheema:
         self._job_queue_workers: dict[str, Any] = {}
         self._brokers: dict[str, Any] = {}
         self._broker_consume: dict[str, bool] = {}
+        self._schedulers: dict[str, Any] = {}
+        self._scheduler_run: dict[str, bool] = {}
         self._state_resource_values: list[tuple[StateResourceDef, Any]] = []
         self._problem_details = bool(problem_details)
         self._route_name_index: Optional[dict[str, Route]] = None
@@ -1030,6 +1032,8 @@ class Cheema:
             payload["job_queues"] = {name: await q.stats() for name, q in self._job_queues.items()}
         if self._brokers:
             payload["brokers"] = {name: b.info() for name, b in self._brokers.items()}
+        if self._schedulers:
+            payload["schedulers"] = {name: s.info() for name, s in self._schedulers.items()}
         if extra is not None:
             extra_value = extra()
             if inspect.isawaitable(extra_value):
@@ -1151,7 +1155,7 @@ class Cheema:
         """Ops endpoints under ``path``, in the manner of Spring Boot Actuator.
 
         ``include`` picks the endpoints (``"*"`` for all): ``health``, ``info``, ``metrics``,
-        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup``,
+        ``prometheus``, ``loggers``, ``env``, ``threaddump``, ``mappings``, ``startup``, ``scheduledtasks``,
         ``status`` and ``admin`` (a Spring Boot Admin-style dashboard page at ``path/admin``
         that refreshes every ``admin_refresh`` seconds while open and caches health checks
         for ``admin_health_ttl`` seconds). Only ``health`` is on by default. Endpoints outside ``public`` need
@@ -1325,6 +1329,54 @@ class Cheema:
     def brokers(self) -> dict[str, Any]:
         return dict(self._brokers)
 
+    def add_scheduler(self, scheduler: Any = None, *, run: bool = True):
+        """Add a ``Scheduler`` (a new one when you pass none) and return it. Its lock connects at
+        startup, its jobs start once the app has started, and they stop before shutdown.
+
+        ``run=False`` only registers it, for API processes when ``cheema worker`` runs the jobs.
+        ``app.every()`` and ``app.cron()`` add jobs to the first scheduler added.
+        """
+        if scheduler is None:
+            from .scheduler import Scheduler
+
+            scheduler = Scheduler()
+        name = str(getattr(scheduler, "name", None) or "scheduler")
+        if name in self._schedulers and self._schedulers[name] is not scheduler:
+            raise ValueError(f"a scheduler named {name!r} is already added; give the new one another name")
+        if name in self._schedulers:
+            self._scheduler_run[name] = bool(run)
+            return scheduler
+        self._schedulers[name] = scheduler
+        self._scheduler_run[name] = bool(run)
+
+        async def _open(_app):
+            await scheduler.connect()
+            return scheduler
+
+        async def _close(s, _app):
+            await s.close()
+
+        self.add_state_resource(f"scheduler:{name}", _open, cleanup=_close)
+        return scheduler
+
+    @property
+    def schedulers(self) -> dict[str, Any]:
+        return dict(self._schedulers)
+
+    def _default_scheduler(self) -> Any:
+        if self._schedulers:
+            return next(iter(self._schedulers.values()))
+        return self.add_scheduler()
+
+    def every(self, seconds: Optional[float] = None, **options: Any):
+        """Decorator: run a function every interval on the app's scheduler. Takes the options of
+        ``Scheduler.every``: ``minutes=``, ``hours=``, ``days=``, ``timeout=``, ``jitter=`` and more."""
+        return self._default_scheduler().every(seconds, **options)
+
+    def cron(self, expression: str, **options: Any):
+        """Decorator: run a function on a cron line on the app's scheduler (``timezone=`` defaults to UTC)."""
+        return self._default_scheduler().cron(expression, **options)
+
     async def _start_job_workers(self) -> None:
         for name, queue in self._job_queues.items():
             count = self._job_worker_count(name, queue)
@@ -1333,9 +1385,17 @@ class Cheema:
         for name, broker in self._brokers.items():
             if self._broker_consume.get(name, True):
                 await broker.start()
+        for name, scheduler in self._schedulers.items():
+            if self._scheduler_run.get(name, True):
+                await scheduler.start()
 
     async def _stop_job_workers(self) -> None:
         first: Exception | None = None
+        for scheduler in self._schedulers.values():
+            try:
+                await scheduler.stop()
+            except Exception as exc:
+                first = first or exc
         for broker in self._brokers.values():
             try:
                 await broker.stop()

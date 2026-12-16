@@ -607,7 +607,7 @@ def test_worker_command_burst_and_errors(tmp_path, capsys):
     assert "ran 2 job(s)" in capsys.readouterr().err
     assert sys.modules["workapp"].done == ["a", "b"]
     assert cli.main(["worker", "empty:app", "--app-dir", str(tmp_path)]) == 1
-    assert "no job queues or brokers" in capsys.readouterr().err
+    assert "no job queues, brokers or schedulers" in capsys.readouterr().err
     assert cli.main(["worker", "workapp:app", "--app-dir", str(tmp_path), "--queue", "nope"]) == 1
     assert cli.main(["worker", "workapp:app", "--app-dir", str(tmp_path), "--broker", "nope"]) == 1
     assert cli.main(["worker", "workapp:app", "--app-dir", str(tmp_path), "--concurrency", "0"]) == 1

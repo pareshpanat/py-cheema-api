@@ -93,6 +93,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Background job primitives: `InMemoryJobQueue` with retries, delay/schedule, and idempotency keys
 - Durable `JobQueue` with `SQLiteJobStore` or `RedisJobStore`: leases, retries, a dead-letter list with replay, and `cheema worker` to run workers in their own process
 - Queue adapters: `CeleryQueueAdapter`, `RQQueueAdapter`, `RedisQueueAdapter`
+- Scheduled jobs: `@app.every(minutes=5)` and `@app.cron("0 2 * * *", timezone=...)`, run once across workers with a SQLite or Redis lock
 
 ### Events and messaging
 - App events: `@app.on("user.*")` listeners and `await app.emit(...)`
@@ -313,6 +314,7 @@ Open:
 - Events across workers: `docs/events.md`
 - Actuator ops endpoints: `docs/actuator.md`
 - Profiles and config files: `docs/configuration.md`
+- Scheduled jobs: `docs/scheduling.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
