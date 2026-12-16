@@ -287,27 +287,40 @@ def test_sqlite_lock_expiry_and_release(tmp_path):
 
 
 def test_four_workers_share_a_sqlite_lock_and_run_each_slot_once(tmp_path):
+    taken = []
+
+    class RecordingLock(SQLiteLock):
+        async def acquire(self, key, owner, ttl):
+            ok = await super().acquire(key, owner, ttl)
+            if ok and key.startswith("slot:"):
+                taken.append(key)
+            return ok
+
     async def main():
         hits = []
         schedulers = []
         for worker in range(4):
-            s = Scheduler(lock=SQLiteLock(tmp_path / "s.db"))
+            s = Scheduler(lock=RecordingLock(tmp_path / "s.db"))
 
             async def tick(worker=worker):
                 hits.append(worker)
 
             s.add(tick, Every(0.1), name="tick")
             schedulers.append(s)
+        began = time.time()
         for s in schedulers:
             await s.start()
         await asyncio.sleep(0.55)
         for s in schedulers:
             await s.close()
-        return hits, schedulers
+        return hits, schedulers, time.time() - began
 
-    hits, schedulers = asyncio.run(main())
-    assert 4 <= len(hits) <= 7
+    hits, schedulers, window = asyncio.run(main())
+    # Each slot is taken by exactly one worker, and each taken slot runs once.
+    assert len(taken) == len(set(taken)) == len(hits)
     assert sum(s.jobs["tick"].runs for s in schedulers) == len(hits)
+    # How many slots fall in the window depends on how fast the machine is, not on the workers.
+    assert 4 <= len(hits) <= int(window / 0.1) + 1
 
 
 def test_four_workers_run_on_start_once(tmp_path):
