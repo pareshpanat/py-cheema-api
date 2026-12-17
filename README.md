@@ -342,6 +342,34 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 - Compatibility policy: `API_COMPATIBILITY.md`
 - Current status: v1.1.1
 
+## Known issues
+These affect v1.1.1 and earlier. Each has a workaround you can use now.
+
+- **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
+
+  ```python
+  from cheema import Depends, HTTPError, WebSocket, status, websocket_jwt_auth
+
+  jwt_auth = websocket_jwt_auth(SECRET)
+
+  async def claims_or_none(socket: WebSocket):
+      try:
+          return await jwt_auth(socket)
+      except HTTPError:
+          return None
+
+  @app.websocket("/live")
+  async def live(socket: WebSocket, claims=Depends(claims_or_none)):
+      if claims is None:
+          await socket.close(status.WS_1008_POLICY_VIOLATION)
+          return
+      await socket.accept()
+  ```
+
+  For `websocket_token_auth`, pass `auto_error=False` and close with 1008 when the token is `None`.
+
+- **A client-closed WebSocket is recorded as 1011** ([#27](https://github.com/pareshpanat/py-cheema-api/issues/27)). `StructuredLoggingMiddleware`, `MetricsMiddleware` and `TracingMiddleware` report close code 1011 for a WebSocket that the client closed normally, so logs, metrics and traces show it as a server error. The access log from `log_format` only covers HTTP and is not affected. Workaround: when reading these records, treat a WebSocket 1011 with no error attached as a normal disconnect.
+
 ## Install
 
 ### From PyPI
