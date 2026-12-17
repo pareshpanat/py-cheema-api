@@ -39,7 +39,7 @@ def orders_ndjson():
 - `columns=[...]` sets the CSV header and the column order. Without it the header comes from the first dict row, and tuple rows go out with no header. For NDJSON and JSON, `columns` turns tuple rows into objects.
 - CSV cells: `None` is empty, `True`/`False` are `true`/`false`, dates and times are ISO 8601, enums give their value, and lists or dicts are written as JSON. `header=False` and `delimiter=";"` are there when you need them.
 - `filename=` adds a `Content-Disposition: attachment` header so browsers save the file.
-- `escape_formulas=True` puts a `'` before text cells that start with `=`, `+`, `-`, `@`, a tab or a carriage return, so Excel and Google Sheets show them as text instead of running them as formulas. Turn it on when the file holds text that users typed, such as names or comments.
+- Text cells that start with `=`, `+`, `-`, `@`, a tab or a carriage return get a `'` in front, so Excel and Google Sheets show them as text instead of running them as formulas. This is on by default. `escape_formulas=False` turns it off, for files no spreadsheet opens whose cells must stay exactly as they are; `table_response()` takes the same setting.
 - `batch_size=` (default 1,000) sets how many rows go out per chunk.
 
 ## Letting the client choose

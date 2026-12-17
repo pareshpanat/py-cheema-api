@@ -225,8 +225,26 @@ class APIRouter:
             self.route(method, path, **kwargs)(endpoint)
         return endpoint
 
+# The docs pages load these exact files from the CDN. The integrity hashes make the browser
+# refuse a file that differs from the published package, so a changed or hijacked CDN file
+# can't run script on the docs page. Update the version and hash together.
+DEFAULT_SWAGGER_JS_URL = "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"
+DEFAULT_SWAGGER_CSS_URL = "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"
+DEFAULT_REDOC_JS_URL = "https://unpkg.com/redoc@2.5.4/bundles/redoc.standalone.js"
+_DOCS_ASSET_INTEGRITY = {
+    DEFAULT_SWAGGER_JS_URL: "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+",
+    DEFAULT_SWAGGER_CSS_URL: "sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc",
+    DEFAULT_REDOC_JS_URL: "sha384-w447zOpYfw/1Tv/5AK9NfHTlQIqE3RVR6KY62jCyy9zNDgO64cMwGGP1Fj0zJVf5",
+}
+
+
+def _sri_attrs(url: str) -> str:
+    digest = _DOCS_ASSET_INTEGRITY.get(url)
+    return f' integrity="{digest}" crossorigin="anonymous"' if digest else ""
+
+
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js", swagger_css_url: str = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css", redoc_js_url: str = "https://unpkg.com/redoc@2/bundles/redoc.standalone.js", docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -387,9 +405,9 @@ class Cheema:
                 await self._authorize_docs(req)
                 spec_url = self._openapi_url or "/openapi.json"
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{self._title} - Docs</title>
-<link rel="stylesheet" href="{self._swagger_css_url}"/></head>
+<link rel="stylesheet" href="{self._swagger_css_url}"{_sri_attrs(self._swagger_css_url)}/></head>
 <body><div id="swagger-ui"></div>
-<script src="{self._swagger_js_url}"></script>
+<script src="{self._swagger_js_url}"{_sri_attrs(self._swagger_js_url)}></script>
 <script>window.onload=()=>{{SwaggerUIBundle({{url:"{spec_url}",dom_id:"#swagger-ui"}});}};</script>
 </body></html>'''
                 return HTMLResponse(html)
@@ -400,7 +418,7 @@ class Cheema:
                 await self._authorize_docs(req)
                 spec_url = self._openapi_url or "/openapi.json"
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{self._title} - ReDoc</title></head>
-<body><redoc spec-url="{spec_url}"></redoc><script src="{self._redoc_js_url}"></script></body></html>'''
+<body><redoc spec-url="{spec_url}"></redoc><script src="{self._redoc_js_url}"{_sri_attrs(self._redoc_js_url)}></script></body></html>'''
                 return HTMLResponse(html)
 
     async def _authorize_docs(self, req: Request):

@@ -85,9 +85,9 @@ Cheema(
     openapi_url="/openapi.json",
     docs_url="/docs",
     redoc_url="/redoc",
-    swagger_js_url="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js",
-    swagger_css_url="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css",
-    redoc_js_url="https://unpkg.com/redoc@2/bundles/redoc.standalone.js",
+    swagger_js_url="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+    swagger_css_url="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
+    redoc_js_url="https://unpkg.com/redoc@2.5.4/bundles/redoc.standalone.js",
     docs_auth=None,
     operation_id_strategy="function",
     operation_id_generator=None,
@@ -433,10 +433,10 @@ Property:
 
 Guide: [Data and dashboards](data-and-dashboards.md).
 
-- `CSVResponse(rows, *, columns=None, header=True, delimiter=",", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None, escape_formulas=False)`
+- `CSVResponse(rows, *, columns=None, header=True, delimiter=",", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None, escape_formulas=True)`: text cells that a spreadsheet would run as a formula get a `'` in front; `escape_formulas=False` turns that off
 - `NDJSONResponse(rows, *, columns=None, filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
 - `JSONArrayResponse(rows, *, columns=None, filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`
-- `table_response(request, data, *, columns=None, format=None, formats=("json", "csv", "ndjson"), default="json", query_param="format", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None)`: picks the format from `format`, then `?format=`, then `Accept`; 400 for an unknown `?format=`, 406 when `Accept` allows none
+- `table_response(request, data, *, columns=None, format=None, formats=("json", "csv", "ndjson"), default="json", query_param="format", filename=None, status=200, headers=None, encoders=None, batch_size=1000, background=None, escape_formulas=True)`: picks the format from `format`, then `?format=`, then `Accept`; 400 for an unknown `?format=`, 406 when `Accept` allows none
 - `rows` and `data` can be a list, a generator, an async generator or a table: pandas or polars `DataFrame`, pyarrow `Table` or `RecordBatchReader`, DuckDB relation, DB-API or async cursor
 - A handler that returns a table gets a streamed JSON array, or CSV or NDJSON when `Accept` asks for it
 - `is_table(value)`, `iter_rows(data, *, batch_size=1000)` (async iterator); `cheema.data` also has `table_kind()`, `table_columns()` and `pick_format()`
@@ -649,13 +649,13 @@ class UserIn(Model):
 
 - `api_key_auth(header_name="x-api-key", scheme_name="ApiKeyAuth", auto_error=True)`
 - `bearer_auth(scheme_name="BearerAuth", bearer_format=None, auto_error=True)`
-- `jwt_auth(secret=None, scheme_name="JWTAuth", issuer=None, audience=None, leeway=0, auto_error=True, algorithms=None, public_key=None, jwks_url=None, jwks_cache=None)`
+- `jwt_auth(secret=None, scheme_name="JWTAuth", issuer=None, audience=None, leeway=0, auto_error=True, algorithms=None, public_key=None, jwks_url=None, jwks_cache=None, require_exp=True)`: tokens with no `exp` claim get a 401 unless `require_exp=False`
 
 ### OAuth2 builders
 
-- `oauth2_bearer(token_url, scheme_name="OAuth2", scopes=None, secret=None, public_key=None, jwks_url=None, algorithms=None, issuer=None, audience=None, leeway=0, auto_error=True)`
-- `oauth2_authorization_code(authorization_url, token_url, refresh_url=None, scheme_name="OAuth2AuthorizationCode", scopes=None, secret=None, public_key=None, jwks_url=None, algorithms=None, issuer=None, audience=None, leeway=0, auto_error=True)`
-- `oauth2_client_credentials(token_url, refresh_url=None, scheme_name="OAuth2ClientCredentials", scopes=None, secret=None, public_key=None, jwks_url=None, algorithms=None, issuer=None, audience=None, leeway=0, auto_error=True)`
+- `oauth2_bearer(token_url, scheme_name="OAuth2", scopes=None, secret=None, public_key=None, jwks_url=None, algorithms=None, issuer=None, audience=None, leeway=0, auto_error=True, require_exp=True)`
+- `oauth2_authorization_code(authorization_url, token_url, refresh_url=None, scheme_name="OAuth2AuthorizationCode", scopes=None, secret=None, public_key=None, jwks_url=None, algorithms=None, issuer=None, audience=None, leeway=0, auto_error=True, require_exp=True)`
+- `oauth2_client_credentials(token_url, refresh_url=None, scheme_name="OAuth2ClientCredentials", scopes=None, secret=None, public_key=None, jwks_url=None, algorithms=None, issuer=None, audience=None, leeway=0, auto_error=True, require_exp=True)`
 
 ### CSRF helpers
 
@@ -665,7 +665,7 @@ class UserIn(Model):
 ### WebSocket auth
 
 - `websocket_token_auth(query_param="token", scheme_name="WebSocketTokenAuth", auto_error=True)`
-- `websocket_jwt_auth(secret=None, query_param="token", scheme_name="WebSocketJWTAuth", issuer=None, audience=None, leeway=0, auto_error=True, algorithms=None, public_key=None, jwks_url=None)`
+- `websocket_jwt_auth(secret=None, query_param="token", scheme_name="WebSocketJWTAuth", issuer=None, audience=None, leeway=0, auto_error=True, algorithms=None, public_key=None, jwks_url=None, require_exp=True)`
 
 ### JWKS cache
 
@@ -685,7 +685,7 @@ Add middleware via `app.use(...)` or `app.use_asgi(...)`.
 - `TrustedHostMiddleware(allowed_hosts)`
 - `SessionMiddleware(secret_key, cookie_name="session", max_age=1209600, same_site="Lax", https_only=False, path="/", domain=None, http_only=True, partitioned=False, signer_salt="cheema.session", signer_digest="sha256", secret_key_fallbacks=None, backend=None, session_id_bytes=24)`: the cookie carries its signed issue time, and a cookie older than `max_age` seconds is ignored even if a client kept a copy.
 - `CSRFMiddleware(cookie_name="csrftoken", header_name="x-csrf-token", safe_methods=None, exempt_paths=None, use_session=True, session_key="csrf_token", same_site="Lax", https_only=False, path="/", domain=None)`
-- `HTTPSRedirectMiddleware(redirect_status_code=307)`
+- `HTTPSRedirectMiddleware(redirect_status_code=307, allowed_hosts=None)`: with `allowed_hosts` (same patterns as `TrustedHostMiddleware`) a request for any other host gets a 400 instead of a redirect; a `Host` header that isn't a plain host name or IP address with an optional port always gets a 400
 - `ProxyHeadersMiddleware(trusted_hosts=None, trusted_cidrs=None, forwarded_proto_header="x-forwarded-proto", forwarded_for_header="x-forwarded-for", forwarded_host_header="x-forwarded-host")`: the client address is the rightmost `X-Forwarded-For` entry that isn't a trusted proxy, since clients can put anything at the left end.
 - `MemorySessionBackend()` with methods `get`, `set`, `delete`
 

@@ -116,8 +116,12 @@ process that handled the request; with several workers, send it to each or set l
 ## Environment
 
 Values whose name contains `secret`, `passw`, `pwd`, `token`, `key`, `credential`, `auth`,
-`private`, `signature`, `cookie`, `session`, `dsn` or `salt` show as `******`, and so does the
-password inside any URL (`postgres://app:******@db/shop`). Add your own words with
+`private`, `signature`, `cookie`, `session`, `dsn`, `salt`, `passphrase`, `webhook`, `bearer`
+or `apikey` show as `******`. So do names with `pat`, `sk`, `rk`, `jwt`, `pem`, `otp`, `pin`,
+`cred`, `creds`, `hmac`, `cert` or `certificate` as a whole part (`GITHUB_PAT`, `STRIPE_SK`),
+values in a well-known token format (GitHub, GitLab, Stripe, Slack, AWS, Google, npm and
+OpenAI-style keys, JWTs and PEM private keys) whatever their name, and the password inside any
+URL (`postgres://app:******@db/shop`). Add your own words with
 `env_mask=["internal", "account"]`.
 
 ## A separate admin port

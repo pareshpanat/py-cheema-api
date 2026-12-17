@@ -65,9 +65,30 @@ async def _call_maybe_await(fn, *args, **kwargs):
     return out
 
 
+_HOST_HEADER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$")
+
+
 class HTTPSRedirectMiddleware:
-    def __init__(self, *, redirect_status_code: int = 307):
+    """Send plain HTTP requests to the same URL on HTTPS.
+
+    ``allowed_hosts`` lists the hosts it may redirect to (``"example.com"``,
+    ``"*.example.com"``). A request for any other host gets a 400, so a forged ``Host``
+    header can't turn the redirect into a link to another site. Without it, any well
+    formed host is used as sent; a ``Host`` header that isn't a plain host name or IP
+    address, with an optional port, gets a 400 either way.
+    """
+
+    def __init__(self, *, redirect_status_code: int = 307, allowed_hosts: Optional[list[str]] = None):
         self.redirect_status_code = int(redirect_status_code)
+        self.allowed_hosts = None if allowed_hosts is None else [h.lower() for h in allowed_hosts]
+
+    def _host_ok(self, host: str) -> bool:
+        if not host or not _HOST_HEADER.match(host):
+            return False
+        if self.allowed_hosts is None:
+            return True
+        name = host.rsplit("]", 1)[0] + "]" if host.startswith("[") else host.split(":", 1)[0]
+        return any(_match_host(pattern, name.lower()) for pattern in self.allowed_hosts)
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -86,6 +107,11 @@ class HTTPSRedirectMiddleware:
             host = (headers.get("host") or [""])[-1]
             if scope_type == "websocket":
                 await send({"type": "websocket.close", "code": 1008, "reason": "HTTPS required"})
+                return
+            if not self._host_ok(host):
+                content_type, error_body = raw_error_body(scope, 400, "Invalid Host header")
+                await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", content_type)]})
+                await send({"type": "http.response.body", "body": error_body})
                 return
             path = scope.get("root_path", "") + scope.get("path", "")
             qs = scope.get("query_string", b"")

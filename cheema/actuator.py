@@ -35,7 +35,16 @@ ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threa
 NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "features", "auditevents", "migrations", "admin"})
 LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET")
 _LEVEL_ALIASES = {"FATAL": "CRITICAL", "WARN": "WARNING", "TRACE": "DEBUG", "OFF": "CRITICAL", "ALL": "NOTSET"}
-_SECRET_KEY = re.compile(r"(secret|passw|pwd|token|key|credential|auth|private|signature|cookie|session|dsn|salt)", re.I)
+_SECRET_KEY = re.compile(r"(secret|passw|pwd|token|key|credential|auth|private|signature|cookie|session|dsn|salt|passphrase|webhook|bearer|apikey)", re.I)
+# Short words that only mean a secret as a whole part of the name: GITHUB_PAT, STRIPE_SK.
+_SECRET_PARTS = frozenset({"pat", "sk", "rk", "jwt", "pem", "otp", "pin", "creds", "cred", "hmac", "cert", "certificate"})
+_NAME_SPLIT = re.compile(r"[^a-z0-9]+")
+# Values that are secrets whatever their name: well-known token formats.
+_SECRET_VALUE = re.compile(
+    r"^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|sk[-_](live|test|proj|ant)[-_]?\w{10,}|rk_(live|test)_\w{10,}"
+    r"|xox[abposr]-[\w-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[\w-]{30,}|npm_[A-Za-z0-9]{30,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+)
 MASK = "******"
 _NO_STORE = [(b"cache-control", b"no-store")]
 
@@ -66,6 +75,8 @@ def mask_value(key: str, value: str, *, extra: Iterable[str] = ()) -> str:
     """Hide a value whose key looks secret, and the password inside a URL with credentials."""
     lowered = key.lower()
     if _SECRET_KEY.search(key) or any(word.lower() in lowered for word in extra):
+        return MASK if value else value
+    if _SECRET_PARTS.intersection(_NAME_SPLIT.split(lowered)) or _SECRET_VALUE.match(value.strip()):
         return MASK if value else value
     if "://" in value and "@" in value:
         try:

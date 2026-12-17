@@ -240,9 +240,10 @@ class CSVResponse(StreamingResponse):
     header and the column order; without it the header comes from the first dict row,
     and tuple rows go out with no header. ``header=False`` leaves the header out.
     ``filename`` adds a ``Content-Disposition`` header so browsers save the file.
-    ``escape_formulas=True`` puts a ``'`` before text cells that start with ``=``, ``+``,
-    ``-``, ``@``, a tab or a carriage return, so a spreadsheet shows them as text instead of
-    running them as formulas. Use it when cells hold text that users typed.
+    Text cells that start with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return get
+    a ``'`` in front, so a spreadsheet shows them as text instead of running them as
+    formulas. ``escape_formulas=False`` turns that off, for files that no spreadsheet opens
+    and whose cells must stay exactly as they are, such as negative numbers kept as text.
     """
 
     media_type = CSV_MEDIA_TYPE
@@ -260,7 +261,7 @@ class CSVResponse(StreamingResponse):
         encoders: Optional[dict[type, Encoder]] = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
         background: Optional[Background] = None,
-        escape_formulas: bool = False,
+        escape_formulas: bool = True,
     ):
         hdrs = _with_filename(headers, filename)
         self._rows = _Rows(rows, columns, batch_size)
@@ -451,12 +452,14 @@ def table_response(
     encoders: Optional[dict[type, Encoder]] = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     background: Optional[Background] = None,
+    escape_formulas: bool = True,
 ) -> StreamingResponse:
     """Stream ``data`` as JSON, CSV or NDJSON, whichever the client asked for.
 
     ``format`` forces one. Otherwise ``?format=json|csv|ndjson`` decides, then the
     ``Accept`` header, then ``default``. A client that accepts none of ``formats`` gets
     a 406. ``filename`` is a stem: the right extension is added for the format chosen.
+    ``escape_formulas`` is passed to ``CSVResponse`` when the format is CSV.
     """
     fmt = _FORMAT_ALIASES.get(format, format) if format else pick_format(request, query_param=query_param, default=default, formats=formats)
     if fmt is None:
@@ -468,6 +471,8 @@ def table_response(
         ext = {"json": ".json", "csv": ".csv", "ndjson": ".ndjson"}[fmt]
         name = filename if filename.lower().endswith(ext) else filename + ext
     cls = _RESPONSES[fmt]
+    if fmt == "csv":
+        return CSVResponse(data, columns=columns, filename=name, status=status, headers=headers, encoders=encoders, batch_size=batch_size, background=background, escape_formulas=escape_formulas)
     return cls(data, columns=columns, filename=name, status=status, headers=headers, encoders=encoders, batch_size=batch_size, background=background)
 
 
