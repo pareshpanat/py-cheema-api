@@ -186,7 +186,7 @@ class SQLiteDatabase(BaseDatabase):
         self.memory = path == ":memory:" or "mode=memory" in path
         self.pool_size = 1 if self.memory else int(pool_size)
         self.acquire_timeout = acquire_timeout
-        self.pragmas = dict(_DEFAULT_PRAGMAS if pragmas is None else pragmas)
+        self.pragmas: dict[str, Any] = dict(_DEFAULT_PRAGMAS if pragmas is None else pragmas)
         if not self.memory and pragmas is None:
             self.pragmas.setdefault("journal_mode", "wal")
         if begin.upper() not in ("BEGIN", "BEGIN DEFERRED", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"):
