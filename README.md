@@ -130,6 +130,44 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ## What's New
 
+### v1.1.1
+
+A security release. A review of 1.1.0 found 13 problems, three of them serious, and all are fixed. Upgrade if you serve static files, use `ResponseCacheMiddleware`, or use `CORSMiddleware` with credentials.
+
+Serious:
+
+- **Static files:** a path like `/../web.env` could read a file or folder next to the static folder whose name starts the same way, such as a `.env` file. Only files inside the folder are served now.
+- **Response cache:** a page for a signed-in user could be cached and shown to the next visitor. Requests that carry a cookie or an `Authorization` header, and responses marked `Cache-Control: private`, are no longer cached.
+- **CORS:** with `allow_credentials=True`, any website could read a signed-in user's data, and `allow_origin_regex` was ignored when `allow_origins=[]`. Credentials with `"*"` now stop the app at startup, and the regex works with an empty list.
+
+Medium:
+
+- **Sessions:** a copied session cookie stayed valid forever, even after `max_age`. Cookies now carry the time they were made and stop working after `max_age`.
+- **Client IP behind a proxy:** `ProxyHeadersMiddleware` took the first `X-Forwarded-For` address, which a client can fake to get around rate limits. It now takes the nearest address that isn't a trusted proxy.
+- **JWT key sets:** `jwt_auth(jwks_url=...)` downloaded the key set on every request and blocked the server while it did. The keys are now cached per dependency and fetched off the event loop, and only `http(s)` URLs are accepted.
+- **Rate limiter memory:** `RateLimitMiddleware` kept every client it had ever seen. It now drops old windows and keeps at most `max_keys` (100,000 by default).
+
+Low:
+
+- **Non-ASCII tokens:** a session cookie or CSRF token with non-ASCII characters caused a 500. The cookie is now ignored, and the CSRF token gets a 403.
+- **HTTPS redirect:** `HTTPSRedirectMiddleware` redirected to whatever `Host` header it got. A malformed `Host` now gets a 400, and `allowed_hosts=[...]` limits where it redirects.
+- **JWTs with no expiry:** tokens without an `exp` claim were accepted forever. They now get a 401.
+- **CSV exports:** text cells that start with `=`, `+`, `-` or `@` could run as formulas when opened in a spreadsheet. They are now escaped by default.
+- **Actuator env page:** values for names like `GITHUB_PAT` or `STRIPE_SK`, and values in well-known token formats, showed in plain text. They are now masked.
+- **Docs pages:** `/docs` and `/redoc` loaded the newest Swagger UI 5.x and ReDoc 2.x from the CDN with no integrity check. They now load Swagger UI 5.36.0 and ReDoc 2.5.4 with integrity hashes.
+
+#### Upgrading from 1.1.0
+
+| Case | 1.1.0 | 1.1.1 | What you may need to change |
+|---|---|---|---|
+| `CORSMiddleware(allow_credentials=True)` with `allow_origins` left out or `["*"]` | any origin could read responses | the app stops at startup with a `ValueError` | List your origins, or use `allow_origin_regex` |
+| `SessionMiddleware` cookies made by 1.1.0 | valid forever | not accepted | Nothing; users sign in again once |
+| A JWT with no `exp` claim | accepted | 401 | Add an expiry when you issue tokens, or pass `require_exp=False` to `jwt_auth`, `websocket_jwt_auth` or the OAuth2 helpers |
+| `CSVResponse` and `table_response()` with text cells starting with `=`, `+`, `-` or `@` | written as they are | written with a `'` in front | Pass `escape_formulas=False` where the file must keep cells exactly as they are |
+| `HTTPSRedirectMiddleware` with a malformed `Host` header | redirected | 400 | Nothing; pass `allowed_hosts=[...]` to limit redirects to your own hosts |
+| `ResponseCacheMiddleware` with requests that carry a cookie | cached | not cached | Nothing |
+| The docs pages | newest Swagger UI 5.x and ReDoc 2.x | Swagger UI 5.36.0 and ReDoc 2.5.4 | Nothing; use `enable_docs_self_host()` to serve your own copies |
+
 ### v1.1.0
 
 New features, all optional and all on the standard library unless an extra is named:
@@ -302,7 +340,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.1.0
+- Current status: v1.1.1
 
 ## Install
 
