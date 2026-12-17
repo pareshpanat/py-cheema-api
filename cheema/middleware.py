@@ -152,9 +152,17 @@ class ProxyHeadersMiddleware:
                 child_scope["headers"] = child_headers
             xff = (headers.get(self.forwarded_for_header) or [""])[-1]
             if xff:
-                first = xff.split(",")[0].strip()
-                port = child_scope.get("client", ("", 0))[1] if child_scope.get("client") else 0
-                child_scope["client"] = (first, port)
+                # Each proxy appends the address it saw, so only the right end is trustworthy:
+                # walk from the right past our own proxies. The left end is whatever the client sent.
+                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                chosen = ""
+                for hop in reversed(hops):
+                    chosen = hop
+                    if not self._is_trusted(hop):
+                        break
+                if chosen:
+                    port = child_scope.get("client", ("", 0))[1] if child_scope.get("client") else 0
+                    child_scope["client"] = (chosen, port)
             await app(child_scope, receive, send)
 
         return wrapped
@@ -171,7 +179,15 @@ class CORSMiddleware:
         max_age: int = 600,
         allow_origin_regex: Optional[str] = None,
     ):
-        self.allow_origins = allow_origins or ["*"]
+        if allow_origins is None:
+            # Any origin only when nothing narrower was given: an empty list plus a regex
+            # means "only what the regex matches".
+            allow_origins = [] if allow_origin_regex else ["*"]
+        self.allow_origins = list(allow_origins)
+        if allow_credentials and "*" in self.allow_origins:
+            # Reflecting every Origin with credentials lets any website read a signed-in
+            # user's responses. List the origins (or use allow_origin_regex) instead.
+            raise ValueError("allow_credentials=True needs explicit allow_origins or allow_origin_regex, not '*'")
         methods = [m.upper() for m in (allow_methods or ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])]
         self.allow_methods_any = "*" in methods
         self.allow_methods = methods
@@ -433,8 +449,10 @@ class RateLimitMiddleware:
         *,
         key_func: Optional[Callable[[dict], str]] = None,
         include_headers: bool = True,
+        max_keys: int = 100_000,
     ):
         self.max_requests = int(max_requests)
+        self.max_keys = max(1, int(max_keys))
         self.window_seconds = float(window_seconds)
         self.key_func = key_func
         self.include_headers = bool(include_headers)
@@ -450,6 +468,14 @@ class RateLimitMiddleware:
         ip = client[0] if isinstance(client, (tuple, list)) and client else "unknown"
         path = scope.get("path", "")
         return f"{ip}:{path}"
+
+    def _evict(self, now: float) -> None:
+        # Drop finished windows first; if every key is still live, drop the oldest ones so
+        # many distinct keys (paths, spoofed addresses) can't grow the table without limit.
+        for k in [k for k, (_, reset_at) in self._counters.items() if reset_at <= now]:
+            del self._counters[k]
+        while len(self._counters) >= self.max_keys:
+            del self._counters[next(iter(self._counters))]
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -481,6 +507,8 @@ class RateLimitMiddleware:
                 await send({"type": "http.response.body", "body": error_body})
                 return
             count += 1
+            if key not in self._counters and len(self._counters) >= self.max_keys:
+                self._evict(now)
             self._counters[key] = (count, reset_at)
 
             async def send_wrapper(msg):
@@ -543,7 +571,8 @@ class ResponseCacheMiddleware:
                 await app(scope, receive, send)
                 return
             headers_map = _headers_to_map(scope.get("headers"))
-            if "authorization" in headers_map:
+            if "authorization" in headers_map or "cookie" in headers_map:
+                # A response to a signed-in request may be personal: don't serve it to others.
                 await app(scope, receive, send)
                 return
             cache_key = self._key(scope)
@@ -585,6 +614,7 @@ class ResponseCacheMiddleware:
                 not stream_more
                 and status in self.cache_statuses
                 and "no-store" not in cache_control
+                and "private" not in cache_control
                 and not set_cookie
             )
             if should_cache:
@@ -696,16 +726,27 @@ class SessionMiddleware:
         return hmac.new(key, msg, getattr(hashlib, self.signer_digest)).hexdigest()
 
     def _encode_token(self, value: str) -> str:
-        return f"{value}.{self._sign(value, self._keys[0])}"
+        signed = f"{value}.{int(time.time()):x}"
+        return f"{signed}.{self._sign(signed, self._keys[0])}"
 
     def _decode_token(self, token: str) -> Optional[str]:
-        if "." not in token:
+        parts = token.rsplit(".", 2)
+        if len(parts) != 3:
             return None
-        value, sig = token.rsplit(".", 1)
-        for key in self._keys:
-            if hmac.compare_digest(self._sign(value, key), sig):
-                return value
-        return None
+        value, issued, sig = parts
+        signed = f"{value}.{issued}"
+        sig_bytes = sig.encode("utf-8", "surrogateescape")
+        if not any(hmac.compare_digest(self._sign(signed, key).encode("ascii"), sig_bytes) for key in self._keys):
+            return None
+        try:
+            issued_at = int(issued, 16)
+        except ValueError:
+            return None
+        # The browser drops the cookie after Max-Age, but a copied cookie would otherwise
+        # work forever: check the signed issue time too.
+        if self.max_age > 0 and time.time() - issued_at > self.max_age:
+            return None
+        return value
 
     def _encode_payload(self, data: dict[str, Any]) -> str:
         payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -906,7 +947,7 @@ class CSRFMiddleware:
                     )
                     await send({"type": "http.response.body", "body": error_body})
                     return
-                if not hmac.compare_digest(provided, token):
+                if not hmac.compare_digest(provided.encode("utf-8", "surrogateescape"), token.encode("utf-8", "surrogateescape")):
                     log_event("csrf.rejected", level=30, reason="invalid", method=method, path=path)
                     content_type, error_body = raw_error_body(scope, 403, "CSRF token invalid")
                     await send(

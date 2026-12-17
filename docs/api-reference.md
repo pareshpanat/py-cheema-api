@@ -676,17 +676,17 @@ class UserIn(Model):
 
 Add middleware via `app.use(...)` or `app.use_asgi(...)`.
 
-- `CORSMiddleware(allow_origins=None, allow_methods=None, allow_headers=None, expose_headers=None, allow_credentials=False, max_age=600, allow_origin_regex=None)`
+- `CORSMiddleware(allow_origins=None, allow_methods=None, allow_headers=None, expose_headers=None, allow_credentials=False, max_age=600, allow_origin_regex=None)`: with no `allow_origins`, any origin is allowed unless `allow_origin_regex` is set; then only origins the regex matches are. `allow_credentials=True` needs explicit origins or a regex and raises `ValueError` with `*`, because any website could otherwise read a signed-in user's responses.
 - `GZipMiddleware(minimum_size=500)`
 - `CompressionMiddleware(minimum_size=500, prefer=None, brotli_quality=5, gzip_level=6, deflate_level=6)`
-- `RateLimitMiddleware(max_requests=60, window_seconds=60, key_fn=None, include_headers=True)`
-- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None)`
+- `RateLimitMiddleware(max_requests=60, window_seconds=60, key_fn=None, include_headers=True, max_keys=100000)`: keeps at most `max_keys` counters, dropping finished windows first and then the oldest keys.
+- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None)`: requests with an `Authorization` or `Cookie` header are passed through uncached, and responses with `Cache-Control: no-store` or `private`, or a `Set-Cookie` header, are not stored.
 - `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None, tags=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None, tags=None)`, `invalidate(tag=None, tags=None, prefix=None)` (returns the number removed) and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size`, `max_entries` and `tags`.
 - `TrustedHostMiddleware(allowed_hosts)`
-- `SessionMiddleware(secret_key, cookie_name="session", max_age=1209600, same_site="Lax", https_only=False, path="/", domain=None, http_only=True, partitioned=False, signer_salt="cheema.session", signer_digest="sha256", secret_key_fallbacks=None, backend=None, session_id_bytes=24)`
+- `SessionMiddleware(secret_key, cookie_name="session", max_age=1209600, same_site="Lax", https_only=False, path="/", domain=None, http_only=True, partitioned=False, signer_salt="cheema.session", signer_digest="sha256", secret_key_fallbacks=None, backend=None, session_id_bytes=24)`: the cookie carries its signed issue time, and a cookie older than `max_age` seconds is ignored even if a client kept a copy.
 - `CSRFMiddleware(cookie_name="csrftoken", header_name="x-csrf-token", safe_methods=None, exempt_paths=None, use_session=True, session_key="csrf_token", same_site="Lax", https_only=False, path="/", domain=None)`
 - `HTTPSRedirectMiddleware(redirect_status_code=307)`
-- `ProxyHeadersMiddleware(trusted_hosts=None, trusted_cidrs=None, forwarded_proto_header="x-forwarded-proto", forwarded_for_header="x-forwarded-for", forwarded_host_header="x-forwarded-host")`
+- `ProxyHeadersMiddleware(trusted_hosts=None, trusted_cidrs=None, forwarded_proto_header="x-forwarded-proto", forwarded_for_header="x-forwarded-for", forwarded_host_header="x-forwarded-host")`: the client address is the rightmost `X-Forwarded-For` entry that isn't a trusted proxy, since clients can put anything at the left end.
 - `MemorySessionBackend()` with methods `get`, `set`, `delete`
 
 ## 8. Observability

@@ -2105,13 +2105,13 @@ class Cheema:
             if path == prefix or path.startswith(prefix + "/"):
                 rel = path[len(prefix):].lstrip("/")
                 target = os.path.realpath(os.path.join(root, rel))
-                if not target.startswith(root):
+                if not _within_root(target, root):
                     return self._error_response(403, "Forbidden", path)
                 if not os.path.isfile(target):
                     last_segment = rel.rsplit("/", 1)[-1]
                     if mount.spa_fallback and "." not in last_segment:
                         index_target = os.path.realpath(os.path.join(root, mount.index_file))
-                        if index_target.startswith(root) and os.path.isfile(index_target):
+                        if _within_root(index_target, root) and os.path.isfile(index_target):
                             target = index_target
                         else:
                             return self._error_response(404, "Not Found", path)
@@ -2384,6 +2384,12 @@ def _path_param_names(path: str):
         if name:
             out.add(name)
     return out
+
+def _within_root(target: str, root: str) -> bool:
+    """True when ``target`` is ``root`` or inside it. A plain ``startswith`` would also
+    accept a sibling such as ``/srv/web.env`` for the root ``/srv/web``."""
+    return target == root or target.startswith(root.rstrip(os.sep) + os.sep)
+
 
 def _alternate_slash_path(path: str):
     if path == "/":

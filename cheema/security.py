@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -148,6 +149,8 @@ class JWKSCache:
     def _fetch(self, url: str) -> dict[str, Any]:
         if self.fetcher is not None:
             return self.fetcher(url)
+        if not url.lower().startswith(("https://", "http://")):
+            raise ValueError("jwks_url must be an http(s) URL")
         with urlopen(url, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -182,6 +185,13 @@ def _decode_jwt_with_pyjwt(token: str, *, algorithms: list[str], secret: Optiona
         raise HTTPError(401, "JWT key material missing")
     return _pyjwt.decode(token, key=key, **kwargs)
 
+async def _verify_off_loop(fetches_keys: bool, token: str, **kwargs: Any):
+    # Downloading a key set blocks; run it in a worker thread so one slow identity provider
+    # doesn't stall every other request on the event loop.
+    if fetches_keys:
+        return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, **kwargs)
+    return _decode_jwt_with_pyjwt(token, **kwargs)
+
 def jwt_auth(
     secret: Optional[str] = None,
     *,
@@ -198,6 +208,10 @@ def jwt_auth(
     algorithms = list(algorithms or ["HS256"])
     if "HS256" in algorithms and not secret and not (public_key or jwks_url):
         raise ValueError("secret is required for HS256")
+    # One key cache per dependency: a new cache per request would download the key set on
+    # every request.
+    if jwks_url and jwks_cache is None:
+        jwks_cache = JWKSCache()
     async def _dep(req: Request):
         token = _extract_bearer_token(req, auto_error=auto_error)
         if token is None:
@@ -205,7 +219,8 @@ def jwt_auth(
         try:
             if algorithms == ["HS256"] and secret and not (public_key or jwks_url):
                 return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
-            return _decode_jwt_with_pyjwt(
+            return await _verify_off_loop(
+                bool(jwks_url),
                 token,
                 algorithms=algorithms,
                 secret=secret,
@@ -375,7 +390,7 @@ def csrf_protect(
             if auto_error:
                 raise HTTPError(403, "CSRF token missing", {"header": header_name})
             return None
-        if not hmac.compare_digest(provided, expected):
+        if not hmac.compare_digest(provided.encode("utf-8", "surrogateescape"), expected.encode("utf-8", "surrogateescape")):
             if auto_error:
                 raise HTTPError(403, "CSRF token invalid")
             return None
@@ -410,6 +425,7 @@ def websocket_jwt_auth(
     jwks_url: Optional[str] = None,
 ):
     token_dep = websocket_token_auth(query_param=query_param, scheme_name=scheme_name, auto_error=auto_error)
+    jwks_cache = JWKSCache() if jwks_url else None
     async def _dep(req: Request):
         token = await token_dep(req)
         if token is None:
@@ -417,13 +433,14 @@ def websocket_jwt_auth(
         try:
             if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
                 return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
-            return _decode_jwt_with_pyjwt(
+            return await _verify_off_loop(
+                bool(jwks_url),
                 token,
                 algorithms=list(algorithms or ["HS256"]),
                 secret=secret,
                 public_key=public_key,
                 jwks_url=jwks_url,
-                jwks_cache=None,
+                jwks_cache=jwks_cache,
                 issuer=issuer,
                 audience=audience,
                 leeway=leeway,
