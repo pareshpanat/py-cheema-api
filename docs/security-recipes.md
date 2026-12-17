@@ -11,7 +11,7 @@
 
 ## JWT auth (HS256/JWKS)
 - Use `jwt_auth(...)` for token validation
-- Enforce issuer/audience/expiry
+- Enforce issuer/audience/expiry; tokens with no `exp` claim get a 401 unless you pass `require_exp=False`
 - Prefer key rotation + `kid` for asymmetric verification paths
 
 ## OAuth2 scopes
@@ -34,7 +34,12 @@
 
 ## Host and transport hardening
 - Use `TrustedHostMiddleware([...])`
+- With `HTTPSRedirectMiddleware`, pass `allowed_hosts=[...]` so a forged `Host` header gets a 400 instead of a redirect to another site
 - Terminate TLS at edge and pass secure headers safely
+
+## Docs pages
+- `/docs` and `/redoc` load exact Swagger UI and ReDoc versions from the CDN with integrity hashes, so the browser refuses a file that was changed
+- A custom `swagger_js_url`, `swagger_css_url` or `redoc_js_url` gets no hash; use `app.enable_docs_self_host(...)` to serve the files yourself instead
 
 ## WebSocket auth patterns
 - Token in query/header via dependency

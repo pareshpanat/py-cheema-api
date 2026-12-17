@@ -80,7 +80,7 @@ def _claim_int(payload: dict[str, Any], name: str) -> Optional[int]:
     except Exception as exc:
         raise HTTPError(401, f"Invalid JWT {name} claim") from exc
 
-def _decode_jwt_hs256(token: str, *, secret: str, issuer: Optional[str], audience: Optional[str], leeway: int) -> dict[str, Any]:
+def _decode_jwt_hs256(token: str, *, secret: str, issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True) -> dict[str, Any]:
     parts = token.split(".")
     if len(parts) != 3:
         raise HTTPError(401, "Invalid JWT format")
@@ -98,12 +98,15 @@ def _decode_jwt_hs256(token: str, *, secret: str, issuer: Optional[str], audienc
     if not hmac.compare_digest(expected, given):
         raise HTTPError(401, "Invalid JWT signature")
 
-    _validate_registered_claims(payload, issuer=issuer, audience=audience, leeway=leeway)
+    _validate_registered_claims(payload, issuer=issuer, audience=audience, leeway=leeway, require_exp=require_exp)
     return payload
 
-def _validate_registered_claims(payload: dict[str, Any], *, issuer: Optional[str], audience: Optional[str], leeway: int):
+def _validate_registered_claims(payload: dict[str, Any], *, issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True):
     now = int(time.time())
     exp = _claim_int(payload, "exp")
+    if exp is None and require_exp:
+        # A token with no expiry stays valid forever once it leaks.
+        raise HTTPError(401, "JWT has no exp claim")
     if exp is not None and exp < now - int(leeway):
         raise HTTPError(401, "JWT expired")
     nbf = _claim_int(payload, "nbf")
@@ -154,10 +157,12 @@ class JWKSCache:
         with urlopen(url, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-def _decode_jwt_with_pyjwt(token: str, *, algorithms: list[str], secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], jwks_cache: Optional[JWKSCache], issuer: Optional[str], audience: Optional[str], leeway: int):
+def _decode_jwt_with_pyjwt(token: str, *, algorithms: list[str], secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], jwks_cache: Optional[JWKSCache], issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True):
     if _pyjwt is None:
         raise HTTPError(500, "PyJWT is required for RS256/ES256/JWKS verification")
-    options = {"verify_signature": True}
+    options: dict[str, Any] = {"verify_signature": True}
+    if require_exp:
+        options["require"] = ["exp"]
     kwargs: dict[str, Any] = {"algorithms": algorithms, "options": options, "leeway": leeway}
     if issuer is not None:
         kwargs["issuer"] = issuer
@@ -200,6 +205,7 @@ def jwt_auth(
     audience: Optional[str] = None,
     leeway: int = 0,
     auto_error: bool = True,
+    require_exp: bool = True,
     algorithms: Optional[list[str]] = None,
     public_key: Optional[str] = None,
     jwks_url: Optional[str] = None,
@@ -218,7 +224,7 @@ def jwt_auth(
             return None
         try:
             if algorithms == ["HS256"] and secret and not (public_key or jwks_url):
-                return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
+                return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway, require_exp=require_exp)
             return await _verify_off_loop(
                 bool(jwks_url),
                 token,
@@ -230,6 +236,7 @@ def jwt_auth(
                 issuer=issuer,
                 audience=audience,
                 leeway=leeway,
+                require_exp=require_exp,
             )
         except HTTPError:
             raise
@@ -254,6 +261,7 @@ def oauth2_bearer(
     audience: Optional[str] = None,
     leeway: int = 0,
     auto_error: bool = True,
+    require_exp: bool = True,
 ):
     defined_scopes = dict(scopes or {})
     verify = jwt_auth(
@@ -266,6 +274,7 @@ def oauth2_bearer(
         algorithms=algorithms,
         public_key=public_key,
         jwks_url=jwks_url,
+        require_exp=require_exp,
     )
     async def _dep(req: Request):
         return await verify(req)
@@ -298,6 +307,7 @@ def oauth2_authorization_code(
     audience: Optional[str] = None,
     leeway: int = 0,
     auto_error: bool = True,
+    require_exp: bool = True,
 ):
     defined_scopes = dict(scopes or {})
     verify = jwt_auth(
@@ -310,6 +320,7 @@ def oauth2_authorization_code(
         algorithms=algorithms,
         public_key=public_key,
         jwks_url=jwks_url,
+        require_exp=require_exp,
     )
     async def _dep(req: Request):
         return await verify(req)
@@ -340,6 +351,7 @@ def oauth2_client_credentials(
     audience: Optional[str] = None,
     leeway: int = 0,
     auto_error: bool = True,
+    require_exp: bool = True,
 ):
     defined_scopes = dict(scopes or {})
     verify = jwt_auth(
@@ -352,6 +364,7 @@ def oauth2_client_credentials(
         algorithms=algorithms,
         public_key=public_key,
         jwks_url=jwks_url,
+        require_exp=require_exp,
     )
     async def _dep(req: Request):
         return await verify(req)
@@ -420,6 +433,7 @@ def websocket_jwt_auth(
     audience: Optional[str] = None,
     leeway: int = 0,
     auto_error: bool = True,
+    require_exp: bool = True,
     algorithms: Optional[list[str]] = None,
     public_key: Optional[str] = None,
     jwks_url: Optional[str] = None,
@@ -432,7 +446,7 @@ def websocket_jwt_auth(
             return None
         try:
             if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
-                return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway)
+                return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway, require_exp=require_exp)
             return await _verify_off_loop(
                 bool(jwks_url),
                 token,
@@ -444,6 +458,7 @@ def websocket_jwt_auth(
                 issuer=issuer,
                 audience=audience,
                 leeway=leeway,
+                require_exp=require_exp,
             )
         except HTTPError:
             raise
