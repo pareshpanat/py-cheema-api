@@ -170,6 +170,7 @@ def test_rate_limit_table_is_bounded():
 
 
 def test_jwks_fetched_once_per_dependency(monkeypatch):
+    pytest.importorskip("jwt")  # JWKS verification needs the optional PyJWT extra
     fetched = []
 
     def fake_fetch(self, url):
