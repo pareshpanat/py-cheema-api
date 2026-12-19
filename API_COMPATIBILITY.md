@@ -1,7 +1,7 @@
 # API Compatibility And Stability Policy
 
 ## Status
-- Current maturity: v1.2.0.
+- Current maturity: v1.3.0.
 - Public API stabilized under SemVer as of `v1.0.0`; see `README.md` "What's New" for release-by-release changes.
 
 ## Public API Surface
@@ -10,7 +10,7 @@ The following are treated as public API:
 - Route decorators and runtime hooks on `Cheema` and `APIRouter`.
 - Dependency marker and security helper APIs documented in `README.md`.
 - OpenAPI output contract fields that are documented by py-cheema-api.
-- The `cheema.mcp` package (`app.add_mcp()`, `MCPServer`, its decorators and `fixed_token_auth`), the `cheema mcp` command and `cheema.testing.MCPTestClient`, added in v1.2.0. The tool names, schemas and annotations they build from your routes follow your routes. New MCP protocol versions may be added in minor releases; support for a version is removed only in a major release.
+- The `cheema.mcp` package (`app.add_mcp()`, `MCPServer`, its decorators and `fixed_token_auth`), the `cheema mcp` command and `cheema.testing.MCPTestClient`, added in v1.2.0, and `add_remote()`, `add_databricks_genie()` and `add_snowflake_cortex()`, added in v1.3.0. The tool names, schemas and annotations they build from your routes follow your routes. New MCP protocol versions may be added in minor releases; support for a version is removed only in a major release.
 
 Everything else is internal and may change without notice before 1.0.
 

@@ -959,7 +959,9 @@ class CSRFMiddleware:
                     scope["cheema.session_clear"] = False
             scope["cheema.csrf_token"] = token
 
-            if method not in self.safe_methods and path not in self.exempt_paths:
+            # A tool call the app's MCP endpoint makes to itself carries "cheema.mcp_call" in its
+            # scope, which no HTTP client can set; it was checked when it reached the endpoint.
+            if method not in self.safe_methods and path not in self.exempt_paths and "cheema.mcp_call" not in scope:
                 provided = (headers.get(self.header_name) or [""])[-1].strip()
                 if not provided:
                     log_event("csrf.rejected", level=30, reason="missing", method=method, path=path)

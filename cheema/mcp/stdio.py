@@ -150,6 +150,8 @@ def check_report(server: Any) -> tuple[list[str], list[str]]:
     resources = server.resources
     prompts = server.prompts
     lines = [f"MCP endpoint {server.path}: {len(tools)} tools, {len(resources)} resources, {len(prompts)} prompts"]
+    for remote in getattr(server, "_remotes", []):
+        lines.append(f"  plus tools from {remote.name} at {remote.url}, listed when an agent asks")
     for name, tool in tools.items():
         definition = tool.definition()
         kind = "read-only" if definition["annotations"]["readOnlyHint"] else "writes"

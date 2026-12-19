@@ -207,7 +207,10 @@ mcp.add_commands(["seed-users"])         # seed_users
 `startup`, `features`, `migrations`, `mappings`, `status` and `auditevents` (whose tool takes
 `action`, `actor`, `outcome`, `since` and `limit`), or pass `"*"` for every one the actuator
 includes. Each tool calls the actuator's own route with the caller's `Authorization` header, so
-the actuator's `auth` still decides who reads what. `env`, `threaddump`, `loggers`,
+the actuator's `auth` still decides who reads what. When the actuator checks a header of its own,
+such as `x-ops-token`, pass it on with `forward_headers=["x-ops-token"]`. A call the actuator
+refuses comes back as a tool error that says so; it isn't treated as a bad token for the MCP
+endpoint itself. `env`, `threaddump`, `loggers`,
 `prometheus` and `admin` are never offered, because they show secrets, change log levels or
 repeat other tools. The actuator has to run on the app's own port.
 
@@ -225,6 +228,70 @@ command's result. A command that returns an `int` reports it as `exit_code`, and
 
 These tools are audited and limited like every other tool call.
 
+## Tools from Databricks Genie, Snowflake Cortex and other MCP servers
+
+The endpoint can also offer tools that live on another MCP server, so an agent connected to your
+app reaches them with the same sign-in, audit log and limits as your own tools.
+
+```python
+mcp = app.add_mcp("/mcp", auth=auth, resource_url="https://api.example.com/mcp")
+
+# Ask questions of a Databricks Genie space: genie_* tools
+mcp.add_databricks_genie(
+    "01ef1234abcd",
+    host="adb-1234567890.12.azuredatabricks.net",
+    token=os.environ["DATABRICKS_TOKEN"],
+)
+
+# A Snowflake-managed MCP server with Cortex Analyst and Cortex Search tools: cortex_* tools
+mcp.add_snowflake_cortex(
+    "SALES", "PUBLIC", "SALES_MCP",
+    account="myorg-myaccount",
+    token=os.environ["SNOWFLAKE_PAT"],
+    token_type="PROGRAMMATIC_ACCESS_TOKEN",
+    read_only=["revenue_analyst", "product_search"],
+)
+
+# Any other MCP server over Streamable HTTP
+mcp.add_remote("https://tools.example.com/mcp", prefix="docs_", token=os.environ["DOCS_TOKEN"])
+```
+
+How it works:
+
+- The other server's tools are listed when an agent first asks, then kept for five minutes. Each
+  is offered as `prefix` plus its own name, with its own description and schemas. The app doesn't
+  connect at startup, so a slow or stopped server never holds up your app.
+- A call goes to that server, and its answer comes back to the agent as it was sent, cut at
+  `max_result`. Answers sent as server-sent events, as Snowflake does, are read to the end.
+- `include=` (names or `*` patterns, all by default) and `exclude=` pick the tools.
+- Read-only stays the default. A tool is offered when the server marks it `readOnlyHint`, or when
+  you vouch for it with `read_only=True` or `read_only=[names]`. Any other tool is offered only
+  with `allow_writes=True` on `add_mcp()`, and skipped tools are logged as `mcp.remote_tool_skipped`.
+- Signing in to the other server: `token=` is sent as a bearer token, and can be a function (async
+  or not) that returns a fresh token, for OAuth tokens that expire. With `forward_auth=True` the
+  caller's own `Authorization` header goes instead, so the other server answers as that user.
+- If the other server can't be reached, your own tools are still listed, the failure is logged as
+  `mcp.remote_unavailable`, and a call returns a tool error.
+- It uses only the standard library and speaks the `initialize` handshake (2025-11-25 and older),
+  keeping the session id the server hands out.
+
+`add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_",
+forward_auth=False)` points at Databricks' managed MCP server for a Genie space
+(`https://<workspace>/api/2.0/mcp/genie/<space_id>`). The space id is on the space's Settings tab,
+and a workspace admin has to turn on managed MCP servers. Pass `connection=` a
+`DatabricksSQLDatabase` to reuse its host and access token. Genie only reads data, so its tools are
+offered as read-only (Databricks documents that it queries data and doesn't write to tables). Its
+tool, `query_space_<space_id>`, takes a question and an optional `conversation_id` to continue a
+conversation, so it is offered as `genie_query_space_<space_id>`.
+
+`add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None,
+token_type=None, prefix="cortex_", read_only=None, forward_auth=False, timeout=900)` points at a
+Snowflake-managed MCP server made with `CREATE MCP SERVER`. Pass `connection=` a
+`SnowflakeDatabase` to reuse its account. Snowflake doesn't mark tools read-only, so name the ones
+that only read (Cortex Analyst and Cortex Search tools) in `read_only=[...]`. A SQL execution or
+agent tool needs `allow_writes=True`. The user behind the token needs a default warehouse, and a
+programmatic access token needs a network policy that lets your server's address in.
+
 ## Limits and safety
 
 | Setting | Default | What it does |
@@ -237,6 +304,10 @@ These tools are audited and limited like every other tool call.
 The app's own `max_body_bytes`, `request_timeout` and middleware apply to the endpoint and
 to each call. A tool call doesn't take a second `max_concurrency` slot, so a busy app can't
 stall on its own tool calls.
+
+`CSRFMiddleware` needs `/mcp` in `exempt_paths`, because agents send a bearer token rather than
+cookies and the endpoint refuses requests from browser origins. The calls the endpoint makes to
+the app for each tool pass the CSRF check by themselves.
 
 Rate limits apply to the call to `/mcp` and to each route a tool calls. A custom
 `RateLimitMiddleware(key_func=...)` can tell tool calls apart: their scope carries
@@ -388,5 +459,8 @@ order and resources in URI order.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.
+- `mcp.add_remote(url, *, name=None, prefix="", token=None, headers=None, include="*", exclude=(), read_only=None, forward_auth=False, timeout=120.0)`: tools from another MCP server; returns the `RemoteServer`.
+- `mcp.add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", forward_auth=False, timeout=120.0)`: a Databricks Genie space's tools.
+- `mcp.add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None, token_type=None, prefix="cortex_", include="*", read_only=None, forward_auth=False, timeout=900.0)`: a Snowflake-managed MCP server's tools.
 - `cheema mcp [APP] [--path PATH] [--token-env VAR] [--check]`: serves the endpoint over stdio, or with `--check` lists what it offers and warns about likely problems.
 - `cheema.testing.MCPTestClient(app, path="/mcp", *, token=None, headers=None)`: calls the endpoint as an agent does, in tests; raises `cheema.testing.MCPError` on protocol errors.
