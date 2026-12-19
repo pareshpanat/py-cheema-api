@@ -149,7 +149,7 @@ def _command_schema(cmd: Any) -> tuple[dict[str, Any], list[str]]:
             continue
         annotation = hints.get(param.name, param.annotation)
         convert, many = _converter(annotation)
-        kind = {int: "integer", float: "number"}.get(convert, "string")
+        kind = "integer" if convert is int else "number" if convert is float else "string"
         if annotation is bool or isinstance(param.default, bool):
             kind = "boolean"
         schema: dict[str, Any] = {"type": "array", "items": {"type": kind}} if many else {"type": kind}
