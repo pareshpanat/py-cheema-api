@@ -143,7 +143,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ## What's New
 
-### v1.3.0
+### v1.2.1
 
 Tools from other MCP servers, with presets for Databricks Genie and Snowflake Cortex, plus two fixes to the MCP endpoint from 1.2.0. See `docs/mcp.md`.
 
@@ -385,10 +385,10 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.3.0
+- Current status: v1.2.1
 
 ## Known issues
-These affect v1.3.0 and earlier. Each has a workaround you can use now.
+These affect v1.2.1 and earlier. Each has a workaround you can use now.
 
 - **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
 

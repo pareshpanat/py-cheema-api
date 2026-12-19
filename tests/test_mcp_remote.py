@@ -100,7 +100,7 @@ def upstream():
 
 
 def make_app(**kwargs):
-    app = Cheema(title="Shop", version="1.3.0")
+    app = Cheema(title="Shop", version="1.2.1")
     mcp = app.add_mcp(**kwargs)
 
     @mcp.tool
@@ -253,7 +253,7 @@ def test_remote_server_checks_its_settings():
 # -- fixes ----------------------------------------------------------------------------------
 
 def test_an_ops_tool_refused_by_the_actuator_is_not_a_bad_mcp_token():
-    app = Cheema(title="Shop", version="1.3.0")
+    app = Cheema(title="Shop", version="1.2.1")
     act = app.add_actuator(include=["health", "metrics"], auth=lambda req: req.headers.get("x-ops-token") == "ops")
     mcp = app.add_mcp(auth=fixed_token_auth(TOKEN), resource_url="https://shop.example.com/mcp", forward_headers=["x-ops-token"])
     mcp.add_ops(act, include=["metrics"])
