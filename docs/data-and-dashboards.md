@@ -99,6 +99,32 @@ Two things to know:
 
 `is_table(value)` tells you whether Cheema will treat a value as a table, and `iter_rows(value)` iterates any of the above (or a list or async generator) in your own code.
 
+## What Cheema can do with data
+
+- Stream a table of any size out of an API as CSV, NDJSON or one JSON array, from a list, a generator, an async generator or a table, without holding it in memory. Memory stays flat as rows grow.
+- Let the client pick the format with `?format=` or `Accept`, and write spreadsheet-safe CSV (formula escaping on by default).
+- Accept the result of pandas, polars, pyarrow, DuckDB or a DB-API cursor straight from a handler, without importing any of them, so a service that only passes data through installs none of them.
+- Put a login-protected dashboard (Streamlit, or any mounted ASGI app) next to the API under one session.
+- Run on the standard library alone: about 1.2 MB installed, no required dependencies.
+
+Cheema moves and serves rows. It does not filter, group, join or compute on them, and it has no DataFrame or array type. Keep pandas, polars or DuckDB for that work, and let Cheema stream what they return.
+
+### Streaming export compared with pandas
+
+Exporting 1,000,000 rows of four columns (int, string, float, bool) from a Python generator, Python 3.13, median of 3 runs, one machine, written to a null sink. Reproduce with `python benchmarks/bench_data_export.py`.
+
+| | Cheema | pandas 3.1 (build DataFrame, then write) |
+|---|---:|---:|
+| CSV | 1.77 s | 1.56 s |
+| NDJSON | 3.92 s | 1.33 s |
+| Peak memory | 30 MB | 855 MB |
+| Installed size | about 1.2 MB, no dependencies | about 98 MB for pandas and numpy |
+
+- Memory is the difference: Cheema's peak stayed at about 30 MB however many rows it wrote, while pandas needs the whole table in memory first.
+- CSV takes about the same time. pandas is about 3x faster at NDJSON, and faster whenever the data is already in a DataFrame.
+- Cheema's CSV uses `\r\n` line endings, so the same rows are about 3% larger than pandas's output.
+- This measures export only, on one machine and schema. It is not a comparison of compute.
+
 ## A login gate for mounted apps
 
 Cheema's middleware runs in front of mounted apps, but route dependencies don't. `mount(..., auth=...)` fills that gap: the gate runs before every HTTP request and WebSocket connection reaches the mounted app.

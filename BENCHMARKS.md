@@ -150,6 +150,35 @@ dataclasses, TypedDicts or pydantic fields still use the general path and do
 not get this speedup. Declaring a very large body as a pydantic `BaseModel` is
 still an option, and cheema accepts it.
 
+## Published results: streaming export vs pandas
+
+`benchmarks/bench_data_export.py` exports rows from a generator through
+`CSVResponse` and `NDJSONResponse`, and through pandas (`DataFrame(rows)` then
+`to_csv` / `to_json(orient="records", lines=True)`). Each engine runs in its own
+subprocess so peak RSS is not shared. 1,000,000 rows of 4 columns (int, string,
+float, bool), Python 3.13, median of 3 runs, null sink, one sandbox machine.
+
+| Metric | Cheema | pandas 3.1 |
+|---|---:|---:|
+| CSV, 1M rows | 1.77 s | 1.56 s |
+| NDJSON, 1M rows | 3.92 s | 1.33 s |
+| Peak RSS | 30 MB | 855 MB |
+| Installed size | about 1.2 MB, no dependencies | about 98 MB (pandas and numpy only) |
+| Cold import | about 0.14 s | about 0.27 s |
+
+Reading the table:
+
+- The win is memory. Cheema streams in batches, so peak memory did not grow
+  with the row count, where pandas holds the whole table.
+- CSV is close. pandas is about 12% faster here.
+- **pandas is about 3x faster at NDJSON**, and faster whenever the data is
+  already in a DataFrame. This is a loss and is reported as one.
+- Cheema's CSV uses `\r\n`, so its output is about 3% larger for the same rows.
+- Not measured: network, a real ASGI server, other schemas, wide tables,
+  compute (filter, group, join), or other pandas-free libraries.
+- Cheema has no DataFrame or array type, so this is not a pandas or numpy
+  replacement. It compares the export path only.
+
 ## Reproducibility
 
 Ship `benchmarks/bench_runtime.py` results as JSON alongside a `baseline.json`

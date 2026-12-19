@@ -112,6 +112,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 ### Data and dashboards
 - Streaming `CSVResponse`, `NDJSONResponse` and `JSONArrayResponse` from lists, generators and async generators, with `table_response()` picking the format from `?format=` or `Accept`, with formula escaping on by default so spreadsheets show typed text as text
 - Return a pandas or polars DataFrame, a pyarrow Table, a DuckDB relation or a DB-API cursor from a handler and it streams as JSON, CSV or NDJSON, with none of those libraries imported
+- Memory stays flat on large exports: 1,000,000 rows streamed at a peak of about 30 MB, against about 855 MB for pandas ([benchmark](BENCHMARKS.md#published-results-streaming-export-vs-pandas)); Cheema streams rows but does not compute on them, so keep pandas, polars or DuckDB for that
 - Login gate for mounted apps (`app.mount(..., auth=login_required(login_url="/login"))`) that reuses the session login, WebSockets included
 - `mount_streamlit(app, "/dash", "dash.py")` with the `[streamlit]` extra: Streamlit's runtime starts and stops with the app, under the same login
 
