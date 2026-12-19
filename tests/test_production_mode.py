@@ -30,6 +30,7 @@ from cheema.testing import TestClient
 
 STRONG = "k3Y-" + "abcdefghijklmnopqrstuvwxyz0123456789"
 QUIET = dict(docs_url=None, redoc_url=None, openapi_url=None)
+STRICT = SecurityPolicy.strict()
 
 
 @pytest.fixture(autouse=True)
@@ -85,7 +86,7 @@ def test_production_reads_the_profiles_of_the_apps_config(monkeypatch, tmp_path)
 
 # -- deny by default ----------------------------------------------------------------------------
 def test_routes_without_auth_are_listed():
-    app = Cheema(production=True, **QUIET)
+    app = Cheema(production=True, security=STRICT, **QUIET)
 
     @app.get("/orders")
     async def orders():
@@ -103,7 +104,7 @@ def test_routes_without_auth_are_listed():
 
 
 def test_known_auth_dependencies_cover_a_route():
-    app = Cheema(production=True, **QUIET)
+    app = Cheema(production=True, security=STRICT, **QUIET)
     jwt = jwt_auth(STRONG)
 
     @app.get("/a")
@@ -129,7 +130,7 @@ def test_known_auth_dependencies_cover_a_route():
 
 
 def test_public_marks_a_route_either_side_of_the_route_decorator():
-    app = Cheema(production=True, **QUIET)
+    app = Cheema(production=True, security=STRICT, **QUIET)
 
     @app.get("/health")
     @public
@@ -146,7 +147,7 @@ def test_public_marks_a_route_either_side_of_the_route_decorator():
 
 def test_app_and_router_dependencies_cover_their_routes():
     jwt = jwt_auth(STRONG)
-    app = Cheema(production=True, dependencies=[Depends(jwt)], **QUIET)
+    app = Cheema(production=True, security=STRICT, dependencies=[Depends(jwt)], **QUIET)
 
     @app.get("/x")
     async def x():
@@ -154,7 +155,7 @@ def test_app_and_router_dependencies_cover_their_routes():
 
     assert "route_without_auth" not in codes(app)
 
-    app2 = Cheema(production=True, **QUIET)
+    app2 = Cheema(production=True, security=STRICT, **QUIET)
     router = APIRouter(dependencies=[Depends(jwt)])
 
     @router.get("/y")
@@ -166,7 +167,7 @@ def test_app_and_router_dependencies_cover_their_routes():
 
 
 def test_auth_check_marks_your_own_dependency_or_middleware():
-    app = Cheema(production=True, **QUIET)
+    app = Cheema(production=True, security=STRICT, **QUIET)
 
     @auth_check
     async def session_user(req):
@@ -178,7 +179,7 @@ def test_auth_check_marks_your_own_dependency_or_middleware():
 
     assert "route_without_auth" not in codes(app)
 
-    app2 = Cheema(production=True, **QUIET)
+    app2 = Cheema(production=True, security=STRICT, **QUIET)
 
     @app2.get("/all")
     async def everything():
@@ -196,7 +197,7 @@ def test_auth_check_marks_your_own_dependency_or_middleware():
 
 
 def test_public_paths_and_turning_deny_by_default_off():
-    app = Cheema(production=True, security=SecurityPolicy(public_paths=["/public/*", "/about"]), **QUIET)
+    app = Cheema(production=True, security=SecurityPolicy.strict(public_paths=["/public/*", "/about"]), **QUIET)
 
     @app.get("/public/{name}")
     async def pub(name: str):
@@ -207,7 +208,7 @@ def test_public_paths_and_turning_deny_by_default_off():
         return "hi"
 
     assert "route_without_auth" not in codes(app)
-    app2 = Cheema(production=True, security=SecurityPolicy(deny_by_default=False), **QUIET)
+    app2 = Cheema(production=True, **QUIET)  # deny by default is off unless you opt in
 
     @app2.get("/open")
     async def opened():
@@ -217,7 +218,7 @@ def test_public_paths_and_turning_deny_by_default_off():
 
 
 def test_framework_routes_count_as_covered():
-    app = Cheema(production=True, **QUIET)
+    app = Cheema(production=True, security=STRICT, **QUIET)
     app.add_actuator(include=["health", "info", "metrics"], auth=lambda r: False)
     app.add_readiness_route()
     app.add_status_route(auth=lambda r: False)
@@ -228,16 +229,16 @@ def test_framework_routes_count_as_covered():
 
 
 def test_a_cheema_app_mounted_with_auth_is_covered():
-    child = Cheema(production=True)  # its docs are behind the parent's gate too
+    child = Cheema(production=True, security=STRICT)  # its docs are behind the parent's gate too
 
     @child.get("/inside")
     async def inside():
         return {}
 
-    parent = Cheema(production=True, **QUIET)
+    parent = Cheema(production=True, security=STRICT, **QUIET)
     parent.mount("/child", child, auth=lambda r: True)
     assert errors(child) == []
-    other = Cheema(production=True, **QUIET)
+    other = Cheema(production=True, security=STRICT, **QUIET)
     other.mount("/open", Cheema(**QUIET))
     assert "mount_without_auth" in codes(other, "warning")
 
@@ -338,6 +339,7 @@ def test_policy_validates_the_check_mode():
 
 # -- refusing to start --------------------------------------------------------------------------
 def unsafe_app(**kwargs):
+    kwargs.setdefault("security", STRICT)
     app = Cheema(production=True, **kwargs)
 
     @app.get("/orders")
@@ -345,6 +347,36 @@ def unsafe_app(**kwargs):
         return []
 
     return app
+
+
+def test_by_default_production_only_warns_and_changes_nothing(caplog, monkeypatch):
+    monkeypatch.setenv("CHEEMA_PROFILE", "prod")
+    app = Cheema()
+    app.use_asgi(CORSMiddleware())
+    app.use_asgi(SessionMiddleware("changeme"))
+
+    @app.get("/orders")
+    async def orders():
+        return []
+
+    assert app.production is True
+    assert "route_without_auth" not in codes(app)  # deny by default is opt-in
+    assert {"weak_secret", "cors_any_origin", "docs_public"} <= set(errors(app))
+    with caplog.at_level(logging.WARNING, logger="cheema.events"), TestClient(app) as c:
+        r = c.get("/orders")
+        assert r.status_code == 200
+        assert "x-content-type-options" not in r.headers  # headers are opt-in
+        assert c.get("/docs").status_code == 200
+    logged = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "the API docs and schema are open to everyone" in logged
+    assert asyncio.run(call(app, "/orders"))[0] == 200
+
+
+def test_strict_turns_on_three_options():
+    policy = SecurityPolicy.strict(headers=False)
+    assert (policy.deny_by_default, policy.headers, policy.startup_check) == (True, False, "refuse")
+    default = SecurityPolicy()
+    assert (default.deny_by_default, default.headers, default.startup_check) == (False, False, "warn")
 
 
 def test_startup_refuses_and_names_each_fix():
@@ -369,7 +401,7 @@ def test_requests_get_503_when_the_lifespan_never_ran():
 
 
 def test_warn_mode_and_the_env_override_start_anyway(monkeypatch, caplog):
-    app = unsafe_app(security=SecurityPolicy(startup_check="warn"))
+    app = unsafe_app(security=SecurityPolicy.strict(startup_check="warn"))
     with caplog.at_level(logging.WARNING, logger="cheema.events"), TestClient(app) as c:
         assert c.get("/orders").status_code == 200
     assert any("no auth check" in r.getMessage() for r in caplog.records)
@@ -382,6 +414,7 @@ def test_warn_mode_and_the_env_override_start_anyway(monkeypatch, caplog):
 
 
 def secure_app(**kwargs):
+    kwargs.setdefault("security", STRICT)
     app = Cheema(production=True, **QUIET, **kwargs)
     jwt = jwt_auth(STRONG)
 
@@ -493,6 +526,8 @@ def test_cli_security_command(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "path", list(sys.path))
     assert main(["security", "unsafe_main:app", "--app-dir", str(tmp_path)]) == 1
     out = capsys.readouterr().out
-    assert "error: [route_without_auth]" in out and "production mode is off" in out
-    assert main(["security", "safe_main:app", "--app-dir", str(tmp_path)]) == 0
+    assert "error: [docs_public]" in out and "route_without_auth" not in out and "production mode is off" in out
+    assert main(["security", "unsafe_main:app", "--app-dir", str(tmp_path), "--strict"]) == 1
+    assert "error: [route_without_auth]" in capsys.readouterr().out
+    assert main(["security", "safe_main:app", "--app-dir", str(tmp_path), "--strict"]) == 0
     assert build_parser().parse_args(["run", "main:app", "--production"]).production is True

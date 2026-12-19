@@ -23,7 +23,7 @@ python -m cheema run main:app       # same, without the console script
 - `cheema openapi main:app > openapi.json` writes the OpenAPI document without starting a server (options: `--app-dir`, `--factory`, `--output`/`-o`, `--indent`; `0` for compact JSON). `cheema --version` prints the installed version.
 
 ## Production startup
-- Turn production mode on with `CHEEMA_ENV=production`, a `prod` profile or `cheema run --production`: routes need auth unless marked `@public`, unsafe settings stop the app at startup with a list of fixes, and security headers are added. Run `cheema security main:app` in CI first. See [Production mode](production.md).
+- Turn production mode on with `CHEEMA_ENV=production`, a `prod` profile or `cheema run --production`: the app logs a warning with the fix for each unsafe setting. `SecurityPolicy.strict()` makes it refuse to start instead, require auth on every route unless `@public`, and add security headers. Run `cheema security main:app` in CI. See [Production mode](production.md).
 - Use multiple workers based on CPU and latency profile
 - Set explicit timeout/body/concurrency limits in `Cheema(...)`
 - Enable health checks via lightweight route (`/ping`)
@@ -35,7 +35,7 @@ python -m cheema run main:app       # same, without the console script
 - Expose only required port
 
 ## Security deployment
-- Set `CHEEMA_ALLOWED_HOSTS=api.example.com` so production mode adds a host check, or enable `TrustedHostMiddleware` yourself
+- Set `CHEEMA_ALLOWED_HOSTS=api.example.com` so production mode adds a host check, or add `TrustedHostMiddleware` yourself
 - Enforce HTTPS at edge
 - Use secure cookie settings in `SessionMiddleware`
 - Rotate JWT keys and secrets

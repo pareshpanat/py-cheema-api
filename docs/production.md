@@ -1,21 +1,22 @@
 # Production mode
 
-Production mode makes an app secure by default. When it is on, the app:
+Production mode checks an app's security settings when it starts and tells you what to fix.
+By default it only logs warnings, so an app behaves exactly as it did before. Stricter
+protections are there when you opt in:
 
-1. **Denies by default.** Every route needs an auth check unless you mark it public, so a
-   forgotten check stops the app instead of leaving a route open.
-2. **Refuses unsafe settings at startup** and says exactly what to change: weak or well-known
-   secrets, CORS open to every website, API docs without `docs_auth`, an MCP endpoint
-   without `auth`, and debug or development settings.
-3. **Adds protections:** browser security headers on every response, `Cache-Control: no-store`
-   on replies to signed-in requests, and a host check when you list your hosts.
+| Opt-in | What it does |
+|---|---|
+| `SecurityPolicy(startup_check="refuse")` | stops the app at startup instead of warning, with the list of fixes |
+| `SecurityPolicy(deny_by_default=True)` | every route needs an auth check unless you mark it `@public` |
+| `SecurityPolicy(headers=True)` | adds `SecurityHeadersMiddleware` to every response |
+| `SecurityPolicy(allowed_hosts=[...])` or `CHEEMA_ALLOWED_HOSTS` | adds `TrustedHostMiddleware` |
+| `SecurityPolicy.strict()` | the first three together |
 
 Attackers now scan the internet with AI tools and try weak settings within hours of an app
-going live, and many apps are written with AI help that skips security setup. Production mode
-makes the safe setup the one you get without asking.
+going live, and many apps are written with AI help that skips security setup. The check makes
+those settings visible before an attacker finds them.
 
-The checks run once, when the app starts, so requests cost nothing extra. Apps that aren't in
-production mode behave exactly as before.
+The check runs once, when the app starts, so requests cost nothing extra.
 
 ## Turning it on
 
@@ -30,19 +31,56 @@ Production mode is on when any of these holds, checked in this order:
 `cheema run main:app --production` sets `CHEEMA_ENV=production` for you. `app.production` tells
 you whether it is on.
 
+Findings are logged as `security.startup_check` events on the `cheema.events` logger (errors at
+`ERROR`, the rest at `WARNING`). Logging is quiet until you set it up, for example with
+`Cheema(log_format="json")`, so run `cheema security` to see them on the command line.
+
 ## Before you deploy: `cheema security`
 
 ```bash
-cheema security main:app
+cheema security main:app            # what the startup check finds
+cheema security main:app --strict   # as SecurityPolicy.strict() would, routes without auth included
 ```
 
-prints what production mode would refuse and warn about, whatever environment you run it in, and
-exits with code 1 when it would refuse to start. Run it in CI to catch a new open route before it
-ships. In code, `app.security_report()` returns the same findings.
+prints each finding with its fix, whatever environment you run it in, and exits with code 1 when
+a finding is an error. Run it in CI. In code, `app.security_report()` returns the same findings.
 
-## Deny by default
+## What the check finds
 
-These count as an auth check on a route:
+Errors are the findings that `startup_check="refuse"` stops the app for:
+
+| Code | Found when | Fix |
+|---|---|---|
+| `weak_secret` | a `SessionMiddleware` secret or an HMAC `jwt_auth` secret is shorter than 32 characters, a well-known value such as `changeme`, or repeats a few characters | load a random secret from the environment: `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `cors_any_origin` | `CORSMiddleware` allows every origin (`"*"`, origins left out, or a regex that matches any site) | list your sites in `allow_origins` |
+| `docs_public` | `/docs`, `/redoc` or `/openapi.json` is on without `docs_auth` | `Cheema(docs_auth=...)`, turn them off, or `SecurityPolicy(public_docs=True)` for a public API |
+| `mcp_without_auth` | `app.add_mcp()` has no `auth` | `add_mcp(auth=jwt_auth(...), resource_url=...)` |
+| `mcp_fixed_token` | the MCP endpoint uses `fixed_token_auth`, which is for tests | a real token check |
+| `debug_mode` | `CHEEMA_DEBUG` is on, or the app runs under `cheema dev` | serve with `cheema run` |
+| `route_without_auth` | only with `deny_by_default=True`: a route has no auth check and isn't public | add an auth dependency or `@public` |
+
+Warnings:
+
+| Code | Found when |
+|---|---|
+| `no_allowed_hosts` | no host list (`CHEEMA_ALLOWED_HOSTS` or `SecurityPolicy(allowed_hosts=...)`) and no `TrustedHostMiddleware` |
+| `no_rate_limit` | no `RateLimitMiddleware` |
+| `session_cookie_not_secure` | `SessionMiddleware` without `https_only=True` |
+| `debug_logging` | the `cheema` logger is at `DEBUG`, which can write request data to logs |
+| `actuator_details_public` | `add_actuator(show_details="always")` |
+| `mount_without_auth` | only with `deny_by_default=True`: a mounted app has no `auth=` gate |
+
+With `startup_check="refuse"`, an error raises `InsecureSettingsError` during startup, so the
+server prints the whole list and stops. If the server skips the lifespan startup, the app runs
+the check on its first request and answers 503 until the settings are fixed.
+`CHEEMA_SECURITY_CHECK=warn` (or `off`, or `refuse`) overrides `startup_check` without a code
+change, for the day you must deploy before you can fix a finding.
+
+`cheema worker`, `cheema cmd` and `cheema mcp` (stdio) serve no HTTP, so they skip the check.
+
+## Deny by default (opt-in)
+
+With `SecurityPolicy(deny_by_default=True)`, these count as an auth check on a route:
 
 - `jwt_auth`, `api_key_auth`, `bearer_auth`, the `oauth2_*` helpers, `websocket_token_auth`
   and `websocket_jwt_auth`, on the route or anywhere in its dependencies;
@@ -51,12 +89,13 @@ These count as an auth check on a route:
 - your own dependency, or an auth middleware that covers every route, marked with `@auth_check`;
 - a `Cheema` app mounted under another with `app.mount(prefix, child, auth=...)`.
 
-Mark routes that are meant to be open with `@public`, above or below the route decorator:
+Mark routes that are meant to be open with `@public`, above or below the route decorator, or
+list path patterns with `SecurityPolicy(public_paths=["/health", "/public/*"])`:
 
 ```python
-from cheema import Cheema, Depends, auth_check, jwt_auth, public
+from cheema import Cheema, Depends, SecurityPolicy, auth_check, jwt_auth, public
 
-app = Cheema(production=True, docs_auth=admin_only)
+app = Cheema(docs_auth=admin_only, security=SecurityPolicy.strict())
 user = jwt_auth(os.environ["JWT_SECRET"])
 
 @app.get("/health")
@@ -73,46 +112,33 @@ async def session_user(request):  # your own check
     ...
 ```
 
-or list path patterns: `SecurityPolicy(public_paths=["/health", "/public/*"])`.
-
 The framework's own routes are already covered: actuator endpoints check their own `auth`,
 `add_readiness_route()` is open (it only says up or down), `add_status_route(auth=...)` checks
-its gate, and the MCP endpoint checks its `auth` (an MCP endpoint without one is reported on
-its own). `add_status_route()` without `auth` is reported, because it shows the app's routes and
-middleware to everyone. Static files from `mount_static()` are treated as public. Mounted apps
-without `auth=` get a warning, since they may check access themselves.
+its gate, and the MCP endpoint checks its `auth`. `add_status_route()` without `auth` is
+reported, because it shows the app's routes and middleware to everyone. Static files from
+`mount_static()` are treated as public.
 
-## What the startup check refuses
+## Security headers (opt-in)
 
-| Code | Refused when | Fix |
-|---|---|---|
-| `route_without_auth` | a route has no auth check and isn't public | add an auth dependency or `@public` |
-| `weak_secret` | a `SessionMiddleware` secret or an HMAC `jwt_auth` secret is shorter than 32 characters, a well-known value such as `changeme`, or repeats a few characters | load a random secret from the environment: `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `cors_any_origin` | `CORSMiddleware` allows every origin (`"*"`, origins left out, or a regex that matches any site) | list your sites in `allow_origins` |
-| `docs_public` | `/docs`, `/redoc` or `/openapi.json` is on without `docs_auth` | `Cheema(docs_auth=...)`, turn them off, or `SecurityPolicy(public_docs=True)` for a public API |
-| `mcp_without_auth` | `app.add_mcp()` has no `auth` | `add_mcp(auth=jwt_auth(...), resource_url=...)` |
-| `mcp_fixed_token` | the MCP endpoint uses `fixed_token_auth`, which is for tests | a real token check |
-| `debug_mode` | `CHEEMA_DEBUG` is on, or the app runs under `cheema dev` | serve with `cheema run` |
+`SecurityPolicy(headers=True)` adds `SecurityHeadersMiddleware` at startup, and you can add it
+in any mode with `app.use_asgi(SecurityHeadersMiddleware())`. It sets
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`,
+a `Permissions-Policy` that turns off camera, microphone, location and payment, a
+`Content-Security-Policy` that lets nothing load or frame JSON responses, and
+`Strict-Transport-Security` (one year) on HTTPS requests. Replies to requests with an
+`Authorization` header get `Cache-Control: no-store` unless they set their own. A header your
+route already sets is kept, and `None` leaves one out:
+`SecurityPolicy(headers={"frame_options": "SAMEORIGIN"})`.
 
-And what it only warns about:
+`SecurityPolicy(allowed_hosts=["api.example.com", "*.example.org"])`, or
+`CHEEMA_ALLOWED_HOSTS=api.example.com`, adds `TrustedHostMiddleware`; other `Host` headers get a
+400. Both middlewares go just inside `ProxyHeadersMiddleware` when you have one, so they see the
+scheme and host your proxy forwarded, and neither is added twice.
 
-| Code | Warned when |
-|---|---|
-| `no_allowed_hosts` | no host list (`CHEEMA_ALLOWED_HOSTS` or `SecurityPolicy(allowed_hosts=...)`) and no `TrustedHostMiddleware` |
-| `no_rate_limit` | no `RateLimitMiddleware` |
-| `session_cookie_not_secure` | `SessionMiddleware` without `https_only=True` |
-| `debug_logging` | the `cheema` logger is at `DEBUG`, which can write request data to logs |
-| `actuator_details_public` | `add_actuator(show_details="always")` |
-| `mount_without_auth` | a mounted app has no `auth=` gate |
-
-The refusal is an `InsecureSettingsError` raised during startup, so the server prints the whole
-list and stops. Every finding is also logged as a `security.startup_check` event. If the server
-skips the lifespan startup, the app runs the check on its first request and answers 503 until the
-settings are fixed.
-
-Rate limits aren't switched on for you, because behind a proxy without `ProxyHeadersMiddleware`
-every client shares the proxy's address and a default limit would throttle everyone together.
-Add one with a key per signed-in user or per address:
+Rate limits stay yours to add, because behind a proxy without `ProxyHeadersMiddleware` every
+client shares the proxy's address. `rate_limit_key` gives each `Authorization` token its own
+bucket (it keeps a hash, never the token) and counts anonymous callers by IP address:
 
 ```python
 from cheema import ProxyHeadersMiddleware, RateLimitMiddleware, rate_limit_key
@@ -121,56 +147,20 @@ app.use_asgi(ProxyHeadersMiddleware(trusted_cidrs=["10.0.0.0/8"]))
 app.use_asgi(RateLimitMiddleware(max_requests=300, window_seconds=60, key_func=rate_limit_key))
 ```
 
-`rate_limit_key` gives each `Authorization` token its own bucket (it keeps a hash, never the
-token) and counts anonymous callers by IP address.
-
-## Protections added at startup
-
-- `SecurityHeadersMiddleware`: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-  `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`,
-  a `Permissions-Policy` that turns off camera, microphone, location and payment, a
-  `Content-Security-Policy` that lets nothing load or frame JSON responses, and
-  `Strict-Transport-Security` (one year) on HTTPS requests. Replies to requests with an
-  `Authorization` header get `Cache-Control: no-store` unless they set their own. A header your
-  route already sets is kept. Use it in development too with `app.use_asgi(SecurityHeadersMiddleware())`.
-- `TrustedHostMiddleware` for the hosts in `CHEEMA_ALLOWED_HOSTS` (comma-separated,
-  `*.example.com` for subdomains) or `SecurityPolicy(allowed_hosts=[...])`. Other `Host`
-  headers get a 400.
-
-Both go just inside `ProxyHeadersMiddleware` when you have one, so they see the scheme and host
-your proxy forwarded. Neither is added twice if you added it yourself.
-
-Body size limits (`max_body_bytes`, 1 MB by default), multipart limits, request timeouts and
-concurrency limits are on in every mode already.
-
-## Changing the defaults: `SecurityPolicy`
-
-```python
-from cheema import Cheema, SecurityPolicy
-
-app = Cheema(security=SecurityPolicy(
-    public_paths=["/health", "/public/*"],
-    public_docs=True,                      # a public API with public docs
-    allowed_hosts=["api.example.com"],
-    headers={"frame_options": "SAMEORIGIN", "hsts_include_subdomains": True},
-    ignore=["no_rate_limit"],              # skip a finding by its code
-))
-```
+## `SecurityPolicy`
 
 | Field | Default | Meaning |
 |---|---|---|
-| `deny_by_default` | `True` | routes need an auth check or `@public` |
+| `startup_check` | `"warn"` | `"refuse"` stops the app on an error; `"off"` skips the check |
+| `deny_by_default` | `False` | routes need an auth check or `@public` |
 | `public_paths` | `()` | path patterns that count as public |
-| `headers` | `True` | add `SecurityHeadersMiddleware`; `False` to skip, or a dict of its options |
+| `headers` | `False` | add `SecurityHeadersMiddleware`; `True` or a dict of its options |
 | `allowed_hosts` | `None` | hosts for `TrustedHostMiddleware`; `None` reads `CHEEMA_ALLOWED_HOSTS` |
-| `public_docs` | `False` | allow the docs without `docs_auth` |
-| `startup_check` | `"refuse"` | `"warn"` logs findings and starts anyway; `"off"` skips the check |
+| `public_docs` | `False` | don't report the docs without `docs_auth` |
 | `ignore` | `()` | finding codes to skip |
 
-`CHEEMA_SECURITY_CHECK=warn` (or `off`) overrides `startup_check` without a code change, for the
-day you must deploy before you can fix a finding.
-
-`cheema worker`, `cheema cmd` and `cheema mcp` (stdio) serve no HTTP, so they skip the check.
+`SecurityPolicy.strict(**overrides)` sets `startup_check="refuse"`, `deny_by_default=True` and
+`headers=True`, and takes any field to change.
 
 ## Apps that call a language model: `cheema.llm`
 
