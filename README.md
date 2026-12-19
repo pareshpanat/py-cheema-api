@@ -487,6 +487,8 @@ Open:
 - http://127.0.0.1:8000/docs
 - http://127.0.0.1:8000/openapi.json
 
+Complete sample apps, with tests, are in the [py-cheema-api-sample](https://github.com/pareshpanat/py-cheema-api-sample) repository.
+
 ## Documentation Tracks
 - Docs home (GitHub Pages entry): `docs/index.md`
 - Complete API reference: `docs/api-reference.md`
