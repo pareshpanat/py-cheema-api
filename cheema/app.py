@@ -49,6 +49,15 @@ from .models import Model, compile_model_validator, compile_type_validator
 from .mounts import MountedLifespan, is_starlette_app
 from .openapi import build_openapi
 from .problem import ProblemDetailsResponse, problem_from_error
+from .production import (
+    InsecureSettingsError,
+    SecurityFinding,
+    SecurityPolicy,
+    _mark_gate,
+    apply_production_defaults,
+    is_production,
+    security_findings,
+)
 from .pydantic_compat import (
     dump_pydantic_model,
     is_pydantic_model_class,
@@ -244,7 +253,7 @@ def _sri_attrs(url: str) -> str:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -355,6 +364,14 @@ class Cheema:
         self._migrations: Any = None
         self._migrate_at_startup = False
         self.cache: CacheBackend = cache if cache is not None else default_cache
+        # Production mode: None means "decide from CHEEMA_ENV and the active profiles".
+        self._production: Optional[bool] = None if production is None else bool(production)
+        self._security_policy: SecurityPolicy = security if security is not None else SecurityPolicy()
+        self._security_checked = False
+        self._security_refusal: Optional[InsecureSettingsError] = None
+        self._actuators: list[Any] = []
+        # Set when a parent app mounts this one with auth=, which gates every route here.
+        self._gated_by_parent = False
         self.log_format = log_format
         if log_format:
             configure_logging(log_format, level=log_level, service=title, version=version)
@@ -839,6 +856,8 @@ class Cheema:
         self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
         if auth is not None:
             self._mount_auth[key] = auth
+            if isinstance(app, Cheema):
+                app._gated_by_parent = True
         else:
             self._mount_auth.pop(key, None)
         if self._forwards_lifespan(app, lifespan):
@@ -950,6 +969,8 @@ class Cheema:
         self._host_mounts.append((host_pattern.lower(), app))
         if auth is not None:
             self._mount_auth[("host", host_pattern.lower())] = auth
+            if isinstance(app, Cheema):
+                app._gated_by_parent = True
         else:
             self._mount_auth.pop(("host", host_pattern.lower()), None)
         if self._forwards_lifespan(app, lifespan):
@@ -1167,6 +1188,8 @@ class Cheema:
                     raise HTTPError(401, "Unauthorized status access")
             return await self._status_payload(extra)
 
+        if auth is not None:
+            _mark_gate(_status, "status")
         self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_status)
 
     async def _status_payload(self, extra: Optional[Callable[[], Any]] = None) -> dict[str, Any]:
@@ -1360,6 +1383,7 @@ class Cheema:
             admin_health_ttl=admin_health_ttl,
         )
         actuator.install()
+        self._actuators.append(actuator)
         return actuator
 
     def add_mcp(
@@ -1671,6 +1695,8 @@ class Cheema:
             results["status"] = "ok" if ok else "unavailable"
             return JSONResponse(results, status=200 if ok else 503, headers=[(b"cache-control", b"no-store")])
 
+        # A readiness probe answers load balancers, so it is open; it shows only up or down.
+        _mark_gate(_ready, "public")
         self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_ready)
 
     def state_dependency(self, name: str, *, default: Any = _STATE_MISSING, required: bool = True):
@@ -1823,6 +1849,11 @@ class Cheema:
                 self._startup_steps.append({"step": step, "seconds": round(time.perf_counter() - began, 6)})
 
         await timed("settings", self._bind_all_settings)
+        if not self._security_checked:
+            if self.production:
+                await timed("security", self._security_startup)
+            else:
+                self._security_checked = True
         await timed("state_resources", self._startup_state_resources)
         try:
             if self._migrations is not None and self._migrate_at_startup:
@@ -2240,7 +2271,47 @@ class Cheema:
 
     async def __call__(self, scope, receive, send):
         scope["cheema.problem_details"] = self._problem_details
+        if not self._security_checked and scope.get("type") in ("http", "websocket"):
+            if self.production:
+                # The server skipped the lifespan startup (or it never ran): check before serving.
+                try:
+                    await self._security_startup()
+                except InsecureSettingsError as exc:
+                    self._security_refusal = exc
+                    # Logging may not be set up, and nothing else would show why every request fails.
+                    error_logger.error("%s (answering 503 to every request)", exc)
+                    try:
+                        sys.stderr.write(f"cheema: {exc}\ncheema: answering 503 to every request until this is fixed\n")
+                        sys.stderr.flush()
+                    except Exception:  # pragma: no cover - a closed stderr
+                        pass
+            else:
+                self._security_checked = True
+        if self._security_refusal is not None and scope.get("type") in ("http", "websocket"):
+            await self._send_refusal(scope, send)
+            return
         await self._asgi_app(scope, receive, send)
+
+    async def _security_startup(self) -> None:
+        self._security_checked = True
+        apply_production_defaults(self)
+
+    async def _send_refusal(self, scope, send) -> None:
+        if scope.get("type") == "websocket":
+            await send({"type": "websocket.close", "code": 1011})
+            return
+        body = b'{"detail":"Service Unavailable"}'
+        await send({"type": "http.response.start", "status": 503, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+    @property
+    def production(self) -> bool:
+        """Whether production mode is on: ``Cheema(production=...)``, else ``CHEEMA_ENV`` or a ``prod`` profile."""
+        return is_production(self)
+
+    def security_report(self, policy: Optional[SecurityPolicy] = None) -> list[SecurityFinding]:
+        """What production mode would refuse (``level="error"``) or warn about for this app, whatever mode it runs in."""
+        return security_findings(self, policy or self._security_policy)
 
     async def _drain_inflight_requests(self):
         if self._inflight_http <= 0:

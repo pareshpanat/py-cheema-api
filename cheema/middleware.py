@@ -684,6 +684,81 @@ class TrustedHostMiddleware:
         return wrapped
 
 
+class SecurityHeadersMiddleware:
+    """Add browser security headers to every HTTP response that doesn't set them already.
+
+    ``X-Content-Type-Options: nosniff``, ``X-Frame-Options: DENY``, ``Referrer-Policy``,
+    ``Cross-Origin-Opener-Policy``, ``Permissions-Policy`` and, on JSON responses, a
+    ``Content-Security-Policy`` that lets nothing load or frame them. ``Strict-Transport-Security``
+    is sent only on HTTPS requests (put ``ProxyHeadersMiddleware`` first behind a TLS proxy).
+    Responses to requests with an ``Authorization`` header get ``Cache-Control: no-store``
+    unless they set their own, so a shared cache never keeps one user's reply. A header the
+    route or an inner middleware set is left as it is; pass ``None`` to leave one out.
+    Production mode adds this middleware on its own (see ``docs/production.md``).
+    """
+
+    def __init__(
+        self,
+        *,
+        hsts_max_age: Optional[int] = 31_536_000,
+        hsts_include_subdomains: bool = False,
+        frame_options: Optional[str] = "DENY",
+        referrer_policy: Optional[str] = "strict-origin-when-cross-origin",
+        content_type_options: Optional[str] = "nosniff",
+        cross_origin_opener_policy: Optional[str] = "same-origin",
+        permissions_policy: Optional[str] = "camera=(), microphone=(), geolocation=(), payment=()",
+        json_csp: Optional[str] = "default-src 'none'; frame-ancestors 'none'",
+        no_store_when_authorized: bool = True,
+    ):
+        fixed: list[tuple[bytes, bytes]] = []
+        for name, value in (
+            (b"x-content-type-options", content_type_options),
+            (b"x-frame-options", frame_options),
+            (b"referrer-policy", referrer_policy),
+            (b"cross-origin-opener-policy", cross_origin_opener_policy),
+            (b"permissions-policy", permissions_policy),
+        ):
+            if value:
+                fixed.append((name, value.encode("latin1")))
+        self._fixed = fixed
+        self._hsts: Optional[bytes] = None
+        if hsts_max_age is not None and int(hsts_max_age) >= 0:
+            self._hsts = f"max-age={int(hsts_max_age)}{'; includeSubDomains' if hsts_include_subdomains else ''}".encode("ascii")
+        self._json_csp = json_csp.encode("latin1") if json_csp else None
+        self.no_store_when_authorized = bool(no_store_when_authorized)
+
+    def __call__(self, app: ASGIApp):
+        async def wrapped(scope, receive, send):
+            if scope.get("type") != "http":
+                await app(scope, receive, send)
+                return
+            https = scope.get("scheme") == "https"
+            authorized = self.no_store_when_authorized and any(k.lower() == b"authorization" for k, _ in scope.get("headers") or [])
+
+            async def send_wrapper(msg):
+                if msg.get("type") == "http.response.start":
+                    headers = list(msg.get("headers", []))
+                    present = {k.lower() for k, _ in headers}
+                    for name, value in self._fixed:
+                        if name not in present:
+                            headers.append((name, value))
+                    if https and self._hsts is not None and b"strict-transport-security" not in present:
+                        headers.append((b"strict-transport-security", self._hsts))
+                    if self._json_csp is not None and b"content-security-policy" not in present:
+                        content_type = next((v for k, v in headers if k.lower() == b"content-type"), b"").lower()
+                        if b"json" in content_type:
+                            headers.append((b"content-security-policy", self._json_csp))
+                    if authorized and b"cache-control" not in present:
+                        headers.append((b"cache-control", b"no-store"))
+                    msg = dict(msg)
+                    msg["headers"] = headers
+                await send(msg)
+
+            await app(scope, receive, send_wrapper)
+
+        return wrapped
+
+
 class MemorySessionBackend:
     def __init__(self):
         self._store: dict[str, tuple[dict[str, Any], Optional[float]]] = {}
@@ -746,6 +821,9 @@ class SessionMiddleware:
         self.backend = backend
         self.session_id_bytes = int(session_id_bytes)
         self._keys = [secret_key.encode("utf-8")] + [k.encode("utf-8") for k in (secret_key_fallbacks or [])]
+        from .production import _note_secret
+
+        _note_secret(self, secret_key, "SessionMiddleware secret_key")
 
     def _sign(self, value: str, key: bytes) -> str:
         msg = f"{self.signer_salt}.{value}".encode("utf-8")

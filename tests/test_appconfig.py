@@ -376,7 +376,8 @@ def test_from_config(tmp_path):
 def test_actuator_env_shows_config_with_sources(tmp_path, monkeypatch):
     write(tmp_path, "app.toml", '[database]\nurl = "postgresql://app:pw@db/shop"\npassword = "x"\napi_key = 12\nport = 5432\n')
     monkeypatch.delenv("CHEEMA_PROFILE", raising=False)
-    app = Cheema()
+    # A prod profile turns production mode on, which refuses public API docs.
+    app = Cheema(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_config(directory=tmp_path, environ={"CHEEMA_PROFILE": "prod"})
     app.add_actuator(include=["env"], auth=lambda r: True)
     with TestClient(app) as c:

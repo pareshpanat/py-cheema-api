@@ -46,6 +46,10 @@
 - Fail with policy close (`1008`) for unauthorized connections
 - Use subprotocol allow-lists where relevant
 
+## Production mode
+- `CHEEMA_ENV=production` (or a `prod` profile) makes the app deny by default, refuse weak secrets, open CORS, public docs and MCP without auth at startup, and add security headers. See [Production mode](production.md).
+- `cheema.llm` guards apps that call a language model: mark user and fetched text as untrusted, and check model output before it reaches SQL, a command, a URL or a page.
+
 ## Recommended defaults
 - Keep request size limits strict
 - Keep multipart file/part/field limits explicit

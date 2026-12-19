@@ -102,8 +102,12 @@ Cheema(
     license_info=None,
     openapi_tags=None,
     servers=None,
+    production=None,
+    security=None,
 )
 ```
+
+`production=True` turns production mode on (`False` turns it off; `None` reads `CHEEMA_ENV` and the active profiles) and `security=SecurityPolicy(...)` changes what it adds and checks. `app.production` says whether it is on and `app.security_report()` lists what it would refuse or warn about. See [Production mode](production.md).
 
 `lifespan` takes a function that receives the app and returns an async context manager (`@asynccontextmanager`), a sync context manager, or is an async or sync generator that yields once. Code before the `yield` runs at startup and code after it at shutdown. It may yield a dict; each key is set on `app.state` until shutdown:
 
@@ -667,6 +671,18 @@ class UserIn(Model):
 - `websocket_token_auth(query_param="token", scheme_name="WebSocketTokenAuth", auto_error=True)`
 - `websocket_jwt_auth(secret=None, query_param="token", scheme_name="WebSocketJWTAuth", issuer=None, audience=None, leeway=0, auto_error=True, algorithms=None, public_key=None, jwks_url=None, require_exp=True)`
 
+### Production mode
+
+- `public(fn)`: marks a route handler as open to everyone, so production mode lets it run without auth. Above or below the route decorator.
+- `auth_check(obj)`: marks your own auth dependency, or an auth middleware that covers every route, so production mode counts it.
+- `SecurityPolicy(deny_by_default=True, public_paths=(), headers=True, allowed_hosts=None, public_docs=False, startup_check="refuse", ignore=())`
+- `SecurityFinding(code, level, message, fix, items)`: one result of `app.security_report()`; `level` is `"error"` or `"warning"`.
+- `InsecureSettingsError`: raised at startup in production when a finding is an error; `findings` lists them.
+- `rate_limit_key(scope)`: a `RateLimitMiddleware` key with one bucket per `Authorization` token (hashed) and per IP address for anonymous callers.
+- `cheema.llm`: `untrusted()`, `UNTRUSTED_NOTICE`, `check_sql()`, `safe_argv()`, `check_url()`, `safe_html()`, `redact_secrets()` and `LLMOutputError`, for apps that call a language model.
+
+See [Production mode](production.md).
+
 ### JWKS cache
 
 - `JWKSCache(ttl_seconds=300, fetcher=None)`
@@ -683,6 +699,7 @@ Add middleware via `app.use(...)` or `app.use_asgi(...)`.
 - `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None)`: requests with an `Authorization` or `Cookie` header are passed through uncached, and responses with `Cache-Control: no-store` or `private`, or a `Set-Cookie` header, are not stored.
 - `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None, tags=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None, tags=None)`, `invalidate(tag=None, tags=None, prefix=None)` (returns the number removed) and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size`, `max_entries` and `tags`.
 - `TrustedHostMiddleware(allowed_hosts)`
+- `SecurityHeadersMiddleware(hsts_max_age=31536000, hsts_include_subdomains=False, frame_options="DENY", referrer_policy="strict-origin-when-cross-origin", content_type_options="nosniff", cross_origin_opener_policy="same-origin", permissions_policy="camera=(), microphone=(), geolocation=(), payment=()", json_csp="default-src 'none'; frame-ancestors 'none'", no_store_when_authorized=True)`: adds each header the response doesn't set already (`None` leaves one out). HSTS goes on HTTPS requests only, the CSP on JSON responses only, and `Cache-Control: no-store` on replies to requests with an `Authorization` header. Production mode adds it on its own.
 - `SessionMiddleware(secret_key, cookie_name="session", max_age=1209600, same_site="Lax", https_only=False, path="/", domain=None, http_only=True, partitioned=False, signer_salt="cheema.session", signer_digest="sha256", secret_key_fallbacks=None, backend=None, session_id_bytes=24)`: the cookie carries its signed issue time, and a cookie older than `max_age` seconds is ignored even if a client kept a copy.
 - `CSRFMiddleware(cookie_name="csrftoken", header_name="x-csrf-token", safe_methods=None, exempt_paths=None, use_session=True, session_key="csrf_token", same_site="Lax", https_only=False, path="/", domain=None)`
 - `HTTPSRedirectMiddleware(redirect_status_code=307, allowed_hosts=None)`: with `allowed_hosts` (same patterns as `TrustedHostMiddleware`) a request for any other host gets a 400 instead of a redirect; a `Host` header that isn't a plain host name or IP address with an optional port always gets a 400
