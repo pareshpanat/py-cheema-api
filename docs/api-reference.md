@@ -774,6 +774,7 @@ Guide: [Databases](databases.md).
 - `mcp.add_ops(actuator, include=("health", "info", "metrics", "circuitbreakers"))`: actuator endpoints as read-only tools (`get_health`, `get_metrics`, ...); also `scheduledtasks`, `startup`, `features`, `migrations`, `mappings`, `status`, `auditevents`, or `"*"`. Calls go through the actuator's routes and its `auth`; `env`, `threaddump`, `loggers`, `prometheus` and `admin` are never offered. The actuator must be on the app's port.
 - `mcp.add_jobs(*, scheduler=None, allow_run=False)`: `list_scheduled_jobs` and `get_job_queues` (each only when something is behind it); `allow_run=True` adds `run_scheduled_job(job, scheduler_name=None)` and needs `allow_writes=True`.
 - `mcp.add_commands(include)`: named `@app.command()` functions as tools (`seed-users` -> `seed_users`); needs `allow_writes=True`. Replies with `{"command", "result"}` or `{"command", "exit_code"}`; a non-zero exit code is a tool error.
+- `cheema mcp [APP] [--app-dir DIR] [--factory] [--profile NAMES] [--path PATH] [--token-env VAR] [--check]`: serves the app's MCP endpoint over stdio (one JSON-RPC message per line; the app's own output goes to stderr; no job workers, brokers or schedulers), or with `--check` lists tools, resources and prompts and warns past 40 tools, 8,000-character schemas, 1,000-character descriptions or write tools without `auth=` (exit code 1 on setup errors).
 - `mcp.tools` -> `{name: MCPTool}`; `MCPTool.definition()` is the tool as `tools/list` sends it. `cheema.mcp.protocol.SUPPORTED_VERSIONS` lists the protocol versions spoken.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: an `auth` that accepts one fixed bearer token, for tests and local work; logged as `mcp.fixed_token_auth` at startup.
 - Audit: with `app.use_audit()`, each tool call is an `mcp.tool_call` event (actor, tool as target, outcome, status, masked arguments).
@@ -876,6 +877,14 @@ Async test client with lifespan support and HTTP/WebSocket helpers.
 - HTTP methods: `request`, `get`, `post`, `put`, `patch`, `delete`, `head`, `options`
 - WebSocket helper: `await client.websocket_connect(path, headers=None, params=None, subprotocols=None)`
 - Dependency contexts: `dependency_override(...)`, `dependency_overrides(...)`, `override_scope(...)`
+
+### `MCPTestClient`
+
+Calls an app's MCP endpoint as an agent does (protocol 2026-07-28, with its headers), without a running server.
+
+- `MCPTestClient(app, path="/mcp", *, token=None, headers=None)`; a context manager runs startup and shutdown.
+- `list_tools()`, `tool_names()`, `call_tool(name, arguments=None)`, `list_resources()`, `list_resource_templates()`, `read_resource(uri)`, `list_prompts()`, `get_prompt(name, arguments=None)`, `request(method, params=None)`.
+- A JSON-RPC error raises `MCPError` (`code`, `message`, `data`, `status`); a route's 4xx or 5xx is a tool result with `isError` set.
 
 ### `WebSocketTestSession`
 

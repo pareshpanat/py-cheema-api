@@ -306,6 +306,55 @@ For a protected endpoint or route, pass the token it expects:
 claude mcp add --transport http orders http://127.0.0.1:8000/mcp --header "Authorization: Bearer $TOKEN"
 ```
 
+### Over stdio
+
+Agents that start a local command, such as Claude Desktop or Claude Code with a command
+instead of a URL, can run the endpoint over stdio, with no server to start first:
+
+```bash
+claude mcp add orders -- cheema mcp main:app
+```
+
+`cheema mcp` loads the app, starts it (without job workers, broker consumers, schedulers or
+`after_startup` hooks, as `cheema cmd` does) and reads one JSON-RPC message per line from
+standard input. Each message goes to the endpoint inside the process, exactly as an HTTP request
+would, and each answer is one line on standard output. Anything the app prints or logs goes to
+standard error, so standard output carries only MCP messages. `--path` picks the endpoint when
+the app has more than one, and `--token-env VAR` sends the token in the environment variable
+`VAR` as a bearer token with each message, for an endpoint or routes that need one. Keep the
+token out of the command line itself.
+
+### Checking an endpoint
+
+`cheema mcp main:app --check` lists the tools, resources and prompts the endpoint offers, then
+warns about likely problems: more than 40 tools (agents pick tools less well from a long list),
+a tool whose schemas run past 8,000 characters or whose description runs past 1,000, and write
+tools on an endpoint with no `auth=`. It exits with 1 when the setup has an error, such as a
+name in `include` that matches no route, so it fits in CI.
+
+## Testing your tools
+
+`MCPTestClient` from `cheema.testing` calls the endpoint the way an agent does, with the
+protocol headers, but without a running server:
+
+```python
+from cheema.testing import MCPTestClient
+
+
+def test_get_order_tool():
+    with MCPTestClient(app, token=TEST_TOKEN) as mcp:
+        assert "get_order" in mcp.tool_names()
+        result = mcp.call_tool("get_order", {"order_id": 42})
+        assert result["isError"] is False
+        assert result["structuredContent"]["status"] == "shipped"
+```
+
+It has `list_tools()`, `tool_names()`, `call_tool()`, `list_resources()`,
+`list_resource_templates()`, `read_resource()`, `list_prompts()`, `get_prompt()` and
+`request(method, params)` for anything else. A protocol error, such as a refused token or an
+unknown method, raises `MCPError` with `code`, `message`, `data` and the HTTP `status`. A route
+that answers 4xx or 5xx comes back as a tool result with `isError` set, as it does for an agent.
+
 ## Protocol details
 
 The endpoint takes POST only (GET and DELETE answer 405) and speaks MCP over Streamable
@@ -339,3 +388,5 @@ order and resources in URI order.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.
+- `cheema mcp [APP] [--path PATH] [--token-env VAR] [--check]`: serves the endpoint over stdio, or with `--check` lists what it offers and warns about likely problems.
+- `cheema.testing.MCPTestClient(app, path="/mcp", *, token=None, headers=None)`: calls the endpoint as an agent does, in tests; raises `cheema.testing.MCPError` on protocol errors.

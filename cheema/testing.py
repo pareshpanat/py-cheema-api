@@ -547,3 +547,93 @@ class AsyncTestClient:
         finally:
             prev = self._override_stack.pop() if self._override_stack else snapshot
             self.app.dependency_overrides = prev
+
+
+class MCPError(Exception):
+    """A JSON-RPC error from the MCP endpoint: ``code``, ``message`` and ``data``."""
+
+    def __init__(self, code: int, message: str, data=None, status: int = 200):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.data = data
+        self.status = status
+
+
+class MCPTestClient:
+    """Calls an app's MCP endpoint the way an agent does, without a running server.
+
+    ``MCPTestClient(app)`` speaks the 2026-07-28 protocol to the endpoint at ``path`` with the
+    right headers, so tests go through the same checks as a real client. Use it as a context
+    manager to run the app's startup and shutdown. ``token`` is sent as a bearer token and
+    ``headers`` with every request. A JSON-RPC error raises ``MCPError``; a tool's own error
+    comes back as a result with ``isError`` set, as it does for an agent.
+    """
+
+    __test__ = False
+    PROTOCOL_VERSION = "2026-07-28"
+
+    def __init__(self, app, path: str = "/mcp", *, token: str | None = None, headers: dict[str, str] | None = None):
+        self.app = app
+        self.path = path
+        self.client = TestClient(app)
+        self.headers = dict(headers or {})
+        if token:
+            self.headers["authorization"] = f"Bearer {token}"
+        self._next_id = 0
+
+    def __enter__(self):
+        self.client.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self.client.__exit__(exc_type, exc, tb)
+
+    def request(self, method: str, params: dict | None = None) -> dict:
+        """Send one request and return its ``result``."""
+        from .mcp.protocol import META_PROTOCOL_VERSION, request_headers
+
+        self._next_id += 1
+        params = dict(params or {})
+        meta = dict(params.get("_meta") or {})
+        meta.setdefault(META_PROTOCOL_VERSION, self.PROTOCOL_VERSION)
+        params["_meta"] = meta
+        message = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
+        headers = {**request_headers(message), **self.headers}
+        resp = self.client.post(self.path, json=message, headers=headers)
+        try:
+            body = resp.json()
+        except ValueError:
+            raise MCPError(-32603, f"HTTP {resp.status_code} without JSON", status=resp.status_code) from None
+        if not isinstance(body, dict) or "jsonrpc" not in body:
+            raise MCPError(-32603, f"HTTP {resp.status_code}: {body}", status=resp.status_code)
+        if "error" in body:
+            err = body["error"]
+            raise MCPError(err.get("code", -32603), err.get("message", ""), err.get("data"), status=resp.status_code)
+        return body["result"]
+
+    def list_tools(self) -> list[dict]:
+        return self.request("tools/list")["tools"]
+
+    def tool_names(self) -> list[str]:
+        return [t["name"] for t in self.list_tools()]
+
+    def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+        """The tool's result: ``content``, ``isError`` and, for JSON replies, ``structuredContent``."""
+        return self.request("tools/call", {"name": name, "arguments": arguments or {}})
+
+    def list_resources(self) -> list[dict]:
+        return self.request("resources/list")["resources"]
+
+    def list_resource_templates(self) -> list[dict]:
+        return self.request("resources/templates/list")["resourceTemplates"]
+
+    def read_resource(self, uri: str) -> list[dict]:
+        """The resource's ``contents``."""
+        return self.request("resources/read", {"uri": uri})["contents"]
+
+    def list_prompts(self) -> list[dict]:
+        return self.request("prompts/list")["prompts"]
+
+    def get_prompt(self, name: str, arguments: dict | None = None) -> dict:
+        return self.request("prompts/get", {"name": name, "arguments": arguments or {}})

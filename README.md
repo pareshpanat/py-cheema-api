@@ -125,6 +125,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Write routes as tools only with `allow_writes=True` and `@mcp.expose()`; tool calls are recorded as `mcp.tool_call` audit events and `forward_headers` sends chosen headers on to the route
 - Tools that aren't routes with `@mcp.tool()`, read-only resources from functions or GET routes with `@mcp.resource("orders://recent")` and `@mcp.expose_resource()` (row caps, CSV), and ready-made prompts with `@mcp.prompt()`
 - Ops tools from the actuator with `mcp.add_ops(actuator)` (health, info, metrics, circuit breakers and more, read-only, under the actuator's own auth), scheduled job and job queue tools with `mcp.add_jobs()` (running a job only with `allow_run=True`), and app commands as tools with `mcp.add_commands([...])`
+- `cheema mcp main:app` serves the endpoint over stdio for agents that start a local command, `cheema mcp main:app --check` lists the tools and warns about likely problems, and `MCPTestClient` tests tools without a running server
 
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
