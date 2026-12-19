@@ -123,6 +123,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25), with Origin checks, reply size caps and call timeouts
 - Sign-in for the endpoint itself with `auth=jwt_auth(...)`: OAuth protected resource metadata for discovery, 401 and 403 `WWW-Authenticate` challenges, token audience checks, and `fixed_token_auth()` for tests
 - Write routes as tools only with `allow_writes=True` and `@mcp.expose()`; tool calls are recorded as `mcp.tool_call` audit events and `forward_headers` sends chosen headers on to the route
+- Tools that aren't routes with `@mcp.tool()`, read-only resources from functions or GET routes with `@mcp.resource("orders://recent")` and `@mcp.expose_resource()` (row caps, CSV), and ready-made prompts with `@mcp.prompt()`
 
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
