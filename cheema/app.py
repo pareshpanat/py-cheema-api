@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, is_dataclass
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
@@ -256,6 +256,7 @@ class Cheema:
         self._title=title
         self._version=version
         self._startup_handlers: list[Callable[..., Any]] = []
+        self._mcp_servers: list[Any] = []
         self._shutdown_handlers: list[Callable[..., Any]] = []
         self._exception_handlers: dict[type[BaseException], Callable[..., Any]] = {}
         self.dependency_overrides: dict[Callable[..., Any], Callable[..., Any]] = {}
@@ -1358,6 +1359,50 @@ class Cheema:
         actuator.install()
         return actuator
 
+    def add_mcp(
+        self,
+        path: str = "/mcp",
+        *,
+        name: Optional[str] = None,
+        version: Optional[str] = None,
+        instructions: Optional[str] = None,
+        include: Any = (),
+        include_tags: Any = (),
+        exclude: Any = (),
+        allowed_origins: Any = (),
+        max_result: int = 256_000,
+        timeout: float = 30.0,
+    ):
+        """Serve chosen routes as Model Context Protocol tools at ``path``.
+
+        Nothing is exposed until routes join: ``@mcp.expose()`` on a route, ``include`` (route
+        names or operation ids) or ``include_tags``; ``exclude`` keeps routes out. Only GET and
+        HEAD routes can be tools. Each call runs as an ordinary request through the app with
+        the caller's ``Authorization`` header, so the route's own auth, scopes, roles,
+        validation and rate limits apply. ``name`` and ``version`` default to the app's title
+        and version. Requests with an ``Origin`` header are refused unless it is in
+        ``allowed_origins``. Replies are cut at ``max_result`` bytes and calls stop after
+        ``timeout`` seconds. Returns the ``MCPServer``. See ``docs/mcp.md``.
+        """
+        from .mcp import MCPServer
+
+        server = MCPServer(
+            self,
+            path,
+            name=name,
+            version=version,
+            instructions=instructions,
+            include=include,
+            include_tags=include_tags,
+            exclude=exclude,
+            allowed_origins=allowed_origins,
+            max_result=max_result,
+            timeout=timeout,
+        )
+        server.install()
+        self._mcp_servers.append(server)
+        return server
+
     # -- databases ----------------------------------------------------------------------------
     def add_database(self, database: Any, *, name: Optional[str] = None, readiness: bool = True):
         """Open ``database`` at startup and close it at shutdown.
@@ -2228,7 +2273,8 @@ class Cheema:
         req=Request(scope, multipart_limits=self._multipart_limits)
         self._inflight_http += 1
         self._drain_event.clear()
-        async with self._sem:
+        # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
+        async with (nullcontext() if "cheema.mcp_call" in scope else self._sem):
             try:
                 async with timeout(self.request_timeout):
                     resp=await self._http_handler(req, receive, send)

@@ -23,6 +23,7 @@ PyPI package: https://pypi.org/project/py-cheema-api/
 - Translations: `translations.md`
 - Versioned SQL migrations: `migrations.md`
 - Data and dashboards: `data-and-dashboards.md`
+- Agent tools (MCP): `mcp.md`
 - Why py-cheema-api: `why-py-cheema-api.md`
 
 ## Publish on GitHub Pages
