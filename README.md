@@ -115,6 +115,13 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Login gate for mounted apps (`app.mount(..., auth=login_required(login_url="/login"))`) that reuses the session login, WebSockets included
 - `mount_streamlit(app, "/dash", "dash.py")` with the `[streamlit]` extra: Streamlit's runtime starts and stops with the app, under the same login
 
+### Agent tools (MCP)
+- `app.add_mcp("/mcp")` serves chosen routes as Model Context Protocol tools for Claude and other AI agents, with no extra packages
+- Routes join with `@mcp.expose()`, `include=[...]`, `include_tags=[...]` or `include_paths=["/reports/*"]`, and `exclude=[...]` keeps routes out; nothing is exposed by default and only GET and HEAD routes can be tools
+- Tool names, descriptions and input and output schemas come from the route, its docstring and the same code that builds OpenAPI
+- Each call runs through the app with the caller's `Authorization` header, so the route's auth, scopes, roles, validation, middleware and rate limits apply
+- Speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25), with Origin checks, reply size caps and call timeouts
+
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates
 - Translations from JSON or TOML files per language, picked from `?lang=`, a cookie or `Accept-Language`, with plurals and a `t()` helper for templates (`app.add_translations("locales")`, `use_translator()`)
@@ -440,6 +447,7 @@ Open:
 - Translations: `docs/translations.md`
 - Versioned SQL migrations: `docs/migrations.md`
 - Data and dashboards: `docs/data-and-dashboards.md`
+- Agent tools (MCP): `docs/mcp.md`
 - Security recipes: `docs/security-recipes.md`
 - Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
 - Migrating from FastAPI: `MIGRATION.md`

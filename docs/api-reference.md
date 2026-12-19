@@ -764,6 +764,12 @@ Guide: [Databases](databases.md).
 - `app.startup_info` -> `{"started_at", "ready_at", "startup_seconds", "steps": [{"step", "seconds"}]}`.
 - `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
 
+### Agent tools (MCP)
+- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0)`: serves chosen GET and HEAD routes as MCP tools; returns the `MCPServer`. `include_paths` takes shell-style patterns (`"/reports/*"`). Each call runs through the app with the caller's `Authorization` header. A name in `include` or `exclude`, or a pattern in `include_paths`, that matches no route stops startup. See [Agent tools (MCP)](mcp.md).
+- `mcp.expose(fn=None, *, name=None, title=None, description=None)`: marks a route as a tool, above or below the route decorator.
+- `mcp.tools` -> `{name: MCPTool}`; `MCPTool.definition()` is the tool as `tools/list` sends it. `cheema.mcp.protocol.SUPPORTED_VERSIONS` lists the protocol versions spoken.
+- Logged on `cheema.events`: `mcp.tool_call`, `mcp.tool_timeout`, `mcp.route_skipped`, `mcp.origin_refused`.
+
 ### Configuration
 - `load_config(name="app", *, directory=".", profiles=None, env_prefix="APP_", dotenv=True, defaults=None, environ=None, required=False) -> Config`: reads `.env`, `.env.<profile>`, `app.toml`, `app-<profile>.toml` and prefixed environment variables, then resolves `${...}` placeholders. Raises `ConfigError` (a `ValueError` with `.errors`). See [Configuration](configuration.md).
 - `Config`: a read-only mapping with `get("a.b", default)`, `section(prefix)`, `require(*keys)`, `bind(cls, prefix="", *, strict=False)`, `as_dict()`, `flat()`, and `profiles`, `files`, `sources` (dotted key -> file or `env:NAME`).

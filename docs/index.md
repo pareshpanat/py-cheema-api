@@ -22,6 +22,7 @@
 - [Translations](translations.md)
 - [Versioned SQL migrations](migrations.md)
 - [Data and dashboards](data-and-dashboards.md)
+- [Agent tools (MCP)](mcp.md)
 - [Deployment](deployment.md)
 - [Why py-cheema-api](why-py-cheema-api.md)
 
