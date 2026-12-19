@@ -108,6 +108,86 @@ Each call is logged as `mcp.tool_call`. When the app has an audit log (`app.use_
 each call is also recorded as an `mcp.tool_call` audit event with the caller, the tool, the
 outcome, the status and the arguments, with secrets such as `password` masked.
 
+## Tools that aren't routes
+
+`@mcp.tool()` turns a plain function into a tool, for things an agent needs that aren't
+an HTTP route, such as a summary built from several queries.
+
+```python
+class Summary(Model):
+    day: str
+    orders: int
+    refunds: int
+
+
+@mcp.tool(title="Daily summary")
+async def summarize_orders(day: str, db=Depends(get_db)) -> Summary:
+    """Order totals and refund count for one day (YYYY-MM-DD)."""
+    ...
+```
+
+Its parameters work as a route's do: plain values become arguments, a model becomes the
+`body` argument and `Depends(...)` runs as usual. Behind the scenes the function is a hidden
+route under the MCP path, so each call still goes through the app's middleware and
+dependencies; plain HTTP requests to that route get 404. Tools are read-only by default;
+`read_only=False` (and `destructive=True` for deletes) needs `allow_writes=True` on
+`add_mcp()`.
+
+## Resources
+
+Resources are read-only data an agent can browse, addressed by URI.
+
+```python
+@mcp.resource("orders://recent", max_rows=500)
+async def recent_orders(db=Depends(get_db)):
+    """The newest orders, newest first."""
+    return await db.fetch_all("SELECT * FROM orders ORDER BY created DESC LIMIT 500")
+
+
+@mcp.resource("orders://{order_id}/items", mime_type="text/csv")
+async def order_items(order_id: int, db=Depends(get_db)):
+    """The items in one order."""
+    return await db.fetch_all("SELECT * FROM items WHERE order_id = ?", [order_id])
+```
+
+- `{name}` parts of the URI make it a template; they are passed to the function.
+- Lists, generators, DataFrames, Arrow tables and DB-API cursors stop at `max_rows` rows
+  (1,000 by default). A cut reply says so in its `_meta` (`cheema/rowLimit`).
+- `mime_type="text/csv"` sends rows as CSV, with formula escaping on. Text and JSON come back
+  as text and anything else as base64.
+
+`@mcp.expose_resource()` makes a GET route a resource. Its URI defaults to the route path
+under the server's name, so `/orders/{order_id}` on a server named `orders` becomes
+`orders://orders/{order_id}`; `uri=` sets another, and its variables must be the route's path
+parameters.
+
+```python
+@mcp.expose_resource()
+@app.get("/orders/{order_id:int}")
+async def get_order(order_id: int):
+    """One order by id."""
+    ...
+```
+
+Each read goes through the app like a tool call and, with an audit log, is recorded as
+`mcp.resource_read`.
+
+## Prompts
+
+Prompts are ready-made starting points an agent's user can pick, such as a checklist for a
+common investigation.
+
+```python
+@mcp.prompt(title="Investigate latency")
+def investigate_latency(route: str, window: str = "1h"):
+    """Steps to find why a route got slow."""
+    return f"Check p95 latency for {route} over {window} with get_metrics, then the recent 5xx errors."
+```
+
+The function's parameters are the prompt's arguments (those without a default are
+required). It returns a string, or a list of strings, `("user" | "assistant", text)` pairs or
+`{"role": ..., "content": ...}` dicts.
+
 ## Limits and safety
 
 | Setting | Default | What it does |
@@ -200,8 +280,10 @@ HTTP, answering with plain JSON:
 - **2025-11-25, 2025-06-18 and 2025-03-26:** clients start with `initialize`. No session ids
   are issued.
 
-Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list` and
-`tools/call`. Tools are listed in name order.
+Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list`,
+`tools/call`, and, when the server has them, `resources/list`, `resources/templates/list`,
+`resources/read`, `prompts/list` and `prompts/get`. Tools and prompts are listed in name
+order and resources in URI order.
 
 ## Reference
 
@@ -209,6 +291,11 @@ Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list` a
   adds the endpoint and returns the `MCPServer`. `name` and `version` default to the app's
   title and version; `instructions` is sent to clients as guidance for the agent.
 - `mcp.expose(fn=None, *, name=None, title=None, description=None)`: marks a route as a tool.
+- `mcp.tool(fn=None, *, name=None, title=None, description=None, read_only=True, destructive=False)`: makes a function a tool.
+- `mcp.resource(uri, *, name=None, title=None, description=None, mime_type="application/json", max_rows=1000)`: makes a function a resource or resource template.
+- `mcp.expose_resource(fn=None, *, uri=None, name=None, title=None, description=None, mime_type="application/json")`: makes a GET route a resource.
+- `mcp.prompt(fn=None, *, name=None, title=None, description=None)`: makes a function a prompt.
+- `mcp.resources` and `mcp.prompts`: what the server offers.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.

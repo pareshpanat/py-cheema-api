@@ -18,18 +18,28 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, urlencode, urlsplit
 
-from ..deps import Body
+from ..deps import Body, Depends
 from ..errors import HTTPError
 from ..logs import log_event
 from ..request import Request
 from ..response import JSONResponse, Response
 from ..routing import _parse_param_segment
 from . import protocol as p
+from .components import (
+    ROWS_CUT_HEADER,
+    MCPPrompt,
+    MCPResource,
+    capped_handler,
+    check_uri,
+    prompt_arguments,
+    template_variables,
+)
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _READ_METHODS = {"GET", "HEAD"}
 _SKIP_HEADERS_FOR_TOOLS = {"header", "cookie"}
 _MARK = "__cheema_mcp_expose__"
+_RESOURCE_MARK = "__cheema_mcp_resource__"
 _FIXED_TOKEN = "__cheema_mcp_fixed_token__"
 _HEADER_NAME = re.compile(r"^[a-z0-9!#$%&'*+.^_`|~-]+$")
 _NEVER_FORWARD = {"authorization", "host", "cookie", "content-length", "content-type", "transfer-encoding", "connection", "te", "upgrade", "trailer", "keep-alive", "proxy-authorization"}
@@ -41,6 +51,15 @@ class _ExposeOptions:
     name: Optional[str] = None
     title: Optional[str] = None
     description: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _ResourceOptions:
+    uri: Optional[str] = None
+    name: Optional[str] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
+    mime_type: str = "application/json"
 
 
 @dataclass
@@ -59,6 +78,8 @@ class MCPTool:
     query_params: tuple[str, ...]
     body_key: Optional[str]
     scopes: tuple[str, ...] = ()
+    read_only: Optional[bool] = None
+    destructive: Optional[bool] = None
 
     def definition(self) -> dict[str, Any]:
         tool: dict[str, Any] = {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
@@ -66,11 +87,12 @@ class MCPTool:
             tool["title"] = self.title
         if self.output_schema is not None:
             tool["outputSchema"] = self.output_schema
-        read_only = self.method in _READ_METHODS
+        read_only = self.method in _READ_METHODS if self.read_only is None else self.read_only
+        destructive = self.method == "DELETE" if self.destructive is None else self.destructive
         tool["annotations"] = {
             "readOnlyHint": read_only,
-            "destructiveHint": self.method == "DELETE",
-            "idempotentHint": self.method in ("GET", "HEAD", "PUT", "DELETE"),
+            "destructiveHint": bool(destructive) and not read_only,
+            "idempotentHint": read_only or self.method in ("PUT", "DELETE"),
         }
         return tool
 
@@ -154,7 +176,12 @@ class MCPServer:
         self.allow_writes = bool(allow_writes)
         self.forward_headers = forwarded
         self._marked: dict[Any, _ExposeOptions] = {}
+        self._resource_marked: dict[Any, _ResourceOptions] = {}
+        self._custom_tools: list[tuple[Callable[..., Any], _ExposeOptions, bool, bool, str]] = []
+        self._custom_resources: list[MCPResource] = []
+        self._prompt_list: list[MCPPrompt] = []
         self._tools: Optional[dict[str, MCPTool]] = None
+        self._resources: Optional[list[MCPResource]] = None
 
     # -- choosing routes -----------------------------------------------------------------
     def expose(self, fn: Optional[Callable[..., Any]] = None, *, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None):
@@ -176,12 +203,130 @@ class MCPServer:
 
         return deco(fn) if fn is not None else deco
 
+    def tool(self, fn: Optional[Callable[..., Any]] = None, *, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None, read_only: bool = True, destructive: bool = False):
+        """Make a function an MCP tool that isn't a route.
+
+        Its parameters work as a route's do: plain values are arguments, a model is the
+        ``body`` argument, and ``Depends(...)`` runs as usual. The call still goes through
+        the app, so middleware and dependencies apply. ``read_only=False`` needs
+        ``allow_writes=True`` on ``add_mcp()``.
+        """
+
+        def deco(func: Callable[..., Any]):
+            tool_name = name or func.__name__
+            if not _TOOL_NAME.match(tool_name):
+                raise ValueError(f"MCP tool name {tool_name!r} must be 1-128 letters, digits, '_', '-' or '.'")
+            hidden = f"{self._hidden_prefix}tool/{tool_name}"
+            self.app.route("POST", hidden, name=f"cheema_mcp_tool_{tool_name}", include_in_schema=False, dependencies=[Depends(_only_from_mcp)])(func)
+            self._custom_tools.append((func, _ExposeOptions(name=tool_name, title=title, description=description), bool(read_only), bool(destructive), hidden))
+            self._tools = None
+            return func
+
+        return deco(fn) if fn is not None else deco
+
+    def resource(self, uri: str, *, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None, mime_type: str = "application/json", max_rows: int = 1000):
+        """Make a function a read-only MCP resource at ``uri``.
+
+        ``{name}`` parts of the URI (``orders://{order_id}/items``) make it a template and are
+        passed to the function as arguments. Lists, generators and tables stop at
+        ``max_rows`` rows; ``mime_type="text/csv"`` sends them as CSV. Dependencies work as
+        on a route.
+        """
+        check_uri(uri)
+        if max_rows < 1:
+            raise ValueError("max_rows must be at least 1")
+        variables = template_variables(uri)
+
+        def deco(func: Callable[..., Any]):
+            params = set(inspect.signature(func).parameters)
+            missing = [v for v in variables if v not in params]
+            if missing:
+                raise ValueError(f"resource {uri!r} has variables the function doesn't take: {', '.join(missing)}")
+            if any(r.uri == uri for r in self._custom_resources):
+                raise ValueError(f"two MCP resources use the URI {uri!r}")
+            hidden = f"{self._hidden_prefix}resource/{len(self._custom_resources)}"
+            handler = capped_handler(func, max_rows=max_rows, mime_type=mime_type)
+            self.app.route("GET", hidden, name=f"cheema_mcp_resource_{len(self._custom_resources)}", include_in_schema=False, dependencies=[Depends(_only_from_mcp)])(handler)
+            self._custom_resources.append(
+                MCPResource(
+                    uri=uri,
+                    name=name or func.__name__,
+                    title=title,
+                    description=description or inspect.getdoc(func),
+                    mime_type=mime_type,
+                    method="GET",
+                    path=hidden,
+                    variables=variables,
+                    via_query=True,
+                    max_rows=max_rows,
+                )
+            )
+            self._resources = None
+            return func
+
+        return deco
+
+    def expose_resource(self, fn: Optional[Callable[..., Any]] = None, *, uri: Optional[str] = None, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None, mime_type: str = "application/json"):
+        """Make a GET route an MCP resource. Works above or below the route decorator.
+
+        The URI defaults to the route path under the server's name, so ``/orders/{order_id}``
+        on a server named ``orders`` becomes ``orders://orders/{order_id}``. Its variables
+        must be the route's path parameters.
+        """
+        if uri is not None:
+            check_uri(uri)
+        options = _ResourceOptions(uri=uri, name=name, title=title, description=description, mime_type=mime_type)
+
+        def deco(func: Callable[..., Any]):
+            self._resource_marked[func] = options
+            try:
+                setattr(func, _RESOURCE_MARK, options)
+            except (AttributeError, TypeError):
+                pass
+            self._resources = None
+            return func
+
+        return deco(fn) if fn is not None else deco
+
+    def prompt(self, fn: Optional[Callable[..., Any]] = None, *, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None):
+        """Make a function an MCP prompt.
+
+        Its parameters are the prompt's arguments (text; those without a default are
+        required). It returns a string, or a list of strings, ``(role, text)`` pairs or
+        ``{"role": ..., "content": ...}`` dicts.
+        """
+
+        def deco(func: Callable[..., Any]):
+            prompt_name = name or func.__name__
+            if any(pr.name == prompt_name for pr in self._prompt_list):
+                raise ValueError(f"two MCP prompts are named {prompt_name!r}")
+            self._prompt_list.append(MCPPrompt(name=prompt_name, title=title, description=description or inspect.getdoc(func), fn=func, arguments=prompt_arguments(func)))
+            return func
+
+        return deco(fn) if fn is not None else deco
+
+    @property
+    def _hidden_prefix(self) -> str:
+        return f"{self.path.rstrip('/')}/_cheema/"
+
     @property
     def tools(self) -> dict[str, MCPTool]:
         """The tools, built from the app's routes the first time they are needed."""
         if self._tools is None:
             self._tools = self._build_tools()
         return self._tools
+
+    @property
+    def resources(self) -> list[MCPResource]:
+        """The resources and resource templates, built the first time they are needed."""
+        if self._resources is None:
+            self._resources = self._build_resources()
+        return self._resources
+
+    @property
+    def prompts(self) -> dict[str, MCPPrompt]:
+        """The prompts by name."""
+        return {pr.name: pr for pr in sorted(self._prompt_list, key=lambda pr: pr.name)}
 
     def _options_for(self, route: Any) -> Optional[_ExposeOptions]:
         handler = route.handler
@@ -191,7 +336,7 @@ class MCPServer:
         return options if isinstance(options, _ExposeOptions) else None
 
     def _build_tools(self) -> dict[str, MCPTool]:
-        routes = [r for r in self.app._routes if not r.internal and r.method.upper() != "WS" and r.path != self.path]
+        routes = self._public_routes()
         known = {r.name for r in routes} | {r.operation_id for r in routes}
         for label, names in (("include", self.include), ("exclude", self.exclude)):
             unknown = sorted(set(names) - known)
@@ -228,7 +373,59 @@ class MCPServer:
             if tool.name in tools:
                 raise ValueError(f"two routes give the MCP tool name {tool.name!r}; set name= on @mcp.expose() for one of them")
             tools[tool.name] = tool
+        for func, options, read_only, destructive, hidden in self._custom_tools:
+            tool = self._custom_tool(func, options, hidden, read_only=read_only, destructive=destructive)
+            if tool.name in tools:
+                raise ValueError(f"two MCP tools are named {tool.name!r}; set name= on one of them")
+            tools[tool.name] = tool
         return dict(sorted(tools.items()))
+
+    def _public_routes(self) -> list[Any]:
+        hidden = self._hidden_prefix
+        return [r for r in self.app._routes if not r.internal and r.method.upper() != "WS" and r.path != self.path and not r.path.startswith(hidden)]
+
+    def _custom_tool(self, func: Callable[..., Any], options: _ExposeOptions, hidden: str, *, read_only: bool, destructive: bool) -> MCPTool:
+        from ..app import Cheema
+
+        if not read_only and not self.allow_writes:
+            raise ValueError(f"tool {options.name!r} has read_only=False; pass allow_writes=True to add_mcp() to offer it")
+        sketch = Cheema()
+        sketch.route("POST", "/tool", name=options.name or func.__name__)(func)
+        route = next(r for r in sketch._routes if r.path == "/tool")
+        tool = self._tool_for(route, options, sketch.openapi())
+        tool.method = "POST"
+        tool.path = hidden
+        tool.route_name = hidden
+        tool.read_only = read_only
+        tool.destructive = destructive
+        return tool
+
+    def _build_resources(self) -> list[MCPResource]:
+        from ..openapi import _openapi_path
+
+        found: list[MCPResource] = list(self._custom_resources)
+        slug = re.sub(r"[^a-z0-9+.-]+", "-", str(self.name).lower()).strip("-.+") or "app"
+        if not slug[0].isalpha():
+            slug = "app-" + slug
+        for route in self._public_routes():
+            options = self._resource_marked.get(route.handler) or getattr(route.handler, _RESOURCE_MARK, None)
+            if not isinstance(options, _ResourceOptions):
+                continue
+            if route.method.upper() != "GET":
+                raise ValueError(f"route {route.name!r} is {route.method}; only GET routes can be MCP resources")
+            path = _openapi_path(route.path)
+            uri = options.uri or f"{slug}://{path.lstrip('/')}"
+            variables = template_variables(uri)
+            if set(variables) != set(route.path_param_names):
+                raise ValueError(f"resource {uri!r} must use exactly the path parameters of route {route.name!r}: {', '.join(sorted(route.path_param_names)) or 'none'}")
+            description = options.description or route.description or inspect.getdoc(route.handler) or route.summary
+            found.append(MCPResource(uri=uri, name=options.name or route.name, title=options.title or route.summary, description=description, mime_type=options.mime_type, method="GET", path=route.path, variables=variables, via_query=False))
+        seen: set[str] = set()
+        for res in found:
+            if res.uri in seen:
+                raise ValueError(f"two MCP resources use the URI {res.uri!r}")
+            seen.add(res.uri)
+        return sorted(found, key=lambda r: r.uri)
 
     def _tool_for(self, route: Any, options: _ExposeOptions, doc: dict[str, Any]) -> MCPTool:
         from ..openapi import _openapi_path
@@ -348,6 +545,7 @@ class MCPServer:
 
         async def _check_tools():
             _ = self.tools
+            _ = self.resources
 
         self.app.startup(_check_tools)
 
@@ -413,7 +611,12 @@ class MCPServer:
         return {"name": self.name, "version": str(self.version)}
 
     def _capabilities(self) -> dict[str, Any]:
-        return {"tools": {"listChanged": False}}
+        caps: dict[str, Any] = {"tools": {"listChanged": False}}
+        if self.resources:
+            caps["resources"] = {"listChanged": False}
+        if self._prompt_list:
+            caps["prompts"] = {"listChanged": False}
+        return caps
 
     async def _dispatch(self, method: str, params: dict[str, Any], req: Request, *, modern: bool, principal: Any = None) -> dict[str, Any]:
         if method == "server/discover":
@@ -445,7 +648,98 @@ class MCPServer:
             return result
         if method == "tools/call":
             return await self.call_tool(params, req, principal=principal)
+        if method in ("resources/list", "resources/templates/list") and self.resources:
+            templates = method == "resources/templates/list"
+            key = "resourceTemplates" if templates else "resources"
+            result = {key: [r.definition() for r in self.resources if r.is_template == templates]}
+            if modern:
+                result["ttlMs"] = _LIST_TTL_MS
+                result["cacheScope"] = "public"
+            return result
+        if method == "resources/read" and self.resources:
+            result = await self.read_resource(params, req, principal=principal)
+            if modern:
+                result["ttlMs"] = 0
+                result["cacheScope"] = "private"
+            return result
+        if method == "prompts/list" and self._prompt_list:
+            result = {"prompts": [pr.definition() for pr in self.prompts.values()]}
+            if modern:
+                result["ttlMs"] = _LIST_TTL_MS
+                result["cacheScope"] = "public"
+            return result
+        if method == "prompts/get" and self._prompt_list:
+            prompt_name = params.get("name")
+            prompt = self.prompts.get(prompt_name) if isinstance(prompt_name, str) else None
+            if prompt is None:
+                raise _InvalidParams(f"Unknown prompt: {params.get('name')}")
+            arguments = params.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                raise _InvalidParams("arguments must be an object")
+            try:
+                messages = await prompt.render(arguments)
+            except ValueError as exc:
+                raise _InvalidParams(str(exc)) from None
+            result = {"messages": messages}
+            if prompt.description:
+                result["description"] = prompt.description
+            return result
         raise _MethodNotFound(method)
+
+    async def read_resource(self, params: dict[str, Any], req: Request, *, principal: Any = None) -> dict[str, Any]:
+        """Answer ``resources/read``: find the resource for the URI and read it through the app."""
+        uri = params.get("uri")
+        if not isinstance(uri, str):
+            raise _InvalidParams("uri must be a string")
+        for resource in self.resources:
+            values = resource.match(uri)
+            if values is not None:
+                break
+        else:
+            raise _InvalidParams(f"Resource not found: {uri}")
+        target = MCPTool(
+            name=f"resource:{resource.name}",
+            method=resource.method,
+            path=resource.path,
+            route_name=resource.name,
+            title=None,
+            description="",
+            input_schema={},
+            output_schema=None,
+            path_params=() if resource.via_query else resource.variables,
+            query_params=resource.variables if resource.via_query else (),
+            body_key=None,
+        )
+        try:
+            status, headers, body, truncated = await asyncio.wait_for(self._send(target, values, req), timeout=self.timeout)
+        except asyncio.TimeoutError:
+            raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} took longer than {self.timeout:g} seconds", status=200) from None
+        audit = getattr(self.app, "_audit", None)
+        if audit is not None:
+            outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
+            audit.record_nowait("mcp.resource_read", actor=principal, target=uri, outcome=outcome, request=req, details={"status": status})
+        if self.auth is not None and status == 401:
+            raise _AuthChallenge(401, self.scopes, "invalid_token", "The route refused the token")
+        if status == 404:
+            raise _InvalidParams(f"Resource not found: {uri}")
+        if status >= 400:
+            raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} failed with HTTP {status}: {body[:500].decode('utf-8', 'replace')}", status=200)
+        mime = headers.get("content-type", resource.mime_type).split(";")[0].strip() or resource.mime_type
+        item: dict[str, Any] = {"uri": uri, "mimeType": mime}
+        if mime.startswith("text/") or "json" in mime or "xml" in mime:
+            item["text"] = body.decode("utf-8", "replace")
+        else:
+            import base64
+
+            item["blob"] = base64.b64encode(body).decode("ascii")
+        meta: dict[str, Any] = {}
+        if truncated:
+            meta["cheema/truncatedAtBytes"] = self.max_result
+        if headers.get(ROWS_CUT_HEADER):
+            meta["cheema/rowLimit"] = int(headers[ROWS_CUT_HEADER])
+        if meta:
+            item["_meta"] = meta
+        return {"contents": [item]}
 
     # -- auth ------------------------------------------------------------------------------
     def protected_resource_metadata(self) -> dict[str, Any]:
@@ -667,6 +961,12 @@ class MCPServer:
 
 class _MethodNotFound(Exception):
     pass
+
+
+async def _only_from_mcp(req: Request) -> None:
+    """Guard on the routes behind ``@mcp.tool()`` and ``@mcp.resource()``: only tool calls reach them."""
+    if "cheema.mcp_call" not in req.scope:
+        raise HTTPError(404, "Not Found")
 
 
 class _AuthChallenge(Exception):
