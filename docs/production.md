@@ -1,4 +1,4 @@
-# Production mode
+# Production mode and security helpers
 
 Production mode checks an app's security settings when it starts and tells you what to fix.
 By default it only logs warnings, so an app behaves exactly as it did before. Stricter
@@ -162,6 +162,105 @@ app.use_asgi(RateLimitMiddleware(max_requests=300, window_seconds=60, key_func=r
 `SecurityPolicy.strict(**overrides)` sets `startup_check="refuse"`, `deny_by_default=True` and
 `headers=True`, and takes any field to change.
 
+## More security helpers
+
+Each of these is a helper you call or a switch you turn on, so nothing changes until you use it.
+
+### Outbound requests to URLs you were given: `cheema.outbound`
+
+When a user or an agent gives your app a URL to fetch, an attacker can give
+`http://169.254.169.254/` (cloud metadata, where server credentials live) or an internal service
+instead. `fetch()` stops that server-side request forgery:
+
+```python
+from cheema.outbound import OutboundBlocked, afetch
+
+try:
+    resp = await afetch(user_url, allowed_hosts=["*.example.com"], timeout=5, max_bytes=1_000_000)
+except OutboundBlocked as exc:
+    raise HTTPError(400, f"That address can't be fetched: {exc.reason}")
+```
+
+It resolves the host once, refuses the request if any address is private, loopback, link-local,
+multicast or reserved (IPv4, IPv6 and IPv4-mapped), and connects to the address it checked, so
+DNS can't swap in a private one in between. Each redirect is checked the same way, and
+`Authorization` and cookies aren't sent on to another host. URLs with user names are refused and
+replies are cut at `max_bytes`. `schemes=("https",)` requires TLS; `allow_private=True` turns
+the address check off for trusted internal services. `fetch()` is the same without `await`.
+
+### Secrets in logs and error replies: `Cheema(redact_secrets=True)`
+
+Hides tokens, API keys, private keys, JWTs, bearer tokens, `password=...` values and card numbers
+(13 to 19 digits that pass the Luhn check) in log lines and in `HTTPError` replies. It adds
+`cheema.logs.RedactingFilter` to the handlers of the root, `cheema` and `uvicorn` loggers when the
+app is built and again at startup. It rewrites the message, exception text and fields added with
+`extra=` or `log_event()`. Use `install_log_redaction("my.logger")` or
+`handler.addFilter(RedactingFilter())` for other handlers. The patterns are the ones in
+`cheema.llm.redact_secrets`, so they narrow a leak rather than rule one out.
+
+### Incoming webhooks: `cheema.webhooks`
+
+```python
+from cheema.webhooks import verify_webhook
+
+stripe = verify_webhook(os.environ["STRIPE_WEBHOOK_SECRET"], scheme="stripe")
+
+@app.post("/hooks/stripe")
+async def stripe_hook(body: bytes = Depends(stripe)):
+    event = json.loads(body)
+```
+
+The dependency reads the raw body, checks the signature in constant time and returns the body.
+Schemes: `"stripe"`, `"github"`, `"slack"`, `"standard"` (Standard Webhooks, sent by Svix,
+Resend, Clerk and others) and `"hmac-sha256"` for your own senders (`X-Signature` over
+`"<X-Timestamp>.<body>"`; `sign_webhook()` makes the headers). Pass a list of secrets while you
+rotate. Missing headers get 400, a bad signature or a timestamp more than `tolerance` seconds
+(300) away gets 401, and a delivery already seen in that window gets 409, so a captured request
+can't be replayed. Seen deliveries are kept in memory per process; pass `replay_cache=app.cache`
+or another cache backend to share them between workers. GitHub sends no timestamp, so its
+deliveries are told apart by `X-GitHub-Delivery`, and a redelivery within the window gets 409.
+The dependency counts as the route's auth for `deny_by_default`.
+
+### Uploaded files: `cheema.uploads`
+
+```python
+from cheema.uploads import check_upload, safe_filename
+
+@app.post("/avatars")
+async def avatar(file: UploadFile = File()):
+    kind = await check_upload(file, allowed=["image/png", "image/jpeg", "image/webp"], max_bytes=2_000_000)
+    stored_name = safe_filename(file.filename)
+```
+
+- `detect_type()` finds the real type from the file's first bytes (images, PDF, archives, Office
+  files, audio and video, executables, HTML, SVG and XML, text), never from its name or
+  `Content-Type`, so a script sent as `photo.jpg` comes back as `text/html`.
+- `check_upload()` refuses types outside `allowed` (415; `"image/*"` works) and files over
+  `max_bytes` (413), and runs `check_archive()` on ZIP-based files.
+- `check_archive()` refuses zip bombs (more than `max_ratio` 100 times smaller than they unpack,
+  for the whole archive and each file), archives over `max_total_size` or `max_files`, paths that
+  leave the folder, encrypted members and archives inside archives (422). It also reads each
+  member with a cap, because an archive's directory can understate its sizes.
+- `safe_filename()` drops folders and control characters, replaces unusual characters, removes a
+  leading dot and prefixes Windows device names. Store files under a name you generate where you
+  can, and keep this one for display.
+
+### Tamper-evident audit log: `AuditLog(chain=True)`
+
+```python
+app.use_audit(sinks=[SQLiteAuditSink("audit.db")], chain_key=os.environ["AUDIT_CHAIN_KEY"])
+problems = app.audit.verify()   # [] while the log is intact
+```
+
+Each event gets `details["_chain"]` with its `seq`, the previous event's hash and its own hash,
+so an edited event, a removed one (a gap) or a reordered one shows up in `verify()` or
+`cheema.audit.verify_audit_chain(events, key=...)`, which also takes events read back from a
+JSON-lines file. `chain_key` uses HMAC-SHA256, so someone who can edit the store but doesn't
+have the key can't recompute the chain; `chain=True` alone uses SHA-256. After a restart the
+chain carries on from the newest event in the first searchable sink (memory or SQLite). Removing
+the newest events leaves no gap, so copy the latest hash somewhere else from time to time (a log
+line, another system) and compare.
+
 ## Apps that call a language model: `cheema.llm`
 
 A model can't tell your instructions from instructions hidden in a user's message, a document
@@ -196,7 +295,8 @@ log_line = redact_secrets(model_reply)                        # keys and tokens 
   `file:`), user names in the address, `localhost` and local names, and private, loopback,
   link-local and reserved addresses, including the cloud metadata address.
 - `safe_html(text)` escapes text for a page. `redact_secrets(text)` hides private keys, cloud and
-  API keys, GitHub, Slack and Stripe tokens, JWTs, bearer tokens and `password=...` values.
+  API keys, GitHub, Slack and Stripe tokens, JWTs, bearer tokens, `password=...` values and card
+  numbers; `redact_value()` does the same inside dicts and lists.
 
 Each check raises `LLMOutputError` with a reason you can log or send back to the model. They
 narrow the damage; they don't make a model trustworthy. Give the model's database user read-only

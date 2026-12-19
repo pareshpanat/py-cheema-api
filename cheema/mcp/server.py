@@ -376,6 +376,8 @@ class MCPServer:
         exclude: Iterable[str] = (),
         read_only: Any = None,
         timeout: float = 120.0,
+        pin: bool = True,
+        pins: Any = None,
     ) -> Any:
         """Offer tools from another MCP server (Streamable HTTP) through this endpoint.
 
@@ -391,6 +393,13 @@ class MCPServer:
         own. Each token gets its own session and tool list. A call stops after ``timeout``
         seconds, and the answer goes back to the agent as the server gave it, cut at
         ``max_result``. Returns the ``RemoteServer``.
+
+        Tools are pinned: ``pin=True`` (the default) remembers each tool's name, description and
+        schemas when it is first listed and refuses the tool if they change, until you call
+        ``server.approve(name)``. ``pins=`` takes approved fingerprints (a dict, or a JSON file
+        path that ``approve()`` writes to); then only tools that match them are offered.
+        ``server.pins()`` shows the current fingerprints. ``include`` and ``exclude`` are the
+        allow list. ``pin=False`` turns pinning off.
         """
         from .remote import RemoteServer
 
@@ -404,6 +413,8 @@ class MCPServer:
             exclude=exclude,
             read_only=read_only,
             timeout=timeout,
+            pin=pin,
+            pins=pins,
         )
         self._remotes.append(server)
         self._set_endpoint_timeout()
@@ -419,6 +430,8 @@ class MCPServer:
         prefix: str = "genie_",
         include: Any = "*",
         timeout: float = 120.0,
+        pin: bool = True,
+        pins: Any = None,
     ) -> Any:
         """Offer a Databricks Genie space's tools, from Databricks' managed MCP server for Genie.
 
@@ -439,7 +452,7 @@ class MCPServer:
             raise ValueError("add_databricks_genie() needs host= (the workspace host) or connection=")
         if token is None:
             raise ValueError("add_databricks_genie() needs token= or connection= with an access token")
-        return self.add_remote(genie_url(host, space_id), name=f"Databricks Genie {space_id}", prefix=prefix, token=token, include=include, read_only=True, timeout=timeout)
+        return self.add_remote(genie_url(host, space_id), name=f"Databricks Genie {space_id}", prefix=prefix, token=token, include=include, read_only=True, timeout=timeout, pin=pin, pins=pins)
 
     def add_snowflake_cortex(
         self,
@@ -455,6 +468,8 @@ class MCPServer:
         include: Any = "*",
         read_only: Any = None,
         timeout: float = 900.0,
+        pin: bool = True,
+        pins: Any = None,
     ) -> Any:
         """Offer the tools of a Snowflake-managed MCP server (``CREATE MCP SERVER``), such as
         Cortex Analyst, Cortex Search and Cortex Agents tools.
@@ -477,7 +492,7 @@ class MCPServer:
             raise ValueError("add_snowflake_cortex() needs token=")
         headers = {"X-Snowflake-Authorization-Token-Type": token_type} if token_type else None
         url = cortex_url(snowflake_account_url(account), database, schema, server)
-        return self.add_remote(url, name=f"Snowflake {database}.{schema}.{server}", prefix=prefix, token=token, headers=headers, include=include, read_only=read_only, timeout=timeout)
+        return self.add_remote(url, name=f"Snowflake {database}.{schema}.{server}", prefix=prefix, token=token, headers=headers, include=include, read_only=read_only, timeout=timeout, pin=pin, pins=pins)
 
     def _set_endpoint_timeout(self) -> None:
         # The app's request_timeout (10 seconds by default) would otherwise cut a slow tool call
@@ -512,6 +527,8 @@ class MCPServer:
                 if not remote.wanted(upstream):
                     continue
                 name = tool_name(remote, upstream)
+                if remote.check_pin(definition) is not None:
+                    continue  # logged as mcp.remote_tool_changed
                 read_only = remote.is_read_only(definition)
                 reason = None
                 if not read_only and not self.allow_writes:

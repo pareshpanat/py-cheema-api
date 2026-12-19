@@ -8,12 +8,18 @@ time, request ID, trace ID, client IP, method and path, and writes it to every s
 
 A sink is any object with ``write(event)``; it is called in the request, so keep it quick.
 A sink that raises is logged as ``audit.sink_failed`` and never fails the request.
+
+``AuditLog(chain=True)`` makes the log tamper-evident: each event carries, in
+``details["_chain"]``, its sequence number, the previous event's hash and its own hash, so
+``verify_audit_chain()`` shows an edited, removed or reordered event.
 """
 
 from __future__ import annotations
 
 import collections
 import functools
+import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -35,7 +41,10 @@ __all__ = [
     "LoggingAuditSink",
     "JSONLinesAuditSink",
     "SQLiteAuditSink",
+    "verify_audit_chain",
 ]
+
+CHAIN_KEY = "_chain"
 
 OUTCOMES = ("success", "failure", "denied")
 _ACTOR_KEYS = ("sub", "username", "user_name", "email", "id", "name")
@@ -279,9 +288,22 @@ class AuditLog:
       are always masked).
     - ``actor``: a function turning a user object into the name stored as ``actor`` (default:
       a string as it is, else ``sub``, ``username``, ``email``, ``id`` or ``name``).
+    - ``chain``: make the log tamper-evident. Each event gets ``details["_chain"]`` with its
+      ``seq``, the ``prev`` event's hash and its own ``hash`` (SHA-256, or HMAC-SHA256 with
+      ``chain_key``, which stops someone who can edit the store from recomputing the chain).
+      The chain carries on from the newest event in the first searchable sink. Check it with
+      ``verify()`` or ``verify_audit_chain()``.
     """
 
-    def __init__(self, sinks: Optional[Iterable[Any]] = None, *, mask: Iterable[str] = (), actor: Optional[Callable[[Any], Optional[str]]] = None):
+    def __init__(
+        self,
+        sinks: Optional[Iterable[Any]] = None,
+        *,
+        mask: Iterable[str] = (),
+        actor: Optional[Callable[[Any], Optional[str]]] = None,
+        chain: bool = False,
+        chain_key: Union[None, str, bytes] = None,
+    ):
         self.sinks: list[Any] = list(sinks) if sinks is not None else [MemoryAuditSink(), LoggingAuditSink()]
         for sink in self.sinks:
             if not callable(getattr(sink, "write", None)):
@@ -290,6 +312,32 @@ class AuditLog:
         self.actor_name = actor or actor_name
         self.recorded = 0
         self.failed = 0
+        self.chain = bool(chain) or chain_key is not None
+        self._chain_key = chain_key.encode() if isinstance(chain_key, str) else chain_key
+        self._chain_lock = threading.Lock()
+        self._chain_head: Optional[tuple[int, str]] = None
+
+    def _chain_start(self) -> tuple[int, str]:
+        for event in self.query(limit=1):
+            link = (event.details or {}).get(CHAIN_KEY)
+            if isinstance(link, dict) and isinstance(link.get("hash"), str):
+                return int(link.get("seq", 0)), link["hash"]
+        return 0, ""
+
+    def _link(self, event: AuditEvent) -> None:
+        with self._chain_lock:
+            if self._chain_head is None:
+                self._chain_head = self._chain_start()
+            seq, prev = self._chain_head
+            seq += 1
+            digest = _chain_hash(event, seq, prev, self._chain_key)
+            event.details[CHAIN_KEY] = {"seq": seq, "prev": prev, "hash": digest}
+            self._chain_head = (seq, digest)
+
+    def verify(self, limit: int = 10_000) -> list[str]:
+        """Check the chain over the newest ``limit`` events of the first searchable sink. An empty list means it holds."""
+        events = list(reversed(self.query(limit=limit)))
+        return verify_audit_chain(events, key=self._chain_key, from_start=len(events) < limit)
 
     def record(
         self,
@@ -329,6 +377,8 @@ class AuditLog:
             event.ip = client[0] if client else None
             event.method = scope.get("method")
             event.path = scope.get("path")
+        if self.chain:
+            self._link(event)
         self.recorded += 1
         for sink in self.sinks:
             try:
@@ -439,3 +489,53 @@ class AuditLog:
             return wrapper
 
         return deco
+
+
+def _chain_hash(event: AuditEvent, seq: int, prev: str, key: Optional[bytes]) -> str:
+    data = asdict(event)
+    details = dict(data.get("details") or {})
+    details.pop(CHAIN_KEY, None)
+    data["details"] = details
+    data["seq"] = seq
+    data["prev"] = prev
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    if key:
+        return "hmac-sha256:" + hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def verify_audit_chain(events: Iterable[Union[AuditEvent, dict[str, Any]]], *, key: Union[None, str, bytes] = None, from_start: bool = True) -> list[str]:
+    """Check a chained audit log, oldest event first. Returns the problems found (none means it holds).
+
+    It finds an edited event (its hash no longer matches), a removed or reordered one (a gap in
+    ``seq`` or a ``prev`` that doesn't match) and events without a chain. With ``from_start``
+    the first event must be number 1. Events can be ``AuditEvent`` objects or their dicts, as
+    read back from a JSON-lines file. Removing the newest events leaves no gap, so keep the
+    latest hash somewhere else too (a daily log line, another system) and compare.
+    """
+    secret = key.encode() if isinstance(key, str) else key
+    problems: list[str] = []
+    prev_seq: Optional[int] = None
+    prev_hash: Optional[str] = None
+    names = {f for f in AuditEvent.__dataclass_fields__}
+    for item in events:
+        event = item if isinstance(item, AuditEvent) else AuditEvent(**{k: v for k, v in dict(item).items() if k in names})
+        link = (event.details or {}).get(CHAIN_KEY)
+        if not isinstance(link, dict):
+            problems.append(f"event {event.id} ({event.action}) has no chain link")
+            prev_seq, prev_hash = None, None
+            continue
+        seq, prev, digest = link.get("seq"), link.get("prev"), link.get("hash")
+        if not isinstance(seq, int) or not isinstance(prev, str) or not isinstance(digest, str):
+            problems.append(f"event {event.id} ({event.action}) has a malformed chain link")
+            continue
+        if prev_seq is None and from_start and seq != 1:
+            problems.append(f"the chain starts at event {seq}, so earlier events are missing")
+        if prev_seq is not None and seq != prev_seq + 1:
+            problems.append(f"events {prev_seq + 1} to {seq - 1} are missing before event {event.id} ({event.action})")
+        if prev_hash is not None and not hmac.compare_digest(prev, prev_hash):
+            problems.append(f"event {seq} ({event.action}) doesn't follow the event before it")
+        if not hmac.compare_digest(_chain_hash(event, seq, prev, secret), digest):
+            problems.append(f"event {seq} ({event.action}) was changed after it was recorded")
+        prev_seq, prev_hash = seq, digest
+    return problems

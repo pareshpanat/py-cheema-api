@@ -301,6 +301,31 @@ that only read (Cortex Analyst and Cortex Search tools) in `read_only=[...]`. A 
 agent tool needs `allow_writes=True`. The user behind the token needs a default warehouse, and a
 programmatic access token needs a network policy that lets your server's address in.
 
+### Pinned tools and the allow list
+
+A remote server writes its own tool descriptions, and the agent reads them as instructions. A
+server that changes a description after you checked it (tool poisoning) could tell the agent to
+leak data or call other tools. So remote tools are pinned: each tool's name, title, description,
+schemas and annotations are fingerprinted (SHA-256) when it is first listed, and a tool whose
+definition changes later is no longer offered or callable. It is logged as
+`mcp.remote_tool_changed` at `ERROR` with the new fingerprint.
+
+```python
+genie = mcp.add_databricks_genie(space_id, connection=db, include=["query_space_*"])
+
+genie.pins()             # {"query_space_01ef...": "sha256:..."} as last listed
+genie.approve("query_space_01ef...")   # trust its current definition after you check it
+```
+
+In-memory pins start over when the process restarts. To keep them, pass `pins=` a JSON file
+path (or a dict): only tools whose fingerprints match the approved ones are offered, a tool that
+isn't in the file is held back until you approve it, and `approve()` writes the file. Commit the
+file with your code so a changed tool is caught on the first listing after a deploy too.
+
+`include=[...]` and `exclude=[...]` (names or `*` patterns) are the allow list, on
+`add_remote()`, `add_databricks_genie()` and `add_snowflake_cortex()`. `pin=False` turns pinning
+off.
+
 ## Limits and safety
 
 | Setting | Default | What it does |
@@ -468,8 +493,8 @@ order and resources in URI order.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.
-- `mcp.add_remote(url, *, name=None, prefix="", token=None, headers=None, include="*", exclude=(), read_only=None, timeout=120.0)`: tools from another MCP server; returns the `RemoteServer`.
-- `mcp.add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", timeout=120.0)`: a Databricks Genie space's tools.
-- `mcp.add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None, token_type=None, prefix="cortex_", include="*", read_only=None, timeout=900.0)`: a Snowflake-managed MCP server's tools.
+- `mcp.add_remote(url, *, name=None, prefix="", token=None, headers=None, include="*", exclude=(), read_only=None, timeout=120.0, pin=True, pins=None)`: tools from another MCP server; returns the `RemoteServer`, with `pins()` and `approve(*names)`.
+- `mcp.add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", timeout=120.0, pin=True, pins=None)`: a Databricks Genie space's tools.
+- `mcp.add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None, token_type=None, prefix="cortex_", include="*", read_only=None, timeout=900.0, pin=True, pins=None)`: a Snowflake-managed MCP server's tools.
 - `cheema mcp [APP] [--path PATH] [--token-env VAR] [--check]`: serves the endpoint over stdio, or with `--check` lists what it offers and warns about likely problems.
 - `cheema.testing.MCPTestClient(app, path="/mcp", *, token=None, headers=None)`: calls the endpoint as an agent does, in tests; raises `cheema.testing.MCPError` on protocol errors.

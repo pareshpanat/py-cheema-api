@@ -43,7 +43,13 @@ from .deps import (
 from .errors import HTTPError, NoMatchFound, error_headers
 from .events.bus import Event, EventBus
 from .extensions import setup_extension
-from .logs import LoggingMiddleware, configure_logging, error_logger, log_event
+from .logs import (
+    LoggingMiddleware,
+    configure_logging,
+    error_logger,
+    install_log_redaction,
+    log_event,
+)
 from .middleware import MiddlewareStack
 from .models import Model, compile_model_validator, compile_type_validator
 from .mounts import MountedLifespan, is_starlette_app
@@ -253,7 +259,7 @@ def _sri_attrs(url: str) -> str:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False):
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
@@ -372,6 +378,8 @@ class Cheema:
         self._actuators: list[Any] = []
         # Set when a parent app mounts this one with auth=, which gates every route here.
         self._gated_by_parent = False
+        # Hide tokens, keys, passwords and card numbers in logs and HTTPError replies (opt-in).
+        self._redact_secrets = bool(redact_secrets)
         self.log_format = log_format
         if log_format:
             configure_logging(log_format, level=log_level, service=title, version=version)
@@ -379,6 +387,8 @@ class Cheema:
         elif access_log:
             self.use_asgi(LoggingMiddleware(access_log=True))
         self._install_openapi_and_docs()
+        if self._redact_secrets:
+            install_log_redaction()
 
     @classmethod
     def from_settings(cls, settings: Any):
@@ -1849,6 +1859,8 @@ class Cheema:
                 self._startup_steps.append({"step": step, "seconds": round(time.perf_counter() - began, 6)})
 
         await timed("settings", self._bind_all_settings)
+        if self._redact_secrets:
+            install_log_redaction()  # handlers the server set up after the app was built
         if not self._security_checked:
             if self.production:
                 await timed("security", self._security_startup)
@@ -1999,10 +2011,15 @@ class Cheema:
             return self._to_response(value, req=req)
         if isinstance(exc, HTTPError):
             extra = error_headers(exc)
+            message, detail = exc.message, exc.detail
+            if self._redact_secrets:
+                from .llm import redact_value
+
+                message, detail = redact_value(message), redact_value(detail)
             if self._problem_details:
-                payload = problem_from_error(exc.status, exc.message, exc.detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
+                payload = problem_from_error(exc.status, message, detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
                 return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
-            return JSONResponse({"error":exc.message,"detail":exc.detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
+            return JSONResponse({"error":message,"detail":detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
         if isinstance(exc, TimeoutError):
             return self._error_response(408, "Request Timeout", req.path)
         if error_logger.isEnabledFor(40):
@@ -2060,6 +2077,8 @@ class Cheema:
                         raise HTTPError(413,"Payload Too Large",{"max_body_bytes":self.max_body_bytes})
                 return event
 
+        # Dependencies that need the raw body (such as verify_webhook) read it through this.
+        req.scope["cheema.receive"] = guarded_receive
         if route is None:
             res = await call_callable(m.handler, req)
         else:
