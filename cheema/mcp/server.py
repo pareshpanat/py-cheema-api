@@ -80,6 +80,7 @@ class MCPTool:
     scopes: tuple[str, ...] = ()
     read_only: Optional[bool] = None
     destructive: Optional[bool] = None
+    arguments_as_body: bool = False
 
     def definition(self) -> dict[str, Any]:
         tool: dict[str, Any] = {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
@@ -180,6 +181,9 @@ class MCPServer:
         self._custom_tools: list[tuple[Callable[..., Any], _ExposeOptions, bool, bool, str]] = []
         self._custom_resources: list[MCPResource] = []
         self._prompt_list: list[MCPPrompt] = []
+        self._extra_tools: list[MCPTool] = []
+        self._command_tools: list[tuple[str, Any, dict[str, Any], list[str], str]] = []
+        self._tool_conditions: dict[str, Callable[[], bool]] = {}
         self._tools: Optional[dict[str, MCPTool]] = None
         self._resources: Optional[list[MCPResource]] = None
 
@@ -305,6 +309,42 @@ class MCPServer:
 
         return deco(fn) if fn is not None else deco
 
+    # -- ops, jobs and commands -----------------------------------------------------------
+    def add_ops(self, actuator: Any, include: Iterable[str] = ("health", "info", "metrics", "circuitbreakers")) -> None:
+        """Offer actuator endpoints as read-only tools: ``get_health``, ``get_info``, ``get_metrics``,
+        ``get_circuit_breakers`` by default, and ``get_scheduled_tasks``, ``get_startup``,
+        ``get_features``, ``get_migrations``, ``get_mappings``, ``get_status`` and
+        ``get_audit_events`` when named (``"*"`` takes every one the actuator includes).
+
+        ``actuator`` is what ``app.add_actuator()`` returned. Each tool calls the actuator's own
+        route, so the actuator's ``auth`` still applies. ``env``, ``threaddump``, ``loggers``,
+        ``prometheus`` and ``admin`` are never offered.
+        """
+        from .ops import ops_tools
+
+        self._extra_tools.extend(ops_tools(actuator, include))
+        self._tools = None
+
+    def add_jobs(self, *, scheduler: Optional[str] = None, allow_run: bool = False) -> None:
+        """Offer ``list_scheduled_jobs`` and ``get_job_queues`` as read-only tools, and with
+        ``allow_run=True`` (and ``allow_writes=True`` on ``add_mcp()``) ``run_scheduled_job``,
+        which runs a job now. ``scheduler`` limits them to one scheduler by name. A tool with
+        nothing behind it (no schedulers, or no job queues) isn't offered.
+        """
+        from .ops import add_jobs
+
+        add_jobs(self, scheduler=scheduler, allow_run=allow_run)
+
+    def add_commands(self, include: Iterable[str]) -> None:
+        """Offer the named ``@app.command()`` functions as tools (``seed-users`` becomes
+        ``seed_users``). Commands can change data, so this needs ``allow_writes=True`` on
+        ``add_mcp()``. Arguments come from the function's parameters; the reply holds the result,
+        or the exit code when the command returns an ``int``.
+        """
+        from .ops import add_commands
+
+        add_commands(self, include)
+
     @property
     def _hidden_prefix(self) -> str:
         return f"{self.path.rstrip('/')}/_cheema/"
@@ -373,10 +413,17 @@ class MCPServer:
             if tool.name in tools:
                 raise ValueError(f"two routes give the MCP tool name {tool.name!r}; set name= on @mcp.expose() for one of them")
             tools[tool.name] = tool
-        for func, options, read_only, destructive, hidden in self._custom_tools:
-            tool = self._custom_tool(func, options, hidden, read_only=read_only, destructive=destructive)
+        from .ops import command_tool
+
+        extra = [self._custom_tool(func, options, hidden, read_only=read_only, destructive=destructive) for func, options, read_only, destructive, hidden in self._custom_tools]
+        extra.extend(self._extra_tools)
+        extra.extend(command_tool(self, *entry) for entry in self._command_tools)
+        for tool in extra:
             if tool.name in tools:
                 raise ValueError(f"two MCP tools are named {tool.name!r}; set name= on one of them")
+            condition = self._tool_conditions.get(tool.name)
+            if condition is not None and not condition():
+                continue
             tools[tool.name] = tool
         return dict(sorted(tools.items()))
 
@@ -801,6 +848,11 @@ class MCPServer:
         if not isinstance(arguments, dict):
             raise _InvalidParams("arguments must be an object")
         allowed = set(tool.path_params) | set(tool.query_params) | ({tool.body_key} if tool.body_key else set())
+        if tool.arguments_as_body:
+            allowed = set(tool.input_schema.get("properties", {}))
+            absent = [n for n in tool.input_schema.get("required", []) if arguments.get(n) is None]
+            if absent:
+                return _tool_error(f"Missing required arguments: {', '.join(absent)}.")
         unknown = sorted(set(arguments) - allowed)
         if unknown:
             return _tool_error(f"Unknown arguments: {', '.join(unknown)}. This tool takes: {', '.join(sorted(allowed)) or 'no arguments'}.")
@@ -862,8 +914,9 @@ class MCPServer:
                 query.append((qname, _plain(value)))
         body = b""
         headers: list[tuple[bytes, bytes]] = [(b"accept", b"application/json"), (b"user-agent", b"cheema-mcp")]
-        if tool.body_key and arguments.get(tool.body_key) is not None:
-            body = json.dumps(arguments[tool.body_key]).encode("utf-8")
+        payload: Any = arguments if tool.arguments_as_body else (arguments.get(tool.body_key) if tool.body_key else None)
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
             headers.append((b"content-type", b"application/json"))
             headers.append((b"content-length", str(len(body)).encode("ascii")))
         outer = req.scope

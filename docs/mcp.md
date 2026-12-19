@@ -188,6 +188,43 @@ The function's parameters are the prompt's arguments (those without a default ar
 required). It returns a string, or a list of strings, `("user" | "assistant", text)` pairs or
 `{"role": ..., "content": ...}` dicts.
 
+## Ops, jobs and commands
+
+Three calls turn what the app already runs into tools, so an agent can answer "is the orders
+service healthy?" or "when did the nightly report last fail?".
+
+```python
+actuator = app.add_actuator(include=["health", "info", "metrics", "circuitbreakers"], auth=ops_auth)
+mcp = app.add_mcp("/mcp", allow_writes=True)
+
+mcp.add_ops(actuator)                    # get_health, get_info, get_metrics, get_circuit_breakers
+mcp.add_jobs(allow_run=True)             # list_scheduled_jobs, get_job_queues, run_scheduled_job
+mcp.add_commands(["seed-users"])         # seed_users
+```
+
+`add_ops(actuator, include=...)` offers actuator endpoints as read-only tools. The default is
+`health`, `info`, `metrics` and `circuitbreakers`; you can also name `scheduledtasks`,
+`startup`, `features`, `migrations`, `mappings`, `status` and `auditevents` (whose tool takes
+`action`, `actor`, `outcome`, `since` and `limit`), or pass `"*"` for every one the actuator
+includes. Each tool calls the actuator's own route with the caller's `Authorization` header, so
+the actuator's `auth` still decides who reads what. `env`, `threaddump`, `loggers`,
+`prometheus` and `admin` are never offered, because they show secrets, change log levels or
+repeat other tools. The actuator has to run on the app's own port.
+
+`add_jobs()` offers `list_scheduled_jobs` (trigger, next and last run, last status and error)
+and `get_job_queues` (waiting, running, done and failed counts). A tool with nothing behind it,
+such as `get_job_queues` in an app with no job queue, isn't offered. `allow_run=True` adds
+`run_scheduled_job`, which runs one job now and returns its status; it needs
+`allow_writes=True` on `add_mcp()`. `scheduler="name"` limits the tools to one scheduler.
+
+`add_commands([...])` offers `@app.command()` functions by name, with `-` turned into `_`.
+Commands can change data, so this needs `allow_writes=True`. The arguments come from the
+function's parameters (those without a default are required), and the reply holds the
+command's result. A command that returns an `int` reports it as `exit_code`, and anything but
+0 comes back as a tool error.
+
+These tools are audited and limited like every other tool call.
+
 ## Limits and safety
 
 | Setting | Default | What it does |
@@ -295,6 +332,9 @@ order and resources in URI order.
 - `mcp.resource(uri, *, name=None, title=None, description=None, mime_type="application/json", max_rows=1000)`: makes a function a resource or resource template.
 - `mcp.expose_resource(fn=None, *, uri=None, name=None, title=None, description=None, mime_type="application/json")`: makes a GET route a resource.
 - `mcp.prompt(fn=None, *, name=None, title=None, description=None)`: makes a function a prompt.
+- `mcp.add_ops(actuator, include=("health", "info", "metrics", "circuitbreakers"))`: actuator endpoints as read-only tools.
+- `mcp.add_jobs(*, scheduler=None, allow_run=False)`: scheduled job and job queue tools; `allow_run=True` adds `run_scheduled_job`.
+- `mcp.add_commands(include)`: `@app.command()` functions as tools; needs `allow_writes=True`.
 - `mcp.resources` and `mcp.prompts`: what the server offers.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
