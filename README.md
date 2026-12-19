@@ -121,6 +121,8 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Tool names, descriptions and input and output schemas come from the route, its docstring and the same code that builds OpenAPI
 - Each call runs through the app with the caller's `Authorization` header, so the route's auth, scopes, roles, validation, middleware and rate limits apply
 - Speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25), with Origin checks, reply size caps and call timeouts
+- Sign-in for the endpoint itself with `auth=jwt_auth(...)`: OAuth protected resource metadata for discovery, 401 and 403 `WWW-Authenticate` challenges, token audience checks, and `fixed_token_auth()` for tests
+- Write routes as tools only with `allow_writes=True` and `@mcp.expose()`; tool calls are recorded as `mcp.tool_call` audit events and `forward_headers` sends chosen headers on to the route
 
 ### Templates and CLI
 - Optional Jinja2 templates (`Jinja2Templates`, `[templates]` extra) with `url_for` in templates

@@ -180,7 +180,7 @@ def test_write_routes_never_become_tools():
         """Delete."""
         return {}
 
-    with pytest.raises(ValueError, match="only GET and HEAD"):
+    with pytest.raises(ValueError, match="allow_writes=True"):
         _ = mcp2.tools
 
 

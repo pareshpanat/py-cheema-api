@@ -53,9 +53,27 @@ Patterns use shell-style wildcards on the path as OpenAPI writes it, so `/orders
 matches `/orders/*`. Pick a handful of focused tools over mirroring the whole API: agents
 choose better from a short list with clear descriptions.
 
-Only GET and HEAD routes can be tools. `@mcp.expose()` on a POST, PUT, PATCH or DELETE
-route stops the app at startup; such routes inside an included tag are skipped and logged
-as `mcp.route_skipped`.
+### Write routes
+
+Only GET and HEAD routes are tools unless you allow writes. A POST, PUT, PATCH or DELETE
+route becomes a tool only with both `allow_writes=True` on `add_mcp()` and `@mcp.expose()`
+on the route itself:
+
+```python
+mcp = app.add_mcp("/mcp", allow_writes=True, auth=auth, resource_url=RESOURCE_URL)
+
+
+@mcp.expose()
+@app.post("/orders/{order_id:int}/notes")
+async def add_note(order_id: int, note: Note, user=Depends(require_scopes("orders:write", user=auth))):
+    """Add a note to an order. The note is shown to the support team."""
+    ...
+```
+
+Write routes reached only through `include`, `include_tags` or `include_paths` are never
+tools: those in a tag or pattern are skipped and logged as `mcp.route_skipped`, and those
+named in `include` stop the app at startup. Write tools are marked as not read-only, and
+DELETE tools as destructive, so clients can ask the user before calling them.
 
 ## How a route becomes a tool
 
@@ -66,7 +84,7 @@ as `mcp.route_skipped`.
 | `description` | `description=` on `@mcp.expose()`, else the route's `description`, docstring or `summary` |
 | `inputSchema` | path and query parameters, plus a `body` argument for a JSON body |
 | `outputSchema` | `response_model`, when it is an object |
-| `annotations` | marked read-only and idempotent |
+| `annotations` | GET and HEAD: read-only; PUT and DELETE: idempotent; DELETE: destructive |
 
 Agents choose tools by their description, so a route with no description stops the app at
 startup. Write it for someone who has never seen your code: what the tool returns and when
@@ -86,7 +104,9 @@ parameter, or takes a form or file body, can't be a tool.
 | 4xx or 5xx | a tool error (`isError: true`) with the status and body, so the agent can read why |
 
 Unknown or missing arguments come back as a tool error naming the arguments the tool takes.
-Each call is logged as `mcp.tool_call`.
+Each call is logged as `mcp.tool_call`. When the app has an audit log (`app.use_audit()`),
+each call is also recorded as an `mcp.tool_call` audit event with the caller, the tool, the
+outcome, the status and the arguments, with secrets such as `password` masked.
 
 ## Limits and safety
 
@@ -95,14 +115,65 @@ Each call is logged as `mcp.tool_call`.
 | `max_result` | 256,000 bytes | Longer replies are cut, with a note saying so |
 | `timeout` | 30 seconds | Slower calls stop and return a tool error |
 | `allowed_origins` | none | Requests with an `Origin` header are refused with 403 unless listed, which blocks DNS rebinding from web pages |
+| `forward_headers` | none | Extra request headers sent on to the route, such as `["x-tenant"]`; `Authorization` is always sent and `Cookie` never |
 
 The app's own `max_body_bytes`, `request_timeout` and middleware apply to the endpoint and
 to each call. A tool call doesn't take a second `max_concurrency` slot, so a busy app can't
 stall on its own tool calls.
 
-The endpoint itself has no gate of its own yet: protect the routes you expose with their
-usual dependencies (`jwt_auth`, `require_scopes`, `require_roles`). Run it on localhost or
-behind your usual network controls while you try it.
+Rate limits apply to the call to `/mcp` and to each route a tool calls. A custom
+`RateLimitMiddleware(key_func=...)` can tell tool calls apart: their scope carries
+`"cheema.mcp_call"`.
+
+## Signing in
+
+Without `auth`, the endpoint is open and each route's own dependencies decide. With `auth`,
+the endpoint itself needs a token, following the MCP authorization spec: it acts as an OAuth
+2.1 resource server, and sign-in and token issuing stay with your identity provider (Auth0,
+Entra ID, Keycloak, Cognito and similar).
+
+```python
+auth = jwt_auth(jwks_url=JWKS_URL, issuer="https://login.example.com/", audience="https://api.example.com/mcp")
+
+mcp = app.add_mcp(
+    "/mcp",
+    auth=auth,
+    resource_url="https://api.example.com/mcp",
+    authorization_servers=["https://login.example.com/"],
+    scopes=["orders:read"],
+)
+```
+
+- **Discovery:** `/.well-known/oauth-protected-resource/mcp` (and `/.well-known/oauth-protected-resource`
+  when that path is free) serves the protected resource metadata (RFC 9728): the resource, its
+  authorization servers and `scopes_supported`. MCP clients read it to find where to sign in.
+- **No or bad token:** 401 with `WWW-Authenticate: Bearer resource_metadata="...", scope="orders:read"`,
+  plus `error="invalid_token"` when a token was sent.
+- **Audience:** a token whose claims are a dict must name `resource_url` in `aud`, so a token
+  issued for another service is refused. `audience="api://orders"` checks another value and
+  `audience=False` skips the check.
+- **Missing scope on a tool:** when the route a tool calls answers 403 and the route declares
+  scopes (for example through `require_scopes(..., user=auth)`), the endpoint answers 403
+  with `error="insufficient_scope"` and every scope that tool needs, so the client can ask
+  for them in one step. Other 403s, such as a role check, stay tool errors.
+- **Token refused by the route:** a 401 from the route becomes a 401 challenge.
+
+`auth` takes any callable that gets the `Request` and returns the caller, such as
+`jwt_auth(...)` or `oauth2_bearer(...)`; returning `None` or raising `HTTPError` refuses the
+request. The caller's `Authorization` header still goes to each route, which runs its own
+checks as usual.
+
+For tests and local work, `fixed_token_auth(token)` from `cheema.mcp` accepts one fixed
+bearer token of 16 characters or more. The app logs `mcp.fixed_token_auth` as a warning at
+startup when it is used.
+
+```python
+from cheema.mcp import fixed_token_auth
+
+mcp = app.add_mcp("/mcp", auth=fixed_token_auth(DEV_TOKEN), resource_url="http://127.0.0.1:8000/mcp")
+```
+
+If you use `CORSMiddleware`, the metadata route still answers preflight and GET requests.
 
 ## Connecting an agent
 
@@ -112,7 +183,7 @@ Run the app, then add the endpoint to your MCP client. For Claude Code:
 claude mcp add --transport http orders http://127.0.0.1:8000/mcp
 ```
 
-For a protected route, pass the token the route expects:
+For a protected endpoint or route, pass the token it expects:
 
 ```bash
 claude mcp add --transport http orders http://127.0.0.1:8000/mcp --header "Authorization: Bearer $TOKEN"
@@ -134,8 +205,10 @@ Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list` a
 
 ## Reference
 
-- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0)`:
+- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0, auth=None, resource_url=None, authorization_servers=(), scopes=(), audience=None, allow_writes=False, forward_headers=())`:
   adds the endpoint and returns the `MCPServer`. `name` and `version` default to the app's
   title and version; `instructions` is sent to clients as guidance for the agent.
 - `mcp.expose(fn=None, *, name=None, title=None, description=None)`: marks a route as a tool.
-- `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()`.
+- `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
+- `mcp.protected_resource_metadata()`: the metadata document served for discovery.
+- `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.

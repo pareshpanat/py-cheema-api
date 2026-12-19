@@ -1,5 +1,5 @@
 """Model Context Protocol support: serve chosen routes as agent tools with ``app.add_mcp()``."""
 
-from .server import MCPServer, MCPTool
+from .server import MCPServer, MCPTool, fixed_token_auth
 
-__all__ = ["MCPServer", "MCPTool"]
+__all__ = ["MCPServer", "MCPTool", "fixed_token_auth"]
