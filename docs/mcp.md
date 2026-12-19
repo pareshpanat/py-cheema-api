@@ -262,21 +262,30 @@ How it works:
   is offered as `prefix` plus its own name, with its own description and schemas. The app doesn't
   connect at startup, so a slow or stopped server never holds up your app.
 - A call goes to that server, and its answer comes back to the agent as it was sent, cut at
-  `max_result`. Answers sent as server-sent events, as Snowflake does, are read to the end.
+  `max_result`. Answers sent as server-sent events, as Snowflake does, are read until the reply
+  arrives. Replies over 10 MB are refused, and redirects aren't followed, so your token only ever
+  goes to the address you gave.
 - `include=` (names or `*` patterns, all by default) and `exclude=` pick the tools.
 - Read-only stays the default. A tool is offered when the server marks it `readOnlyHint`, or when
   you vouch for it with `read_only=True` or `read_only=[names]`. Any other tool is offered only
   with `allow_writes=True` on `add_mcp()`, and skipped tools are logged as `mcp.remote_tool_skipped`.
-- Signing in to the other server: `token=` is sent as a bearer token, and can be a function (async
-  or not) that returns a fresh token, for OAuth tokens that expire. With `forward_auth=True` the
-  caller's own `Authorization` header goes instead, so the other server answers as that user.
+- Signing in to the other server: `token=` is sent as a bearer token. It can be a string, or a
+  function (async or not) that returns a fresh token, for OAuth tokens that expire. A function
+  that takes one argument gets the incoming `Request`, so the other server can answer as each user:
+  exchange the caller's identity for a token of their own there (OAuth token exchange or
+  on-behalf-of). The agent's own token is never passed on as it is, because it was issued for your
+  endpoint, not for the other server. Each token gets its own session and its own tool list.
 - If the other server can't be reached, your own tools are still listed, the failure is logged as
-  `mcp.remote_unavailable`, and a call returns a tool error.
+  `mcp.remote_unavailable`, and a call returns a tool error. Listing waits at most 15 seconds, and
+  after a failure the server isn't asked again for 30 seconds (the last good list is used).
+- Calls can take longer than the app's `request_timeout` (10 seconds by default): the endpoint
+  gets as long as its slowest tool's `timeout`, plus 5 seconds. Other routes keep the app's limit.
+  A proxy or load balancer in front of the app may have a limit of its own.
 - It uses only the standard library and speaks the `initialize` handshake (2025-11-25 and older),
   keeping the session id the server hands out.
 
 `add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_",
-forward_auth=False)` points at Databricks' managed MCP server for a Genie space
+timeout=120)` points at Databricks' managed MCP server for a Genie space
 (`https://<workspace>/api/2.0/mcp/genie/<space_id>`). The space id is on the space's Settings tab,
 and a workspace admin has to turn on managed MCP servers. Pass `connection=` a
 `DatabricksSQLDatabase` to reuse its host and access token. Genie only reads data, so its tools are
@@ -285,7 +294,7 @@ tool, `query_space_<space_id>`, takes a question and an optional `conversation_i
 conversation, so it is offered as `genie_query_space_<space_id>`.
 
 `add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None,
-token_type=None, prefix="cortex_", read_only=None, forward_auth=False, timeout=900)` points at a
+token_type=None, prefix="cortex_", read_only=None, timeout=900)` points at a
 Snowflake-managed MCP server made with `CREATE MCP SERVER`. Pass `connection=` a
 `SnowflakeDatabase` to reuse its account. Snowflake doesn't mark tools read-only, so name the ones
 that only read (Cortex Analyst and Cortex Search tools) in `read_only=[...]`. A SQL execution or
@@ -297,7 +306,7 @@ programmatic access token needs a network policy that lets your server's address
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `max_result` | 256,000 bytes | Longer replies are cut, with a note saying so |
-| `timeout` | 30 seconds | Slower calls stop and return a tool error |
+| `timeout` | 30 seconds | Slower calls stop and return a tool error; the endpoint itself is allowed this long even when the app's `request_timeout` is shorter |
 | `allowed_origins` | none | Requests with an `Origin` header are refused with 403 unless listed, which blocks DNS rebinding from web pages |
 | `forward_headers` | none | Extra request headers sent on to the route, such as `["x-tenant"]`; `Authorization` is always sent and `Cookie` never |
 
@@ -459,8 +468,8 @@ order and resources in URI order.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.
-- `mcp.add_remote(url, *, name=None, prefix="", token=None, headers=None, include="*", exclude=(), read_only=None, forward_auth=False, timeout=120.0)`: tools from another MCP server; returns the `RemoteServer`.
-- `mcp.add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", forward_auth=False, timeout=120.0)`: a Databricks Genie space's tools.
-- `mcp.add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None, token_type=None, prefix="cortex_", include="*", read_only=None, forward_auth=False, timeout=900.0)`: a Snowflake-managed MCP server's tools.
+- `mcp.add_remote(url, *, name=None, prefix="", token=None, headers=None, include="*", exclude=(), read_only=None, timeout=120.0)`: tools from another MCP server; returns the `RemoteServer`.
+- `mcp.add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", timeout=120.0)`: a Databricks Genie space's tools.
+- `mcp.add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None, token_type=None, prefix="cortex_", include="*", read_only=None, timeout=900.0)`: a Snowflake-managed MCP server's tools.
 - `cheema mcp [APP] [--path PATH] [--token-env VAR] [--check]`: serves the endpoint over stdio, or with `--check` lists what it offers and warns about likely problems.
 - `cheema.testing.MCPTestClient(app, path="/mcp", *, token=None, headers=None)`: calls the endpoint as an agent does, in tests; raises `cheema.testing.MCPError` on protocol errors.

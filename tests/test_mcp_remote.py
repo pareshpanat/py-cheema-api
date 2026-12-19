@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -28,7 +29,11 @@ UPSTREAM_TOOLS = [
 class Upstream:
     """A small MCP server over HTTP, standing in for Genie or Cortex."""
 
-    def __init__(self, *, stream_calls=True, require_token=UPSTREAM_TOKEN):
+    def __init__(self, *, stream_calls=True, require_token=UPSTREAM_TOKEN, redirect_to=None, hold_stream=0.0, slow_call=0.0, slow_list=0.0):
+        self.redirect_to = redirect_to
+        self.hold_stream = hold_stream
+        self.slow_call = slow_call
+        self.slow_list = slow_list
         self.requests = []
         self.sessions = set()
         self.stream_calls = stream_calls
@@ -44,6 +49,12 @@ class Upstream:
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 upstream.requests.append((body, headers))
+                if upstream.redirect_to:
+                    self.send_response(302)
+                    self.send_header("location", upstream.redirect_to)
+                    self.send_header("content-length", "0")
+                    self.end_headers()
+                    return
                 if upstream.require_token and headers.get("authorization") != f"Bearer {upstream.require_token}":
                     return self._send(401, {"error": "bad token"})
                 method = body.get("method")
@@ -58,14 +69,25 @@ class Upstream:
                 if "id" not in body:
                     return self._send(202, None)
                 if method == "tools/list":
+                    time.sleep(upstream.slow_list)
                     return self._send(200, {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": UPSTREAM_TOOLS}})
                 if method == "tools/call":
+                    time.sleep(upstream.slow_call)
                     args = body["params"]["arguments"]
                     result = {"content": [{"type": "text", "text": f"answer to {args.get('question')}"}], "structuredContent": {"status": "completed", "rows": 3}, "isError": False}
                     reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
                     if upstream.stream_calls:
                         progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}
                         text = f"event: message\ndata: {json.dumps(progress)}\n\nevent: message\ndata: {json.dumps(reply)}\n\n"
+                        if upstream.hold_stream:
+                            # send the reply, then keep the stream open without closing it
+                            self.send_response(200)
+                            self.send_header("content-type", "text/event-stream")
+                            self.end_headers()
+                            self.wfile.write(text.encode())
+                            self.wfile.flush()
+                            time.sleep(upstream.hold_stream)
+                            return
                         return self._raw(200, text.encode(), "text/event-stream")
                     return self._send(200, reply)
                 return self._send(200, {"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32601, "message": "nope"}})
@@ -149,14 +171,22 @@ def test_read_only_vouching_and_allow_writes(upstream):
         assert tools["up_drop_table"]["annotations"]["destructiveHint"] is True
 
 
-def test_forward_auth_sends_the_callers_token():
-    upstream = Upstream(require_token=TOKEN)
+def test_a_token_function_can_take_the_request_and_each_token_gets_its_own_session():
+    upstream = Upstream(require_token=None)
     try:
-        app, mcp = make_app(auth=fixed_token_auth(TOKEN), resource_url="https://shop.example.com/mcp")
-        mcp.add_remote(upstream.url, prefix="up_", forward_auth=True)
-        with MCPTestClient(app, token=TOKEN) as client:
-            assert client.call_tool("up_ask", {"question": "q"})["isError"] is False
-        assert all(h.get("authorization") == f"Bearer {TOKEN}" for _, h in upstream.requests)
+        app, mcp = make_app()
+
+        def per_user(request):
+            # e.g. exchange the caller's identity for their own token at the other service
+            return "token-for-" + request.headers.get("x-user", "nobody")
+
+        mcp.add_remote(upstream.url, prefix="up_", token=per_user)
+        with MCPTestClient(app, headers={"x-user": "ana"}) as ana:
+            assert ana.call_tool("up_ask", {"question": "q"})["isError"] is False
+        with MCPTestClient(app, headers={"x-user": "ben"}) as ben:
+            assert ben.call_tool("up_ask", {"question": "q"})["isError"] is False
+        calls = [(h.get("authorization"), h.get("mcp-session-id")) for b, h in upstream.requests if b.get("method") == "tools/call"]
+        assert calls == [("Bearer token-for-ana", "s1"), ("Bearer token-for-ben", "s2")]
     finally:
         upstream.close()
 
@@ -172,7 +202,7 @@ def test_a_token_function_is_called_for_each_request(upstream):
     mcp.add_remote(upstream.url, prefix="up_", token=fresh_token)
     with MCPTestClient(app) as client:
         assert client.call_tool("up_ask", {"question": "q"})["isError"] is False
-    assert len(calls) >= 3
+    assert len(calls) >= 2
 
 
 def test_plain_json_replies_and_a_dropped_session():
@@ -201,14 +231,75 @@ def test_an_unreachable_server_leaves_the_apps_own_tools(upstream):
 
 def test_remote_errors_become_tool_errors(upstream):
     app, mcp = make_app()
-    remote = mcp.add_remote(upstream.url, prefix="up_", token=UPSTREAM_TOKEN)
+    mcp.add_remote(upstream.url, prefix="up_", token=UPSTREAM_TOKEN)
     with MCPTestClient(app) as client:
         assert "up_ask" in client.tool_names()
-        remote.token = "wrong-token"
-        remote._protocol = None
+        upstream.require_token = "rotated-token"  # the other server stops accepting ours
         result = client.call_tool("up_ask", {"question": "q"})
         assert result["isError"] is True
         assert "refused the credentials" in result["content"][0]["text"]
+
+
+def test_a_redirect_is_not_followed_so_the_token_stays_put():
+    other = Upstream(require_token=None)
+    upstream = Upstream(redirect_to=other.url)
+    try:
+        app, mcp = make_app()
+        mcp.add_remote(upstream.url, prefix="up_", token=UPSTREAM_TOKEN)
+        with MCPTestClient(app) as client:
+            assert client.tool_names() == ["local_tool"]
+        assert other.requests == []
+    finally:
+        upstream.close()
+        other.close()
+
+
+def test_an_event_stream_left_open_still_answers_as_soon_as_the_reply_arrives():
+    upstream = Upstream(hold_stream=5.0)
+    try:
+        app, mcp = make_app()
+        mcp.add_remote(upstream.url, prefix="up_", token=UPSTREAM_TOKEN)
+        with MCPTestClient(app) as client:
+            client.tool_names()
+            began = time.monotonic()
+            assert client.call_tool("up_ask", {"question": "q"})["isError"] is False
+            assert time.monotonic() - began < 3
+    finally:
+        upstream.close()
+
+
+def test_slow_tools_get_more_time_than_request_timeout():
+    upstream = Upstream(slow_call=1.5)
+    try:
+        app = Cheema(request_timeout=0.5)
+        mcp = app.add_mcp()
+        mcp.add_remote(upstream.url, prefix="up_", token=UPSTREAM_TOKEN, timeout=10)
+        with MCPTestClient(app) as client:
+            assert client.call_tool("up_ask", {"question": "q"})["isError"] is False
+            # other routes keep the app's own limit
+            assert app._path_timeouts == {"/mcp": 35.0}
+    finally:
+        upstream.close()
+
+
+def test_a_slow_or_failing_server_does_not_hold_up_the_tool_list(monkeypatch):
+    from cheema.mcp import remote as remote_module
+
+    monkeypatch.setattr(remote_module, "LIST_TIMEOUT", 0.5)
+    upstream = Upstream(slow_list=3.0)
+    try:
+        app, mcp = make_app()
+        mcp.add_remote(upstream.url, prefix="up_", token=UPSTREAM_TOKEN)
+        with MCPTestClient(app) as client:
+            began = time.monotonic()
+            assert client.tool_names() == ["local_tool"]
+            assert time.monotonic() - began < 2.5
+            asked = len(upstream.requests)
+            # after a failure the server isn't asked again straight away
+            assert client.tool_names() == ["local_tool"]
+            assert len(upstream.requests) == asked
+    finally:
+        upstream.close()
 
 
 # -- presets --------------------------------------------------------------------------------
@@ -222,8 +313,6 @@ def test_databricks_genie_address_token_and_read_only():
     from_db = mcp.add_databricks_genie("space2", connection=warehouse, prefix="g2_")
     assert from_db.url == "https://adb-9.azuredatabricks.net/api/2.0/mcp/genie/space2"
     assert from_db.token == "dapi-2"
-    on_behalf = mcp.add_databricks_genie("space3", host="adb-9.azuredatabricks.net", forward_auth=True, prefix="g3_")
-    assert on_behalf.forward_auth is True and on_behalf.token is None
     with pytest.raises(ValueError, match="host="):
         mcp.add_databricks_genie("space4", token="t")
     with pytest.raises(ValueError, match="token="):
@@ -247,7 +336,10 @@ def test_remote_server_checks_its_settings():
     with pytest.raises(ValueError, match="https"):
         RemoteServer("http://example.com/mcp", name="x")
     with pytest.raises(ValueError, match="not both"):
-        RemoteServer("https://example.com/mcp", name="x", token="t", forward_auth=True)
+        RemoteServer("https://example.com/mcp", name="x", token="t", headers={"Authorization": "Bearer u"})
+    with pytest.raises(ValueError, match="not in the URL"):
+        RemoteServer("https://user:pw@example.com/mcp", name="x")
+    assert "secret" not in repr(RemoteServer("https://example.com/mcp", name="x", token="secret"))
 
 
 # -- fixes ----------------------------------------------------------------------------------

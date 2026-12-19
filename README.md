@@ -148,15 +148,16 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 Tools from other MCP servers, with presets for Databricks Genie and Snowflake Cortex, plus two fixes to the MCP endpoint from 1.2.0. See `docs/mcp.md`.
 
-- **Databricks Genie:** `mcp.add_databricks_genie(space_id, host=..., token=...)` offers a Genie space's tools from Databricks' managed MCP server, as read-only `genie_*` tools. `connection=` reuses a `DatabricksSQLDatabase`'s host and token, and `forward_auth=True` lets Genie answer as each caller.
+- **Databricks Genie:** `mcp.add_databricks_genie(space_id, host=..., token=...)` offers a Genie space's tools from Databricks' managed MCP server, as read-only `genie_*` tools. `connection=` reuses a `DatabricksSQLDatabase`'s host and token.
 - **Snowflake Cortex:** `mcp.add_snowflake_cortex(database, schema, server, account=..., token=...)` offers the tools of a Snowflake-managed MCP server, such as Cortex Analyst and Cortex Search, as `cortex_*` tools. `connection=` reuses a `SnowflakeDatabase`'s account, and `token_type="PROGRAMMATIC_ACCESS_TOKEN"` sends Snowflake's header for those tokens.
-- **Any MCP server:** `mcp.add_remote(url, prefix=..., token=...)` does the same for any server over Streamable HTTP. Tools are listed when an agent first asks, offered under a prefix, and called through the app's own sign-in, audit log, timeouts and reply cap. A tool that isn't marked read-only needs `read_only=[...]` from you or `allow_writes=True`.
+- **Any MCP server:** `mcp.add_remote(url, prefix=..., token=...)` does the same for any server over Streamable HTTP. Tools are listed when an agent first asks, offered under a prefix, and called through the app's own sign-in, audit log, timeouts and reply cap. A tool that isn't marked read-only needs `read_only=[...]` from you or `allow_writes=True`. `token=` can be a function of the request, for per-user tokens, and each token gets its own session.
 - **Fix:** when the actuator refused an ops tool for lack of its own header, agents were told their MCP token was invalid. They now get a tool error that names `forward_headers`.
 - **Fix:** `CSRFMiddleware` blocked `@mcp.tool()` functions unless their internal paths were listed. The endpoint's own tool calls now pass the CSRF check; `/mcp` itself still goes in `exempt_paths`.
+- **Fix:** the app's `request_timeout` (10 seconds by default) cut the MCP endpoint short even though `add_mcp(timeout=30)` allows 30 seconds per call. The endpoint now gets its slowest tool's timeout plus 5 seconds; other routes keep `request_timeout`.
 
 #### Upgrading from 1.2.0
 
-Nothing changes unless you call the new methods. An ops tool that the actuator refuses now returns a tool error instead of a 401 challenge from the MCP endpoint.
+Nothing changes unless you call the new methods. An ops tool that the actuator refuses now returns a tool error instead of a 401 challenge from the MCP endpoint, and `/mcp` requests may now run past `request_timeout`, up to the MCP `timeout` plus 5 seconds.
 
 ### v1.2.0
 
