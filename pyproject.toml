@@ -56,7 +56,7 @@ streamlit = ["streamlit>=1.68"]
 cheema = "cheema.cli:main"
 
 [project.urls]
-Homepage = "https://pareshpanat.github.io/py-cheema-api/"
+Homepage = "https://pycheemaapi.devconsole.org/"
 Repository = "https://github.com/pareshpanat/py-cheema-api"
 Issues = "https://github.com/pareshpanat/py-cheema-api/issues"
 
