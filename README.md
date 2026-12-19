@@ -126,6 +126,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Write routes as tools only with `allow_writes=True` and `@mcp.expose()`; tool calls are recorded as `mcp.tool_call` audit events and `forward_headers` sends chosen headers on to the route
 - Tools that aren't routes with `@mcp.tool()`, read-only resources from functions or GET routes with `@mcp.resource("orders://recent")` and `@mcp.expose_resource()` (row caps, CSV), and ready-made prompts with `@mcp.prompt()`
 - Ops tools from the actuator with `mcp.add_ops(actuator)` (health, info, metrics, circuit breakers and more, read-only, under the actuator's own auth), scheduled job and job queue tools with `mcp.add_jobs()` (running a job only with `allow_run=True`), and app commands as tools with `mcp.add_commands([...])`
+- Tools from other MCP servers with `mcp.add_remote(url)`, and presets for Databricks Genie spaces (`mcp.add_databricks_genie(space_id)`) and Snowflake-managed MCP servers with Cortex Analyst and Cortex Search (`mcp.add_snowflake_cortex(database, schema, server)`), under the app's own sign-in, audit log and limits
 - `cheema mcp main:app` serves the endpoint over stdio for agents that start a local command, `cheema mcp main:app --check` lists the tools and warns about likely problems, and `MCPTestClient` tests tools without a running server
 
 ### Templates and CLI
@@ -142,6 +143,20 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
 
 ## What's New
+
+### v1.3.0
+
+Tools from other MCP servers, with presets for Databricks Genie and Snowflake Cortex, plus two fixes to the MCP endpoint from 1.2.0. See `docs/mcp.md`.
+
+- **Databricks Genie:** `mcp.add_databricks_genie(space_id, host=..., token=...)` offers a Genie space's tools from Databricks' managed MCP server, as read-only `genie_*` tools. `connection=` reuses a `DatabricksSQLDatabase`'s host and token, and `forward_auth=True` lets Genie answer as each caller.
+- **Snowflake Cortex:** `mcp.add_snowflake_cortex(database, schema, server, account=..., token=...)` offers the tools of a Snowflake-managed MCP server, such as Cortex Analyst and Cortex Search, as `cortex_*` tools. `connection=` reuses a `SnowflakeDatabase`'s account, and `token_type="PROGRAMMATIC_ACCESS_TOKEN"` sends Snowflake's header for those tokens.
+- **Any MCP server:** `mcp.add_remote(url, prefix=..., token=...)` does the same for any server over Streamable HTTP. Tools are listed when an agent first asks, offered under a prefix, and called through the app's own sign-in, audit log, timeouts and reply cap. A tool that isn't marked read-only needs `read_only=[...]` from you or `allow_writes=True`.
+- **Fix:** when the actuator refused an ops tool for lack of its own header, agents were told their MCP token was invalid. They now get a tool error that names `forward_headers`.
+- **Fix:** `CSRFMiddleware` blocked `@mcp.tool()` functions unless their internal paths were listed. The endpoint's own tool calls now pass the CSRF check; `/mcp` itself still goes in `exempt_paths`.
+
+#### Upgrading from 1.2.0
+
+Nothing changes unless you call the new methods. An ops tool that the actuator refuses now returns a tool error instead of a 401 challenge from the MCP endpoint.
 
 ### v1.2.0
 
@@ -371,10 +386,10 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.2.0
+- Current status: v1.3.0
 
 ## Known issues
-These affect v1.2.0 and earlier. Each has a workaround you can use now.
+These affect v1.3.0 and earlier. Each has a workaround you can use now.
 
 - **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
 

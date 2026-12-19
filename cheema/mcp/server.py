@@ -81,8 +81,23 @@ class MCPTool:
     read_only: Optional[bool] = None
     destructive: Optional[bool] = None
     arguments_as_body: bool = False
+    own_auth: bool = False
+    remote: Any = None
+    remote_name: Optional[str] = None
+    upstream: Optional[dict[str, Any]] = None
 
     def definition(self) -> dict[str, Any]:
+        if self.upstream is not None:
+            # a tool from another MCP server: its own definition, under our name and read-only verdict
+            remote_def = {k: v for k, v in self.upstream.items() if k in ("description", "inputSchema", "outputSchema", "title", "icons")}
+            remote_def["name"] = self.name
+            remote_def.setdefault("inputSchema", {"type": "object"})
+            annotations = dict(self.upstream.get("annotations") or {})
+            annotations["readOnlyHint"] = bool(self.read_only)
+            if self.read_only:
+                annotations["destructiveHint"] = False
+            remote_def["annotations"] = annotations
+            return remote_def
         tool: dict[str, Any] = {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
         if self.title:
             tool["title"] = self.title
@@ -184,6 +199,9 @@ class MCPServer:
         self._extra_tools: list[MCPTool] = []
         self._command_tools: list[tuple[str, Any, dict[str, Any], list[str], str]] = []
         self._tool_conditions: dict[str, Callable[[], bool]] = {}
+        self._remotes: list[Any] = []
+        self._remote_tools: dict[str, MCPTool] = {}
+        self._remote_skips_logged: set[str] = set()
         self._tools: Optional[dict[str, MCPTool]] = None
         self._resources: Optional[list[MCPResource]] = None
 
@@ -345,13 +363,215 @@ class MCPServer:
 
         add_commands(self, include)
 
+    # -- tools from other MCP servers ----------------------------------------------------
+    def add_remote(
+        self,
+        url: str,
+        *,
+        name: Optional[str] = None,
+        prefix: str = "",
+        token: Any = None,
+        headers: Optional[dict[str, str]] = None,
+        include: Any = "*",
+        exclude: Iterable[str] = (),
+        read_only: Any = None,
+        forward_auth: bool = False,
+        timeout: float = 120.0,
+    ) -> Any:
+        """Offer tools from another MCP server (Streamable HTTP) through this endpoint.
+
+        The server's tools are listed when an agent first asks and kept for five minutes. Each
+        one is offered as ``prefix`` + its own name when ``include`` (names or ``*`` patterns)
+        matches it and ``exclude`` doesn't. A tool counts as read-only when the server marks it
+        ``readOnlyHint`` or you vouch for it with ``read_only=True`` or ``read_only=[names]``;
+        any other tool is offered only with ``allow_writes=True`` on ``add_mcp()``.
+
+        ``token`` (a string, or a function that returns one, for tokens that expire) is sent as
+        a bearer token; ``forward_auth=True`` sends the caller's own ``Authorization`` header
+        instead. A call stops after ``timeout`` seconds, and the answer goes back to the agent
+        as the server gave it, cut at ``max_result``. Returns the ``RemoteServer``.
+        """
+        from .remote import RemoteServer
+
+        server = RemoteServer(
+            url,
+            name=name or urlsplit(url).netloc,
+            prefix=prefix,
+            token=token,
+            headers=headers,
+            include=include,
+            exclude=exclude,
+            read_only=read_only,
+            forward_auth=forward_auth,
+            timeout=timeout,
+        )
+        self._remotes.append(server)
+        return server
+
+    def add_databricks_genie(
+        self,
+        space_id: str,
+        *,
+        host: Optional[str] = None,
+        token: Any = None,
+        connection: Any = None,
+        prefix: str = "genie_",
+        include: Any = "*",
+        forward_auth: bool = False,
+        timeout: float = 120.0,
+    ) -> Any:
+        """Offer a Databricks Genie space's tools, from Databricks' managed MCP server for Genie.
+
+        ``host`` is the workspace host (``adb-123.4.azuredatabricks.net``) and ``token`` a
+        personal access token or OAuth token (a function for tokens that expire), or pass
+        ``connection=`` a ``DatabricksSQLDatabase`` to take both from it. ``forward_auth=True``
+        sends each caller's own Databricks token instead, so Genie answers as that user. Genie
+        only reads data, so its tools are offered as read-only. A workspace admin has to turn on
+        managed MCP servers.
+        """
+        from .remote import databricks_settings, genie_url
+
+        if connection is not None:
+            conn_host, conn_token = databricks_settings(connection)
+            host = host or conn_host
+            if token is None and not forward_auth:
+                token = conn_token
+        if not host:
+            raise ValueError("add_databricks_genie() needs host= (the workspace host) or connection=")
+        if token is None and not forward_auth:
+            raise ValueError("add_databricks_genie() needs token=, connection= with an access token, or forward_auth=True")
+        return self.add_remote(genie_url(host, space_id), name=f"Databricks Genie {space_id}", prefix=prefix, token=token, include=include, read_only=True, forward_auth=forward_auth, timeout=timeout)
+
+    def add_snowflake_cortex(
+        self,
+        database: str,
+        schema: str,
+        server: str,
+        *,
+        account: Optional[str] = None,
+        token: Any = None,
+        connection: Any = None,
+        token_type: Optional[str] = None,
+        prefix: str = "cortex_",
+        include: Any = "*",
+        read_only: Any = None,
+        forward_auth: bool = False,
+        timeout: float = 900.0,
+    ) -> Any:
+        """Offer the tools of a Snowflake-managed MCP server (``CREATE MCP SERVER``), such as
+        Cortex Analyst, Cortex Search and Cortex Agents tools.
+
+        ``database``, ``schema`` and ``server`` name the MCP server object. ``account`` is the
+        account identifier (``myorg-myaccount``) or account URL, or pass ``connection=`` a
+        ``SnowflakeDatabase`` to take it from there. ``token`` is an OAuth token or programmatic
+        access token (a function for tokens that expire); ``token_type=
+        "PROGRAMMATIC_ACCESS_TOKEN"`` adds the header Snowflake reads for those.
+        ``forward_auth=True`` sends each caller's own Snowflake token instead. Snowflake doesn't
+        mark tools read-only, so name the ones that only read in ``read_only=[...]`` (such as
+        Cortex Analyst and Cortex Search tools); the rest need ``allow_writes=True``.
+        """
+        from .remote import cortex_url, snowflake_account_url, snowflake_settings
+
+        if connection is not None and account is None:
+            account = snowflake_settings(connection)
+        if not account:
+            raise ValueError("add_snowflake_cortex() needs account= or connection=")
+        if token is None and not forward_auth:
+            raise ValueError("add_snowflake_cortex() needs token= or forward_auth=True")
+        headers = {"X-Snowflake-Authorization-Token-Type": token_type} if token_type else None
+        url = cortex_url(snowflake_account_url(account), database, schema, server)
+        return self.add_remote(url, name=f"Snowflake {database}.{schema}.{server}", prefix=prefix, token=token, headers=headers, include=include, read_only=read_only, forward_auth=forward_auth, timeout=timeout)
+
+    async def _refresh_remotes(self, req: Optional[Request] = None) -> None:
+        if not self._remotes:
+            return
+        from .remote import RemoteError, tool_name
+
+        caller_auth = req.headers.get("authorization") if req is not None else None
+        local = self.tools_local
+        found: dict[str, MCPTool] = {}
+        for remote in self._remotes:
+            try:
+                listed = await asyncio.wait_for(remote.list_tools(caller_auth), timeout=remote.timeout)
+            except (RemoteError, asyncio.TimeoutError) as exc:
+                log_event("mcp.remote_unavailable", level=30, server=remote.name, error=str(exc) or "timed out")
+                found.update({n: t for n, t in self._remote_tools.items() if t.remote is remote})
+                continue
+            for definition in listed:
+                upstream = definition["name"]
+                if not remote.wanted(upstream):
+                    continue
+                name = tool_name(remote, upstream)
+                read_only = remote.is_read_only(definition)
+                reason = None
+                if not read_only and not self.allow_writes:
+                    reason = "it isn't marked read-only; vouch for it with read_only=[...] or pass allow_writes=True"
+                elif name in local or name in found:
+                    reason = "another tool has that name; set prefix="
+                if reason:
+                    key = f"{remote.name}:{upstream}"
+                    if key not in self._remote_skips_logged:
+                        self._remote_skips_logged.add(key)
+                        log_event("mcp.remote_tool_skipped", level=30, server=remote.name, tool=upstream, reason=reason)
+                    continue
+                found[name] = MCPTool(
+                    name=name,
+                    method="POST",
+                    path=remote.url,
+                    route_name=f"remote:{remote.name}",
+                    title=definition.get("title"),
+                    description=str(definition.get("description") or upstream),
+                    input_schema=definition.get("inputSchema") or {"type": "object"},
+                    output_schema=definition.get("outputSchema"),
+                    path_params=(),
+                    query_params=(),
+                    body_key=None,
+                    read_only=read_only,
+                    destructive=False,
+                    remote=remote,
+                    remote_name=upstream,
+                    upstream=definition,
+                )
+        self._remote_tools = found
+
+    async def _call_remote(self, tool: MCPTool, arguments: dict[str, Any], req: Request, principal: Any) -> dict[str, Any]:
+        from .remote import RemoteError
+
+        remote = tool.remote
+        log_event("mcp.tool_call", tool=tool.name, route=tool.route_name)
+        caller_auth = req.headers.get("authorization")
+        try:
+            result = await asyncio.wait_for(remote.call_tool(tool.remote_name, arguments, caller_auth), timeout=remote.timeout)
+        except asyncio.TimeoutError:
+            self._audit(req, principal, tool, arguments, status=504, outcome="failure")
+            return _tool_error(f"The {remote.name} server took longer than {remote.timeout:g} seconds, so the call was stopped.")
+        except RemoteError as exc:
+            self._audit(req, principal, tool, arguments, status=502, outcome="failure")
+            message = str(exc)
+            return _tool_error(message[:1].upper() + message[1:] + ".")
+        failed = bool(result.get("isError"))
+        self._audit(req, principal, tool, arguments, status=200, outcome="failure" if failed else "success")
+        if len(json.dumps(result)) > self.max_result:
+            texts = [c.get("text", "") for c in result.get("content", []) if isinstance(c, dict) and c.get("type") == "text"]
+            text = "\n".join(texts)[: self.max_result]
+            return {"content": [{"type": "text", "text": text + f"\n[Cut at {self.max_result} bytes: the full reply was larger.]"}], "isError": failed}
+        return {k: v for k, v in result.items() if k in ("content", "structuredContent", "isError", "_meta")}
+
     @property
     def _hidden_prefix(self) -> str:
         return f"{self.path.rstrip('/')}/_cheema/"
 
     @property
     def tools(self) -> dict[str, MCPTool]:
-        """The tools, built from the app's routes the first time they are needed."""
+        """The tools, built from the app's routes the first time they are needed, plus the tools
+        last listed from other MCP servers (``add_remote()``)."""
+        if not self._remote_tools:
+            return self.tools_local
+        return dict(sorted({**self.tools_local, **self._remote_tools}.items()))
+
+    @property
+    def tools_local(self) -> dict[str, MCPTool]:
+        """The tools this app defines itself, without those from other MCP servers."""
         if self._tools is None:
             self._tools = self._build_tools()
         return self._tools
@@ -687,6 +907,8 @@ class MCPServer:
             return result
         if method == "ping" and not modern:
             return {}
+        if method in ("tools/list", "tools/call"):
+            await self._refresh_remotes(req)
         if method == "tools/list":
             result = {"tools": [tool.definition() for tool in self.tools.values()]}
             if modern:
@@ -847,6 +1069,8 @@ class MCPServer:
             arguments = {}
         if not isinstance(arguments, dict):
             raise _InvalidParams("arguments must be an object")
+        if tool.remote is not None:
+            return await self._call_remote(tool, arguments, req, principal)
         allowed = set(tool.path_params) | set(tool.query_params) | ({tool.body_key} if tool.body_key else set())
         if tool.arguments_as_body:
             allowed = set(tool.input_schema.get("properties", {}))
@@ -871,9 +1095,12 @@ class MCPServer:
             return _tool_error(f"The tool took longer than {self.timeout:g} seconds and was stopped.")
         outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
         self._audit(req, principal, tool, arguments, status=status, outcome=outcome)
-        if self.auth is not None and status == 401:
+        if tool.own_auth and status in (401, 403):
+            # the route checks a credential of its own (such as the actuator's token), not the MCP token
+            body = body + b"\n[The route needs its own credential; send it with forward_headers on add_mcp().]"
+        elif self.auth is not None and status == 401:
             raise _AuthChallenge(401, self.scopes, "invalid_token", "The route refused the token")
-        if self.auth is not None and status == 403 and tool.scopes:
+        if self.auth is not None and status == 403 and tool.scopes and not tool.own_auth:
             raise _AuthChallenge(403, tool.scopes, "insufficient_scope", f"The {tool.name} tool needs these scopes: {' '.join(tool.scopes)}")
         return self._result(status, resp_headers, body, truncated)
 

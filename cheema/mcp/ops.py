@@ -82,6 +82,7 @@ def ops_tools(actuator: Any, include: Iterable[str]) -> list[Any]:
                 query_params=tuple(query),
                 body_key=None,
                 read_only=True,
+                own_auth=True,
             )
         )
     return tools
