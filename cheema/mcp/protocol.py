@@ -116,6 +116,25 @@ def check_modern_headers(message: dict[str, Any], headers: dict[str, str], versi
             raise ProtocolError(HEADER_MISMATCH, f"Mcp-Name header does not match body {field}")
 
 
+def request_headers(message: dict[str, Any]) -> dict[str, str]:
+    """The ``MCP-Protocol-Version``, ``Mcp-Method`` and ``Mcp-Name`` headers that go with a
+    2026-07-28 request, worked out from its body (none for an older-style request)."""
+    version = requested_version(message)
+    if version is None:
+        return {}
+    headers = {"mcp-protocol-version": version, "mcp-method": str(message.get("method"))}
+    field = _NAMED_METHODS.get(str(message.get("method")))
+    if field is not None:
+        raw_params = message.get("params")
+        value = raw_params.get(field) if isinstance(raw_params, dict) else None
+        if isinstance(value, str):
+            if value.isascii() and value.isprintable():
+                headers["mcp-name"] = value
+            else:
+                headers["mcp-name"] = "=?base64?" + base64.b64encode(value.encode("utf-8")).decode("ascii") + "?="
+    return headers
+
+
 def negotiate_handshake_version(requested: Any) -> str:
     """The version an ``initialize`` answer names: the client's when supported, else the newest."""
     if isinstance(requested, str) and requested in HANDSHAKE_VERSIONS:
