@@ -1368,6 +1368,7 @@ class Cheema:
         instructions: Optional[str] = None,
         include: Any = (),
         include_tags: Any = (),
+        include_paths: Any = (),
         exclude: Any = (),
         allowed_origins: Any = (),
         max_result: int = 256_000,
@@ -1376,7 +1377,8 @@ class Cheema:
         """Serve chosen routes as Model Context Protocol tools at ``path``.
 
         Nothing is exposed until routes join: ``@mcp.expose()`` on a route, ``include`` (route
-        names or operation ids) or ``include_tags``; ``exclude`` keeps routes out. Only GET and
+        names or operation ids), ``include_tags`` or ``include_paths`` (patterns such as
+        ``"/reports/*"``); ``exclude`` keeps routes out. Only GET and
         HEAD routes can be tools. Each call runs as an ordinary request through the app with
         the caller's ``Authorization`` header, so the route's own auth, scopes, roles,
         validation and rate limits apply. ``name`` and ``version`` default to the app's title
@@ -1394,6 +1396,7 @@ class Cheema:
             instructions=instructions,
             include=include,
             include_tags=include_tags,
+            include_paths=include_paths,
             exclude=exclude,
             allowed_origins=allowed_origins,
             max_result=max_result,

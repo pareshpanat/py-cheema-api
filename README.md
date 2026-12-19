@@ -117,7 +117,7 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### Agent tools (MCP)
 - `app.add_mcp("/mcp")` serves chosen routes as Model Context Protocol tools for Claude and other AI agents, with no extra packages
-- Routes join with `@mcp.expose()`, `include=[...]` or `include_tags=[...]`, and `exclude=[...]` keeps routes out; nothing is exposed by default and only GET and HEAD routes can be tools
+- Routes join with `@mcp.expose()`, `include=[...]`, `include_tags=[...]` or `include_paths=["/reports/*"]`, and `exclude=[...]` keeps routes out; nothing is exposed by default and only GET and HEAD routes can be tools
 - Tool names, descriptions and input and output schemas come from the route, its docstring and the same code that builds OpenAPI
 - Each call runs through the app with the caller's `Authorization` header, so the route's auth, scopes, roles, validation, middleware and rate limits apply
 - Speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25), with Origin checks, reply size caps and call timeouts

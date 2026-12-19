@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import fnmatch
 import inspect
 import json
 import re
@@ -67,9 +68,9 @@ class MCPTool:
 class MCPServer:
     """The endpoint returned by ``app.add_mcp()``.
 
-    ``include`` names routes (by route name or operation id) and ``include_tags`` names tags
-    whose GET and HEAD routes become tools; ``exclude`` keeps routes out even when their tag
-    is included. ``@mcp.expose()`` marks single routes. Requests that carry an ``Origin``
+    ``include`` names routes (by route name or operation id), ``include_tags`` names tags and
+    ``include_paths`` gives path patterns (``"/reports/*"``) whose GET and HEAD routes become
+    tools; ``exclude`` keeps routes out even when a tag or pattern includes them. ``@mcp.expose()`` marks single routes. Requests that carry an ``Origin``
     header are refused unless the origin is in ``allowed_origins``. A tool's reply is cut at
     ``max_result`` bytes and a call is stopped after ``timeout`` seconds.
     """
@@ -84,6 +85,7 @@ class MCPServer:
         instructions: Optional[str] = None,
         include: Iterable[str] = (),
         include_tags: Iterable[str] = (),
+        include_paths: Iterable[str] = (),
         exclude: Iterable[str] = (),
         allowed_origins: Iterable[str] = (),
         max_result: int = 256_000,
@@ -102,6 +104,7 @@ class MCPServer:
         self.instructions = instructions
         self.include = tuple(include)
         self.include_tags = tuple(include_tags)
+        self.include_paths = tuple(include_paths)
         self.exclude = tuple(exclude)
         self.allowed_origins = {o.rstrip("/").lower() for o in allowed_origins}
         self.max_result = int(max_result)
@@ -150,6 +153,9 @@ class MCPServer:
             unknown = sorted(set(names) - known)
             if unknown:
                 raise ValueError(f"add_mcp({label}=...) names routes that don't exist: {', '.join(unknown)}")
+        unmatched = [pattern for pattern in self.include_paths if not any(_path_matches(r.path, pattern) for r in routes)]
+        if unmatched:
+            raise ValueError(f"add_mcp(include_paths=...) patterns match no route: {', '.join(unmatched)}")
         excluded = set(self.exclude)
         doc = self.app.openapi()
         tools: dict[str, MCPTool] = {}
@@ -159,7 +165,8 @@ class MCPServer:
             options = self._options_for(route)
             explicit = options is not None or route.name in self.include or route.operation_id in self.include
             by_tag = bool(self.include_tags) and bool(set(route.tags or ()) & set(self.include_tags))
-            if not (explicit or by_tag):
+            by_path = any(_path_matches(route.path, pattern) for pattern in self.include_paths)
+            if not (explicit or by_tag or by_path):
                 continue
             method = route.method.upper()
             if method not in _READ_METHODS:
@@ -513,6 +520,13 @@ class _MethodNotFound(Exception):
 
 class _InvalidParams(Exception):
     pass
+
+
+def _path_matches(route_path: str, pattern: str) -> bool:
+    """Match a route path against a pattern such as ``/reports/*``; ``{order_id:int}`` reads as ``{order_id}``."""
+    from ..openapi import _openapi_path
+
+    return fnmatch.fnmatchcase(_openapi_path(route_path), pattern)
 
 
 def _tool_error(message: str) -> dict[str, Any]:

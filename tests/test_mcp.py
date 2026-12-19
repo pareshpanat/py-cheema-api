@@ -108,6 +108,42 @@ def test_include_by_name_and_tag_with_exclude():
     assert tool_names(TestClient(app)) == ["by_name", "daily"]
 
 
+def test_include_by_path_pattern():
+    app, _ = make_app(include_paths=["/reports/*"], exclude=["export_all"])
+
+    @app.get("/reports/daily")
+    async def daily():
+        """Daily."""
+        return {}
+
+    @app.get("/reports/{report_id:int}")
+    async def one_report(report_id: int):
+        """One report."""
+        return {}
+
+    @app.get("/reports/export")
+    async def export_all():
+        """Export."""
+        return {}
+
+    @app.get("/orders")
+    async def orders():
+        """Orders."""
+        return []
+
+    assert tool_names(TestClient(app)) == ["daily", "one_report"]
+
+    app2, mcp2 = make_app(include_paths=["/nothing/*"])
+
+    @app2.get("/x")
+    async def x():
+        """X."""
+        return {}
+
+    with pytest.raises(ValueError, match="match no route"):
+        _ = mcp2.tools
+
+
 def test_unknown_include_or_exclude_names_fail_at_startup():
     app, _ = make_app(exclude=["nope"])
 

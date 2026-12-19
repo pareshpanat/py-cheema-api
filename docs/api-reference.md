@@ -765,7 +765,7 @@ Guide: [Databases](databases.md).
 - `cheema.actuator.mask_value(key, value, *, extra=())`, `process_metrics()`, `thread_dump()`: the helpers behind `env`, `metrics` and `threaddump`.
 
 ### Agent tools (MCP)
-- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0)`: serves chosen GET and HEAD routes as MCP tools; returns the `MCPServer`. Each call runs through the app with the caller's `Authorization` header. A name in `include` or `exclude` that matches no route stops startup. See [Agent tools (MCP)](mcp.md).
+- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0)`: serves chosen GET and HEAD routes as MCP tools; returns the `MCPServer`. `include_paths` takes shell-style patterns (`"/reports/*"`). Each call runs through the app with the caller's `Authorization` header. A name in `include` or `exclude`, or a pattern in `include_paths`, that matches no route stops startup. See [Agent tools (MCP)](mcp.md).
 - `mcp.expose(fn=None, *, name=None, title=None, description=None)`: marks a route as a tool, above or below the route decorator.
 - `mcp.tools` -> `{name: MCPTool}`; `MCPTool.definition()` is the tool as `tools/list` sends it. `cheema.mcp.protocol.SUPPORTED_VERSIONS` lists the protocol versions spoken.
 - Logged on `cheema.events`: `mcp.tool_call`, `mcp.tool_timeout`, `mcp.route_skipped`, `mcp.origin_refused`.

@@ -39,14 +39,19 @@ Nothing is exposed until you say so. A route joins in one of three ways:
 - `@mcp.expose()` on the route. It works above or below the route decorator.
 - `include=[...]`: route names or operation ids.
 - `include_tags=[...]`: every GET route with one of these tags.
+- `include_paths=[...]`: every GET route whose path matches a pattern such as `"/reports/*"`.
 
-`exclude=[...]` keeps routes out, even when their tag is included. A name in `include` or
-`exclude` that matches no route stops the app at startup, so a typo can't quietly expose
-or hide the wrong route.
+`exclude=[...]` keeps routes out, even when a tag or pattern includes them. A name in
+`include` or `exclude`, or a pattern in `include_paths`, that matches no route stops the app
+at startup, so a typo can't quietly expose or hide the wrong route.
 
 ```python
-mcp = app.add_mcp("/mcp", include_tags=["reports"], exclude=["export_everything"])
+mcp = app.add_mcp("/mcp", include_paths=["/reports/*"], exclude=["export_everything"])
 ```
+
+Patterns use shell-style wildcards on the path as OpenAPI writes it, so `/orders/{order_id}`
+matches `/orders/*`. Pick a handful of focused tools over mirroring the whole API: agents
+choose better from a short list with clear descriptions.
 
 Only GET and HEAD routes can be tools. `@mcp.expose()` on a POST, PUT, PATCH or DELETE
 route stops the app at startup; such routes inside an included tag are skipped and logged
@@ -129,7 +134,7 @@ Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list` a
 
 ## Reference
 
-- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0)`:
+- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0)`:
   adds the endpoint and returns the `MCPServer`. `name` and `version` default to the app's
   title and version; `instructions` is sent to clients as guidance for the agent.
 - `mcp.expose(fn=None, *, name=None, title=None, description=None)`: marks a route as a tool.
