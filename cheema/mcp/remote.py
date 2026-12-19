@@ -14,6 +14,11 @@ redirect, so a token is only ever sent to the address you gave.
 Each token gets its own session and its own list of tools, so when ``token`` is a function of
 the request (for tokens issued per user), one user's session or tools are never used for
 another.
+
+Tools are pinned: each tool's name, description and schemas are fingerprinted, and a tool whose
+definition changes after it was first listed (or that doesn't match ``pins=``, the fingerprints
+you approved) is refused and logged as ``mcp.remote_tool_changed``, so a server can't slip new
+instructions to the agent in a tool description.
 """
 
 from __future__ import annotations
@@ -22,14 +27,18 @@ import asyncio
 import concurrent.futures
 import fnmatch
 import hashlib
+import hmac
 import inspect
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from typing import Any, Callable, Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Union
 from urllib.parse import quote, urlsplit
+
+from ..logs import log_event
 
 CLIENT_VERSION = "2025-11-25"
 MAX_REPLY_BYTES = 10 * 1024 * 1024
@@ -107,6 +116,8 @@ class RemoteServer:
         read_only: Union[bool, Iterable[str], None] = None,
         timeout: float = 120.0,
         list_ttl: float = 300.0,
+        pin: bool = True,
+        pins: Union[None, str, "os.PathLike[str]", Mapping[str, str]] = None,
     ):
         parts = urlsplit(url)
         if parts.scheme not in ("https", "http") or not parts.netloc:
@@ -138,6 +149,21 @@ class RemoteServer:
         self.list_ttl = float(list_ttl)
         self._sessions: OrderedDict[str, _Session] = OrderedDict()
         self._next_id = 0
+        # Tool pinning: a tool's name, description and schemas are fingerprinted. With pins= only
+        # the approved fingerprints are offered; otherwise the first one seen in this process is
+        # kept, and a tool whose definition changes later is refused until approved().
+        self.pin = bool(pin) or pins is not None
+        self._pins_path: Optional[str] = None
+        self._approved: Optional[dict[str, str]] = None
+        if pins is not None:
+            if isinstance(pins, Mapping):
+                self._approved = {str(k): str(v) for k, v in pins.items()}
+            else:
+                self._pins_path = os.fspath(pins)
+                self._approved = _read_pins(self._pins_path)
+        self._first_seen: dict[str, str] = {}
+        self._latest: dict[str, str] = {}
+        self._refusals_logged: set[str] = set()
 
     def __repr__(self) -> str:
         return f"RemoteServer(name={self.name!r}, url={self.url!r})"
@@ -147,6 +173,58 @@ class RemoteServer:
         if any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in self.exclude):
             return False
         return any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in self.include)
+
+    # -- pinning -----------------------------------------------------------------------------
+    def check_pin(self, definition: dict[str, Any]) -> Optional[str]:
+        """Why a tool's definition isn't trusted (and isn't offered), or ``None`` when it is."""
+        name = str(definition.get("name"))
+        digest = fingerprint(definition)
+        self._latest[name] = digest
+        if not self.pin:
+            return None
+        if self._approved is not None:
+            expected = self._approved.get(name)
+            if expected is None:
+                reason = "it isn't in the approved pins; approve it with approve() after checking it"
+            elif not hmac.compare_digest(expected, digest):
+                reason = "its name, description or schema changed since it was approved"
+            else:
+                return None
+        else:
+            first = self._first_seen.setdefault(name, digest)
+            if hmac.compare_digest(first, digest):
+                return None
+            reason = "its name, description or schema changed since it was first listed"
+        key = f"{name}:{digest}"
+        if key not in self._refusals_logged:
+            self._refusals_logged.add(key)
+            log_event("mcp.remote_tool_changed", level=40, server=self.name, tool=name, reason=reason, fingerprint=digest)
+        return reason
+
+    def pins(self) -> dict[str, str]:
+        """The fingerprint of each tool as last listed, to review and save as approved pins."""
+        return dict(sorted(self._latest.items()))
+
+    def approve(self, *names: str) -> dict[str, str]:
+        """Trust the tools' current definitions (all listed tools when no names are given).
+
+        With ``pins=`` a file, the file is written too. Returns the approved pins.
+        """
+        chosen = names or tuple(self._latest)
+        unknown = [n for n in chosen if n not in self._latest]
+        if unknown:
+            raise KeyError(f"no listed tool named {', '.join(unknown)}; list the tools first")
+        if self._approved is None and self._pins_path is None:
+            for n in chosen:
+                self._first_seen[n] = self._latest[n]
+            return dict(self._first_seen)
+        approved = dict(self._approved or {})
+        for n in chosen:
+            approved[n] = self._latest[n]
+        self._approved = approved
+        if self._pins_path is not None:
+            _write_pins(self._pins_path, approved)
+        return dict(approved)
 
     def is_read_only(self, definition: dict[str, Any]) -> bool:
         """Read-only when the app vouches for it (``read_only=``) or the server marks it so."""
@@ -311,6 +389,32 @@ class RemoteServer:
 
     async def call_tool(self, name: str, arguments: dict[str, Any], token: Optional[str] = None) -> dict[str, Any]:
         return await self.request("tools/call", {"name": name, "arguments": arguments}, token)
+
+
+def fingerprint(definition: dict[str, Any]) -> str:
+    """A SHA-256 of the parts of a tool definition an agent reads: name, title, description, schemas, annotations."""
+    keys = ("name", "title", "description", "inputSchema", "outputSchema", "annotations")
+    canonical = json.dumps({k: definition.get(k) for k in keys}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _read_pins(path: str) -> dict[str, str]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        raise ValueError(f"{path} must hold a JSON object of tool name to fingerprint")
+    return dict(data)
+
+
+def _write_pins(path: str, pins: dict[str, str]) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(dict(sorted(pins.items())), fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
 
 
 def _parse_json(raw: bytes) -> Optional[dict[str, Any]]:

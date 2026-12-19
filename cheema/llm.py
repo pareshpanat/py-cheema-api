@@ -24,7 +24,7 @@ import ipaddress
 import re
 import secrets
 import shlex
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
 __all__ = [
@@ -36,6 +36,7 @@ __all__ = [
     "check_url",
     "safe_html",
     "redact_secrets",
+    "redact_value",
 ]
 
 UNTRUSTED_NOTICE = (
@@ -284,11 +285,27 @@ _SECRET_PATTERNS = [
 ]
 
 
+_CARD = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
+
+
+def _luhn_ok(digits: str) -> bool:
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
 def redact_secrets(text: str, *, replacement: str = "[redacted]") -> str:
-    """Hide private keys, cloud and API keys, tokens and ``password=...`` values in ``text``.
+    """Hide private keys, cloud and API keys, tokens, ``password=...`` values and card numbers in ``text``.
 
     Use it on a model's reply before showing or logging it, and on text before sending it to
-    a model. It knows common formats only, so it narrows a leak; it can't rule one out.
+    a model. Card numbers are 13 to 19 digits (spaces or dashes allowed) that pass the Luhn
+    check. It knows common formats only, so it narrows a leak; it can't rule one out.
     """
     out = str(text)
     for pattern in _SECRET_PATTERNS:
@@ -296,4 +313,20 @@ def redact_secrets(text: str, *, replacement: str = "[redacted]") -> str:
             out = pattern.sub(lambda m: m.group(1) + (" " if m.group(1).lower() == "bearer" else "") + replacement, out)  # keep the label
         else:
             out = pattern.sub(replacement, out)
-    return out
+
+    def card(m: re.Match) -> str:
+        digits = re.sub(r"[ -]", "", m.group(0))
+        return replacement if 13 <= len(digits) <= 19 and _luhn_ok(digits) else m.group(0)
+
+    return _CARD.sub(card, out)
+
+
+def redact_value(value: Any, *, replacement: str = "[redacted]") -> Any:
+    """``redact_secrets`` applied to every string inside ``value`` (dicts, lists and tuples included)."""
+    if isinstance(value, str):
+        return redact_secrets(value, replacement=replacement)
+    if isinstance(value, dict):
+        return {k: redact_value(v, replacement=replacement) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(redact_value(v, replacement=replacement) for v in value)
+    return value

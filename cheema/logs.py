@@ -31,9 +31,11 @@ __all__ = [
     "JSONFormatter",
     "LogContextFilter",
     "LoggingMiddleware",
+    "RedactingFilter",
     "TraceContext",
     "configure_logging",
     "get_trace_context",
+    "install_log_redaction",
     "log_event",
     "parse_traceparent",
 ]
@@ -591,6 +593,60 @@ def log_event(name: str, *, level: int = logging.INFO, message: Optional[str] = 
     for key, value in fields.items():
         extra[key if key not in _RESERVED else f"{key}_"] = value
     events_logger.log(level, message or name, extra=extra)
+
+
+# --- Redaction ----------------------------------------------------------------------------
+
+
+class RedactingFilter(logging.Filter):
+    """A logging filter that hides tokens, keys, passwords and card numbers in each record.
+
+    It rewrites the message, any exception text and string fields added with ``extra=`` or
+    ``log_event()``, using ``cheema.llm.redact_secrets``. Put it on a handler so it sees records
+    from every logger: ``handler.addFilter(RedactingFilter())``, or call
+    ``install_log_redaction()``. ``Cheema(redact_secrets=True)`` does that for you.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        from .llm import redact_secrets, redact_value
+
+        try:
+            message = record.getMessage()
+        except Exception:  # a broken format string: leave it for the handler to report
+            return True
+        cleaned = redact_secrets(message)
+        if cleaned != message:
+            record.msg = cleaned
+            record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_secrets(record.stack_info)
+        for key, value in list(record.__dict__.items()):
+            if key not in _RESERVED and isinstance(value, (str, dict, list, tuple)):
+                setattr(record, key, redact_value(value))
+        return True
+
+
+def install_log_redaction(*logger_names: str) -> int:
+    """Add a ``RedactingFilter`` to every handler of the root logger and the named loggers.
+
+    The ``cheema``, ``uvicorn``, ``uvicorn.access`` and ``uvicorn.error`` loggers are always
+    included. Handlers that have one already are skipped. Returns how many handlers got one.
+    """
+    names = ["", "cheema", "cheema.events", "cheema.error", "cheema.access", "uvicorn", "uvicorn.access", "uvicorn.error", *logger_names]
+    added = 0
+    for name in dict.fromkeys(names):
+        for handler in logging.getLogger(name).handlers:
+            if isinstance(handler, logging.NullHandler):
+                continue
+            if any(isinstance(f, RedactingFilter) for f in handler.filters):
+                continue
+            handler.addFilter(RedactingFilter())
+            added += 1
+    return added
 
 
 # --- Middleware ---------------------------------------------------------------------------

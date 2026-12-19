@@ -68,3 +68,13 @@ app.audit.query(action="order.*", actor="ana", outcome="denied", since="2026-12-
 Results come newest first from the first searchable store. With the actuator, the same search is
 `GET /actuator/auditevents?action=order.*&outcome=denied&limit=50`, and the admin dashboard has
 an Audit tab. That endpoint needs the actuator's `auth` and can't be made public.
+
+## Tamper-evident log
+
+`AuditLog(chain=True)` (or `app.use_audit(chain=True)`) chains each event to the one before it:
+`details["_chain"]` holds its `seq`, the previous event's hash and its own hash. `app.audit.verify()`
+checks the newest events of the first searchable sink and returns the problems it finds (an edited,
+removed or reordered event); `cheema.audit.verify_audit_chain(events, key=...)` checks events you
+read back yourself, such as lines from a `JSONLinesAuditSink` file. Pass `chain_key=` (a secret from
+the environment) to use HMAC-SHA256, so someone who can edit the store can't recompute the chain.
+See [Production mode and security helpers](production.md).
