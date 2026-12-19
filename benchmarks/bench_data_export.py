@@ -16,7 +16,6 @@ import json
 import statistics
 import subprocess
 import sys
-import time
 
 CHILD = r"""
 import asyncio, json, resource, sys, time
