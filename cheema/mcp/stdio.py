@@ -127,6 +127,8 @@ async def serve_stdio(app: Any, server: Any, *, token: Optional[str] = None, std
     app._run_after_startup = False
     if getattr(app, "banner", None) is None:
         app.banner = False
+    # A local agent's own process: no HTTP listener, so production mode's HTTP checks don't apply.
+    app._security_checked = True
     await app._run_startup()
     print(f"cheema: MCP endpoint {server.path} on stdio ({len(server.tools)} tools)", file=sys.stderr, flush=True)
     loop = asyncio.get_running_loop()

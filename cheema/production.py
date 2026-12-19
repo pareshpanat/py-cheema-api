@@ -1,0 +1,489 @@
+"""Production mode: safe defaults and a startup check that refuses unsafe settings.
+
+An app is in production when ``Cheema(production=True)`` is set, or, when that is left as
+``None``, when ``CHEEMA_ENV`` is ``production`` or ``prod``, or an active config profile is
+``prod`` or ``production``. In production the app:
+
+- refuses to start while a route has no auth check and isn't marked ``@public``;
+- refuses to start with a weak or well-known secret, CORS open to every origin, API docs
+  without ``docs_auth``, an MCP endpoint without ``auth``, or the reloading dev server, and
+  says what to change;
+- adds ``SecurityHeadersMiddleware`` and, when allowed hosts are known, ``TrustedHostMiddleware``.
+
+``SecurityPolicy`` turns each part off or down. See ``docs/production.md``.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Iterator, Optional, Union
+
+from .logs import log_event
+
+__all__ = [
+    "SecurityPolicy",
+    "SecurityFinding",
+    "InsecureSettingsError",
+    "public",
+    "auth_check",
+    "is_production",
+    "secret_problem",
+    "rate_limit_key",
+]
+
+ENV_VAR = "CHEEMA_ENV"
+CHECK_ENV_VAR = "CHEEMA_SECURITY_CHECK"
+HOSTS_ENV_VAR = "CHEEMA_ALLOWED_HOSTS"
+_PRODUCTION_NAMES = {"production", "prod"}
+MIN_SECRET_LENGTH = 32
+_WELL_KNOWN_SECRETS = {
+    "secret", "secret-key", "secret_key", "secretkey", "mysecret", "my-secret", "supersecret", "super-secret",
+    "changeme", "change-me", "change_me", "changeit", "password", "passw0rd", "default", "dev", "development",
+    "test", "testing", "insecure", "example", "keyboard cat", "your-secret-key", "your_secret_key",
+    "please-change-me", "replace-me", "s3cr3t", "jwt-secret", "jwt_secret", "session-secret", "cheema",
+}
+_PUBLIC_ATTR = "__cheema_public__"
+_AUTH_ATTR = "__cheema_auth__"
+_GATE_ATTR = "__cheema_gate__"
+_SECRET_ATTR = "__cheema_secret_problem__"
+
+
+def public(fn: Any) -> Any:
+    """Mark a route handler as open to everyone, so production mode lets it run without auth.
+
+    Put it above or below the route decorator: ``@app.get("/health")`` then ``@public``.
+    """
+    setattr(fn, _PUBLIC_ATTR, True)
+    return fn
+
+
+def auth_check(obj: Any) -> Any:
+    """Mark your own auth dependency (or an auth middleware) so production mode counts it.
+
+    The ``jwt_auth``, ``api_key_auth``, ``oauth2_*``, ``require_roles`` and ``require_scopes``
+    dependencies are known already. A middleware class or instance marked this way counts as
+    an auth check for every route.
+    """
+    setattr(obj, _AUTH_ATTR, True)
+    return obj
+
+
+def _mark_gate(fn: Any, gate: str) -> Any:
+    """Framework routes that check access themselves (actuator, MCP, readiness) or are meant to be open."""
+    setattr(fn, _GATE_ATTR, gate)
+    return fn
+
+
+def secret_problem(secret: Union[str, bytes, None]) -> Optional[str]:
+    """Why ``secret`` is too weak to sign sessions or tokens in production, or ``None``."""
+    if secret is None:
+        return None
+    text = secret.decode("utf-8", "replace") if isinstance(secret, bytes) else str(secret)
+    if text.strip().lower() in _WELL_KNOWN_SECRETS:
+        return "is a well-known default value"
+    if len(text) < MIN_SECRET_LENGTH:
+        return f"is {len(text)} characters long (use at least {MIN_SECRET_LENGTH})"
+    if len(set(text)) < 8:
+        return "repeats too few different characters"
+    return None
+
+
+def _note_secret(obj: Any, secret: Union[str, bytes, None], label: str) -> None:
+    problem = secret_problem(secret)
+    try:
+        setattr(obj, _SECRET_ATTR, f"{label} {problem}" if problem else None)
+    except (AttributeError, TypeError):  # pragma: no cover - objects without __dict__
+        pass
+
+
+def is_production(app: Any = None, *, environ: Optional[dict[str, str]] = None) -> bool:
+    """Whether ``app`` (or the process, when ``app`` is ``None``) runs in production mode."""
+    explicit = getattr(app, "_production", None) if app is not None else None
+    if explicit is not None:
+        return bool(explicit)
+    env = os.environ if environ is None else environ
+    raw = env.get(ENV_VAR, "").strip().lower()
+    if raw:
+        return raw in _PRODUCTION_NAMES
+    profiles: Iterable[str] = ()
+    config = getattr(app, "_config", None) if app is not None else None
+    if config is not None and getattr(config, "profiles", None):
+        profiles = config.profiles
+    else:
+        from .appconfig import active_profiles
+
+        profiles = active_profiles(environ=env)
+    return any(str(p).strip().lower() in _PRODUCTION_NAMES for p in profiles)
+
+
+@dataclass
+class SecurityPolicy:
+    """What production mode adds and checks. Every part is on by default.
+
+    ``deny_by_default``: a route needs an auth check or ``@public``. ``public_paths``: path
+    patterns (``"/health"``, ``"/public/*"``) that count as public without the decorator.
+    ``headers``: add ``SecurityHeadersMiddleware`` (``True``, ``False`` or the middleware's
+    keyword arguments as a dict). ``allowed_hosts``: add ``TrustedHostMiddleware`` for these
+    hosts (default: the comma-separated ``CHEEMA_ALLOWED_HOSTS``). ``public_docs``: allow
+    ``/docs``, ``/redoc`` and ``/openapi.json`` without ``docs_auth``. ``startup_check``:
+    ``"refuse"`` (default) stops the app on an unsafe setting, ``"warn"`` only logs it, ``"off"``
+    skips the check; ``CHEEMA_SECURITY_CHECK`` overrides it. ``ignore``: finding codes to skip.
+    """
+
+    deny_by_default: bool = True
+    public_paths: Iterable[str] = ()
+    headers: Union[bool, dict[str, Any]] = True
+    allowed_hosts: Optional[Iterable[str]] = None
+    public_docs: bool = False
+    startup_check: str = "refuse"
+    ignore: Iterable[str] = ()
+
+    def __post_init__(self) -> None:
+        if self.startup_check not in ("refuse", "warn", "off"):
+            raise ValueError("startup_check must be 'refuse', 'warn' or 'off'")
+        self.public_paths = tuple(self.public_paths)
+        self.ignore = tuple(self.ignore)
+        if self.allowed_hosts is not None:
+            self.allowed_hosts = tuple(self.allowed_hosts)
+
+
+@dataclass(frozen=True)
+class SecurityFinding:
+    """One result of the security check. ``level`` is ``"error"`` (refuses to start) or ``"warning"``."""
+
+    code: str
+    level: str
+    message: str
+    fix: str
+    items: tuple[str, ...] = field(default_factory=tuple)
+
+    def __str__(self) -> str:
+        text = f"[{self.code}] {self.message}"
+        if self.items:
+            shown = list(self.items[:20])
+            more = len(self.items) - len(shown)
+            text += "\n      " + "\n      ".join(shown) + (f"\n      ... and {more} more" if more > 0 else "")
+        return text + f"\n    Fix: {self.fix}"
+
+
+class InsecureSettingsError(RuntimeError):
+    """Production mode found settings that aren't safe to serve with. ``findings`` lists them."""
+
+    def __init__(self, findings: list[SecurityFinding]):
+        self.findings = list(findings)
+        lines = "\n  ".join(str(f) for f in self.findings)
+        super().__init__(
+            f"refusing to start in production: {len(self.findings)} unsafe setting(s)\n  {lines}\n"
+            f"(Production mode is on because of Cheema(production=True), {ENV_VAR} or a 'prod' profile. "
+            f"To start anyway while you fix these, set {CHECK_ENV_VAR}=warn.)"
+        )
+
+
+# -- finding the auth on a route ----------------------------------------------------------------
+def _walk_calls(call: Any, seen: set[int]) -> Iterator[Any]:
+    from .deps import iter_dependency_markers
+
+    if call is None or id(call) in seen:
+        return
+    seen.add(id(call))
+    yield call
+    for _p, marker in iter_dependency_markers(call):
+        yield from _walk_calls(marker.call, seen)
+
+
+def _route_calls(route: Any) -> Iterator[Any]:
+    seen: set[int] = set()
+    for spec in route.param_specs or ():
+        if getattr(spec, "kind", None) == "dep" and spec.dep is not None:
+            yield from _walk_calls(spec.dep.call, seen)
+
+
+def _is_auth_call(call: Any) -> bool:
+    return any(getattr(call, a, None) for a in ("__cheema_security_requirement__", "__cheema_authz__", _AUTH_ATTR, _GATE_ATTR))
+
+
+def _path_matches(pattern: str, path: str) -> bool:
+    if pattern.endswith("*"):
+        return path.startswith(pattern[:-1])
+    return path == pattern or path.rstrip("/") == pattern.rstrip("/")
+
+
+def _route_is_covered(app: Any, route: Any, policy: SecurityPolicy) -> bool:
+    handler = route.handler
+    if getattr(handler, _PUBLIC_ATTR, False) or getattr(handler, _GATE_ATTR, None):
+        return True
+    if route.internal:
+        return True  # docs routes: checked on their own below
+    if route.security:
+        return True
+    if any(_path_matches(p, route.path) for p in policy.public_paths):
+        return True
+    return any(_is_auth_call(c) for c in _route_calls(route))
+
+
+def _middlewares(app: Any) -> list[Any]:
+    stack = app.middleware
+    return [*getattr(stack, "_asgi_mws", []), *getattr(stack, "_http_mws", [])]
+
+
+def _has_middleware(app: Any, cls: type) -> bool:
+    return any(isinstance(m, cls) for m in _middlewares(app))
+
+
+def _any_origin_regex(pattern: Any) -> bool:
+    if pattern is None:
+        return False
+    for probe in ("https://attacker.example", "http://evil.test", "null"):
+        if pattern.fullmatch(probe):
+            return True
+    return False
+
+
+# -- the check ----------------------------------------------------------------------------------
+def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list[SecurityFinding]:
+    """Every unsafe setting production mode would report for ``app``, errors first."""
+    from .middleware import (
+        CORSMiddleware,
+        RateLimitMiddleware,
+        SessionMiddleware,
+        TrustedHostMiddleware,
+    )
+
+    policy = policy or getattr(app, "_security_policy", None) or SecurityPolicy()
+    found: list[SecurityFinding] = []
+
+    def add(code: str, level: str, message: str, fix: str, items: Iterable[str] = ()) -> None:
+        if code not in policy.ignore:
+            found.append(SecurityFinding(code, level, message, fix, tuple(items)))
+
+    middlewares = _middlewares(app)
+    auth_middleware = any(getattr(m, _AUTH_ATTR, False) or getattr(type(m), _AUTH_ATTR, False) for m in middlewares)
+    gated_by_parent = bool(getattr(app, "_gated_by_parent", False))
+
+    # 1. Routes without an auth check.
+    if policy.deny_by_default and not auth_middleware and not gated_by_parent:
+        open_routes = [
+            f"{'WEBSOCKET' if r.method == 'WS' else r.method} {r.path}  ({getattr(r.handler, '__qualname__', r.name)})"
+            for r in app._routes
+            if not _route_is_covered(app, r, policy)
+        ]
+        if open_routes:
+            add(
+                "route_without_auth",
+                "error",
+                f"{len(open_routes)} route(s) have no auth check and aren't marked public",
+                "add an auth dependency (jwt_auth, api_key_auth, require_roles, or your own marked with @auth_check), "
+                "or mark routes that are meant to be open with @public or SecurityPolicy(public_paths=[...])",
+                open_routes,
+            )
+
+    # 2. Weak secrets: sessions, JWT signing keys, and any marked dependency on a route or gate.
+    weak: list[str] = []
+    for m in middlewares:
+        problem = getattr(m, _SECRET_ATTR, None)
+        if problem:
+            weak.append(problem)
+    seen_calls: set[int] = set()
+    gates = [getattr(app, "_docs_auth", None), *[getattr(s, "auth", None) for s in getattr(app, "_mcp_servers", [])], *getattr(app, "_mount_auth", {}).values()]
+    calls: list[Any] = [c for r in app._routes for c in _route_calls(r)]
+    for gate in gates:
+        if gate is not None:
+            calls.extend(_walk_calls(gate, set()))
+    for call in calls:
+        if id(call) in seen_calls:
+            continue
+        seen_calls.add(id(call))
+        problem = getattr(call, _SECRET_ATTR, None)
+        if problem:
+            weak.append(problem)
+    if weak:
+        add(
+            "weak_secret",
+            "error",
+            "a secret used to sign sessions or tokens is weak or a known default",
+            f"load a random secret of at least {MIN_SECRET_LENGTH} characters from the environment, "
+            "for example python -c \"import secrets; print(secrets.token_urlsafe(48))\"",
+            sorted(set(weak)),
+        )
+
+    # 3. CORS open to everyone.
+    for m in middlewares:
+        if isinstance(m, CORSMiddleware) and ("*" in m.allow_origins or _any_origin_regex(m.allow_origin_regex)):
+            add(
+                "cors_any_origin",
+                "error",
+                "CORSMiddleware lets every website call the API from a browser",
+                "list the sites that may call it: CORSMiddleware(allow_origins=[\"https://app.example.com\"])",
+            )
+            break
+
+    # 4. API docs without docs_auth.
+    # A parent's mount(..., auth=) gate covers the docs and the MCP endpoint of a mounted app too.
+    if not policy.public_docs and getattr(app, "_docs_auth", None) is None and not gated_by_parent:
+        exposed = [u for u in (app._openapi_url, app._docs_url, app._redoc_url) if u]
+        if exposed:
+            add(
+                "docs_public",
+                "error",
+                "the API docs and schema are open to everyone",
+                "pass Cheema(docs_auth=...) to protect them, turn them off with docs_url=None, redoc_url=None, "
+                "openapi_url=None, or allow them with SecurityPolicy(public_docs=True)",
+                exposed,
+            )
+
+    # 5. MCP endpoints without auth, or with a fixed test token.
+    for server in getattr(app, "_mcp_servers", []):
+        auth = getattr(server, "auth", None)
+        if auth is None and not gated_by_parent:
+            add(
+                "mcp_without_auth",
+                "error",
+                f"the MCP endpoint at {server.path} needs no token, so any agent can list and call its tools",
+                "pass app.add_mcp(..., auth=jwt_auth(...), resource_url=...)",
+            )
+        elif getattr(auth, "__cheema_mcp_fixed_token__", False):
+            add(
+                "mcp_fixed_token",
+                "error",
+                f"the MCP endpoint at {server.path} uses fixed_token_auth, which is meant for tests",
+                "use jwt_auth(...) or an OAuth provider for the MCP endpoint",
+            )
+
+    # 6. Debug and the reloading dev server.
+    debug_reasons = []
+    if os.environ.get("CHEEMA_DEBUG", "").strip().lower() in ("1", "true", "yes", "on"):
+        debug_reasons.append("CHEEMA_DEBUG is on")
+    if os.environ.get("CHEEMA_DEV_SERVER") == "1":
+        debug_reasons.append("the app runs under `cheema dev` (reloading development server)")
+    if debug_reasons:
+        add("debug_mode", "error", "debug or development settings are on", "serve with `cheema run` and unset CHEEMA_DEBUG", debug_reasons)
+
+    # Warnings: worth fixing, not reasons to refuse.
+    for m in middlewares:
+        if isinstance(m, SessionMiddleware) and not m.https_only:
+            add("session_cookie_not_secure", "warning", "the session cookie is sent over plain HTTP too", "pass SessionMiddleware(..., https_only=True)")
+            break
+    hosts = _allowed_hosts(policy)
+    if not hosts and not _has_middleware(app, TrustedHostMiddleware):
+        add(
+            "no_allowed_hosts",
+            "warning",
+            "requests for any Host header are served",
+            f"set {HOSTS_ENV_VAR}=api.example.com or SecurityPolicy(allowed_hosts=[...])",
+        )
+    if not _has_middleware(app, RateLimitMiddleware):
+        add(
+            "no_rate_limit",
+            "warning",
+            "there is no rate limit, so one client can send unlimited requests",
+            "add RateLimitMiddleware(max_requests=..., key_func=rate_limit_key) behind ProxyHeadersMiddleware",
+        )
+    logger = logging.getLogger("cheema")
+    if logger.getEffectiveLevel() <= logging.DEBUG:
+        add("debug_logging", "warning", "debug logging is on and can write request data to the logs", "set log_level='INFO' or higher")
+    for actuator in getattr(app, "_actuators", []):
+        if getattr(actuator, "show_details", None) == "always":
+            add("actuator_details_public", "warning", "actuator health details are shown to everyone", "use add_actuator(show_details='when_authorized')")
+            break
+    open_mounts = [p for p, _child in getattr(app, "_subapps", []) if ("path", p) not in getattr(app, "_mount_auth", {})]
+    if open_mounts and policy.deny_by_default and not auth_middleware and not gated_by_parent:
+        add(
+            "mount_without_auth",
+            "warning",
+            "mounted apps have no auth= gate, so they must check access themselves",
+            "pass app.mount(prefix, child, auth=...) unless the mounted app has its own auth",
+            open_mounts,
+        )
+
+    return sorted(found, key=lambda f: 0 if f.level == "error" else 1)
+
+
+def _allowed_hosts(policy: SecurityPolicy) -> list[str]:
+    if policy.allowed_hosts is not None:
+        return [str(h) for h in policy.allowed_hosts if str(h).strip()]
+    raw = os.environ.get(HOSTS_ENV_VAR, "")
+    return [h.strip() for h in raw.split(",") if h.strip()]
+
+
+def _check_mode(policy: SecurityPolicy) -> str:
+    override = os.environ.get(CHECK_ENV_VAR, "").strip().lower()
+    if override in ("refuse", "warn", "off"):
+        return override
+    return policy.startup_check
+
+
+def apply_production_defaults(app: Any) -> list[SecurityFinding]:
+    """Run the startup check and add the default protections. Raises ``InsecureSettingsError``."""
+    from .middleware import (
+        ProxyHeadersMiddleware,
+        SecurityHeadersMiddleware,
+        TrustedHostMiddleware,
+    )
+
+    policy: SecurityPolicy = getattr(app, "_security_policy", None) or SecurityPolicy()
+    mode = _check_mode(policy)
+    findings = security_findings(app, policy) if mode != "off" else []
+    errors = [f for f in findings if f.level == "error"]
+    for f in findings:
+        log_event(
+            "security.startup_check",
+            level=40 if f.level == "error" else 30,
+            code=f.code,
+            finding=f.level,
+            message=f.message,
+            fix=f.fix,
+            items=list(f.items[:20]),
+        )
+    if errors and mode == "refuse":
+        raise InsecureSettingsError(errors)
+
+    # Protections go just inside any ProxyHeadersMiddleware, so they see the real scheme and host.
+    stack = app.middleware._asgi_mws
+    position = 0
+    for i, m in enumerate(stack):
+        if isinstance(m, ProxyHeadersMiddleware):
+            position = i + 1
+    added: list[Any] = []
+    hosts = _allowed_hosts(policy)
+    if hosts and not _has_middleware(app, TrustedHostMiddleware):
+        added.append(TrustedHostMiddleware(hosts))
+    if policy.headers and not _has_middleware(app, SecurityHeadersMiddleware):
+        options = policy.headers if isinstance(policy.headers, dict) else {}
+        added.append(SecurityHeadersMiddleware(**options))
+    for m in reversed(added):
+        stack.insert(position, m)
+    if added:
+        app._rebuild_execution_chains()
+    log_event(
+        "security.production_mode",
+        level=20,
+        message="production mode is on",
+        added=[type(m).__name__ for m in added],
+        errors=len(errors),
+        warnings=len(findings) - len(errors),
+    )
+    return findings
+
+
+_RATE_TOKEN = re.compile(r"^(?:bearer|basic)\s+", re.I)
+
+
+def rate_limit_key(scope: dict) -> str:
+    """A ``RateLimitMiddleware`` key: the caller's token when there is one, else their address.
+
+    Each signed-in caller gets their own bucket (a hash of the ``Authorization`` header, so the
+    token isn't kept in memory), and anonymous callers are counted per IP address.
+    """
+    import hashlib
+
+    for k, v in scope.get("headers") or []:
+        if k.lower() == b"authorization" and v:
+            digest = hashlib.sha256(_RATE_TOKEN.sub("", v.decode("latin1")).encode("latin1")).hexdigest()[:32]
+            return f"user:{digest}"
+    client = scope.get("client")
+    ip = client[0] if isinstance(client, (tuple, list)) and client else "unknown"
+    return f"ip:{ip}"
+

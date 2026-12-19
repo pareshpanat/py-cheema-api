@@ -263,7 +263,8 @@ def test_env_masks_secrets(monkeypatch):
     monkeypatch.setenv("SHOP_REGION", "eu-west-1")
     monkeypatch.setenv("SHOP_INTERNAL_HOST", "10.0.0.5")
     monkeypatch.setenv("CHEEMA_PROFILE", "prod, eu")
-    app = Cheema()
+    # A prod profile turns production mode on, which refuses public API docs.
+    app = Cheema(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_actuator(include=["env"], auth=admin_only, env_mask=["internal"])
     with TestClient(app) as c:
         body = c.get("/actuator/env", headers=ADMIN).json()

@@ -4,6 +4,7 @@
     cheema run main:app --workers 4
     cheema openapi main:app > openapi.json
     cheema worker main:app         # run the app's job queues apart from the API
+    cheema security main:app       # what production mode would refuse, before you deploy
     cheema --version
 
 Reload is stdlib-only: a supervisor process polls file modification times and restarts
@@ -201,6 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--path", default=None, help="the MCP endpoint's path when the app has more than one (default: its only one)")
     mc.add_argument("--check", action="store_true", help="list what the endpoint offers and warn about likely problems, then exit (exit code 1 on errors)")
     mc.add_argument("--token-env", default=None, metavar="VAR", help="environment variable holding a bearer token to send with each message, for endpoints with auth=")
+    sc = sub.add_parser("security", help="check the app's settings as production mode would, then exit", description="check the app's settings as production mode would (routes without auth, weak secrets, open CORS, public docs, MCP without auth) and print what to fix; exit code 1 when production mode would refuse to start")
+    sc.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
+    sc.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
+    sc.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
+    sc.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -222,6 +228,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
         p.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
         p.add_argument("--banner", action=argparse.BooleanOptionalAction, default=None, help="print the startup banner (default: on, unless CHEEMA_BANNER is set or JSON logs are on)")
+        if name == "run":
+            p.add_argument("--production", action="store_true", help="turn production mode on (sets CHEEMA_ENV=production): safe defaults and a startup check that refuses unsafe settings")
     return parser
 
 
@@ -310,6 +318,8 @@ def run_worker(args: argparse.Namespace, app_ref: str) -> int:
 
 
 async def _worker_main(app, queues: dict, names: list[str], *, burst: bool, running: "list[str] | None" = None) -> int:
+    # No HTTP is served here, so production mode's HTTP checks don't apply.
+    app._security_checked = True
     await app._run_startup()
     try:
         if burst:
@@ -421,6 +431,27 @@ def run_mcp(args: argparse.Namespace, app_ref: str) -> int:
         sys.stdout = real_stdout
 
 
+def run_security(args: argparse.Namespace, app_ref: str) -> int:
+    try:
+        app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    except (ImportError, AttributeError) as exc:
+        print(f"cheema: could not load {app_ref}: {exc}", file=sys.stderr)
+        return 1
+    report = getattr(app, "security_report", None)
+    if not callable(report):
+        print(f"cheema: {app_ref} is not a Cheema app", file=sys.stderr)
+        return 1
+    findings = report()
+    errors = [f for f in findings if f.level == "error"]
+    for f in findings:
+        print(f"{f.level}: {f}")
+    if not findings:
+        print("no problems found")
+    mode = "on" if app.production else "off"
+    print(f"{len(errors)} error(s), {len(findings) - len(errors)} warning(s); production mode is {mode} for this environment")
+    return 1 if errors else 0
+
+
 def run_migrate(args: argparse.Namespace, app_ref: str) -> int:
     from .migrations import MigrationError, Migrations
 
@@ -474,6 +505,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_migrate(args, app_ref)
     if args.command == "mcp":
         return run_mcp(args, app_ref)
+    if args.command == "security":
+        return run_security(args, app_ref)
+    if args.command == "dev":
+        # Production mode refuses to start under the reloading development server.
+        os.environ["CHEEMA_DEV_SERVER"] = "1"
+    elif getattr(args, "production", False):
+        os.environ["CHEEMA_ENV"] = "production"
     if args.banner is not None:
         os.environ["CHEEMA_BANNER"] = "1" if args.banner else "0"
     else:

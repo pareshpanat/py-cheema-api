@@ -672,8 +672,11 @@ class Actuator:
             self._target = self.app
         else:
             from .app import Cheema
+            from .production import SecurityPolicy
 
-            self._target = Cheema(title=f"{self.app._title} actuator", version=self.app._version, openapi_url=None, docs_url=None, redoc_url=None)
+            # The main app already warns about these for the whole deployment.
+            quiet = SecurityPolicy(ignore=("no_allowed_hosts", "no_rate_limit", "debug_logging", "session_cookie_not_secure"))
+            self._target = Cheema(title=f"{self.app._title} actuator", version=self.app._version, openapi_url=None, docs_url=None, redoc_url=None, production=self.app._production, security=quiet)
             self.app.on_event("startup")(self.start_server)
             self.app.on_event("shutdown")(self.stop_server)
         self._register()
@@ -692,6 +695,10 @@ class Actuator:
 
         handler.__name__ = handler.__qualname__ = f"{self.name}_{route_name}".replace(".", "_").replace("-", "_")
         path = (self.path + sub) or "/"
+        # Each actuator handler checks access itself (see _gate), so production mode counts it as covered.
+        from .production import _mark_gate
+
+        _mark_gate(handler, "actuator")
         getattr(self._target, method)(path, name=f"{self.name}.{route_name}", include_in_schema=False, tags=["actuator"])(handler)
 
     def _register(self) -> None:

@@ -154,6 +154,8 @@ async def _run(app: Any, cmd: CLICommand, kwargs: dict[str, Any]) -> Any:
     app._run_after_startup = False
     if getattr(app, "banner", None) is None:
         app.banner = False
+    # No HTTP is served here, so production mode's HTTP checks don't apply.
+    app._security_checked = True
     await app._run_startup()
     try:
         return await _call(cmd.fn, kwargs)

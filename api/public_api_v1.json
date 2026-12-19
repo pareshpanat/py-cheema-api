@@ -200,5 +200,12 @@
   "use_translator",
   "Migration",
   "MigrationError",
-  "Migrations"
+  "Migrations",
+  "SecurityHeadersMiddleware",
+  "SecurityPolicy",
+  "SecurityFinding",
+  "InsecureSettingsError",
+  "public",
+  "auth_check",
+  "rate_limit_key"
 ]

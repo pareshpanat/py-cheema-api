@@ -10,6 +10,8 @@ The following are treated as public API:
 - Route decorators and runtime hooks on `Cheema` and `APIRouter`.
 - Dependency marker and security helper APIs documented in `README.md`.
 - OpenAPI output contract fields that are documented by py-cheema-api.
+- Production mode, added in v1.2.1: `Cheema(production=..., security=...)`, `SecurityPolicy`, `public`, `auth_check`, `SecurityHeadersMiddleware`, `rate_limit_key`, `app.security_report()`, the `cheema security` command and the `CHEEMA_ENV`, `CHEEMA_SECURITY_CHECK` and `CHEEMA_ALLOWED_HOSTS` variables. Finding codes are stable; new checks may be added in minor releases as warnings, and become errors only in a minor release with an upgrade note.
+- The `cheema.llm` module (`untrusted`, `check_sql`, `safe_argv`, `check_url`, `safe_html`, `redact_secrets`), added in v1.2.1. Its checks may become stricter in patch releases when a bypass is found.
 - The `cheema.mcp` package (`app.add_mcp()`, `MCPServer`, its decorators and `fixed_token_auth`), the `cheema mcp` command and `cheema.testing.MCPTestClient`, added in v1.2.0, and `add_remote()`, `add_databricks_genie()` and `add_snowflake_cortex()`, added in v1.2.1. The tool names, schemas and annotations they build from your routes follow your routes. New MCP protocol versions may be added in minor releases; support for a version is removed only in a major release.
 
 Everything else is internal and may change without notice before 1.0.

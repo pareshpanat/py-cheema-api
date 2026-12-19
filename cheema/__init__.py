@@ -127,6 +127,7 @@ from .middleware import (
     ProxyHeadersMiddleware,
     RateLimitMiddleware,
     ResponseCacheMiddleware,
+    SecurityHeadersMiddleware,
     SessionMiddleware,
     TrustedHostMiddleware,
 )
@@ -146,6 +147,14 @@ from .observability import (
     set_request_id,
 )
 from .problem import ProblemDetailsResponse
+from .production import (
+    InsecureSettingsError,
+    SecurityFinding,
+    SecurityPolicy,
+    auth_check,
+    public,
+    rate_limit_key,
+)
 from .request import (
     ConnectionManager,
     Request,
@@ -280,6 +289,13 @@ __all__ = [
     "RateLimitMiddleware",
     "ResponseCacheMiddleware",
     "TrustedHostMiddleware",
+    "SecurityHeadersMiddleware",
+    "SecurityPolicy",
+    "SecurityFinding",
+    "InsecureSettingsError",
+    "public",
+    "auth_check",
+    "rate_limit_key",
     "SessionMiddleware",
     "CSRFMiddleware",
     "HTTPSRedirectMiddleware",

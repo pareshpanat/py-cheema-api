@@ -40,6 +40,8 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 - Session + CSRF protection primitives (`SessionMiddleware`, `CSRFMiddleware`, CSRF helpers)
 - Role and scope checks on routes: `require_roles("admin", user=auth)`, `require_scopes("orders:write")`, any-of or all-of, nested claims and role hierarchies, with scopes shown in OpenAPI
 - Audit events: `app.audit("order.refunded", target=42)` and `@app.audit.audited(...)`, kept in memory, logs, a JSON-lines file or SQLite, searchable at `/actuator/auditevents`
+- Secure by default in production (`CHEEMA_ENV=production` or a `prod` profile): routes need auth unless marked `@public`, the app refuses to start with weak secrets, open CORS, public docs or MCP without auth and says what to fix, and security headers and a host check are added; `cheema security main:app` runs the same check in CI
+- Guards for apps that call a language model (`cheema.llm`): mark user and fetched text as untrusted, and check model output before it reaches SQL (`check_sql`), a command (`safe_argv`), a URL (`check_url`) or a page (`safe_html`), with `redact_secrets` for logs
 
 ### Errors
 - `HTTPException` (alias for `HTTPError`)
@@ -146,7 +148,17 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ### v1.2.1
 
-Tools from other MCP servers, with presets for Databricks Genie and Snowflake Cortex, plus two fixes to the MCP endpoint from 1.2.0. See `docs/mcp.md`.
+Secure by default in production, guards for apps that call a language model, tools from other MCP servers with presets for Databricks Genie and Snowflake Cortex, and fixes to the MCP endpoint from 1.2.0. See `docs/production.md` and `docs/mcp.md`.
+
+Production mode is on when `CHEEMA_ENV` is `production` or `prod`, an active profile is `prod` or `production`, or you pass `Cheema(production=True)`. Attackers now use AI tools to find weak settings within hours of an app going live, and production mode makes the safe setup the default:
+
+- **Deny by default:** every route needs an auth check (`jwt_auth`, `api_key_auth`, `require_roles`, app or router dependencies, or your own marked `@auth_check`) unless you mark it `@public` or list it in `SecurityPolicy(public_paths=[...])`, so a forgotten check stops the app instead of leaving a route open.
+- **Startup check:** the app refuses to start with a session or JWT secret that is short or well known, CORS open to every website, `/docs` and `/openapi.json` without `docs_auth`, an MCP endpoint without `auth` or with `fixed_token_auth`, or `CHEEMA_DEBUG` and `cheema dev`, and lists exactly what to change. It warns about a missing host list, no rate limit, a session cookie without `https_only`, debug logging and mounted apps without `auth=`.
+- **Protections added:** the new `SecurityHeadersMiddleware` (nosniff, frame and referrer policies, a strict CSP on JSON, HSTS on HTTPS, `no-store` on signed-in replies) and, with `CHEEMA_ALLOWED_HOSTS`, `TrustedHostMiddleware`. `rate_limit_key` gives `RateLimitMiddleware` one bucket per signed-in user or per address.
+- **Checks you can run:** `cheema security main:app` and `app.security_report()` show the findings in any environment, `cheema run --production` turns the mode on, and `SecurityPolicy(...)` or `CHEEMA_SECURITY_CHECK=warn` changes what it does.
+- **Language model guards:** `cheema.llm` wraps user and fetched text with `untrusted()` (with `UNTRUSTED_NOTICE` for the system prompt) and checks model output with `check_sql()` (one read-only SELECT on tables you allow), `safe_argv()` (a command without shell syntax, from programs you allow), `check_url()` (no private addresses or other hosts), `safe_html()` and `redact_secrets()`.
+
+And for MCP:
 
 - **Databricks Genie:** `mcp.add_databricks_genie(space_id, host=..., token=...)` offers a Genie space's tools from Databricks' managed MCP server, as read-only `genie_*` tools. `connection=` reuses a `DatabricksSQLDatabase`'s host and token.
 - **Snowflake Cortex:** `mcp.add_snowflake_cortex(database, schema, server, account=..., token=...)` offers the tools of a Snowflake-managed MCP server, such as Cortex Analyst and Cortex Search, as `cortex_*` tools. `connection=` reuses a `SnowflakeDatabase`'s account, and `token_type="PROGRAMMATIC_ACCESS_TOKEN"` sends Snowflake's header for those tokens.
@@ -157,7 +169,21 @@ Tools from other MCP servers, with presets for Databricks Genie and Snowflake Co
 
 #### Upgrading from 1.2.0
 
-Nothing changes unless you call the new methods. An ops tool that the actuator refuses now returns a tool error instead of a 401 challenge from the MCP endpoint, and `/mcp` requests may now run past `request_timeout`, up to the MCP `timeout` plus 5 seconds.
+Apps that aren't in production mode behave as before. Apps that run with `CHEEMA_ENV=production`, `CHEEMA_ENV=prod` or a `prod` or `production` profile now get production mode and may refuse to start until a few settings change. Run `cheema security main:app --profile prod` first to see the list.
+
+| Case | 1.2.0 | 1.2.1 in production mode | What to change |
+|---|---|---|---|
+| A route with no auth dependency | served to everyone | the app refuses to start and lists the route | add an auth dependency, or `@public` for routes meant to be open (health, login, webhooks with their own signature check) |
+| Your own auth dependency or auth middleware | counted as nothing | not recognised until marked | `@auth_check` on it |
+| `/docs`, `/redoc`, `/openapi.json` without `docs_auth` | public | refused | `Cheema(docs_auth=...)`, `docs_url=None, redoc_url=None, openapi_url=None`, or `SecurityPolicy(public_docs=True)` |
+| A session or HS256 JWT secret shorter than 32 characters or a known default | accepted | refused | a random secret from the environment |
+| `CORSMiddleware()` with every origin | accepted | refused | list your origins |
+| `add_mcp()` without `auth`, or with `fixed_token_auth` | accepted | refused | `auth=jwt_auth(...)` |
+| Responses | no security headers | `SecurityHeadersMiddleware` headers added; `no-store` on replies to requests with `Authorization` | nothing; `SecurityPolicy(headers=False)` or a dict of options to change them |
+
+To deploy before you can fix every finding, set `CHEEMA_SECURITY_CHECK=warn` (log only) or pass `Cheema(production=False)`. `cheema worker`, `cheema cmd` and `cheema mcp` skip the check.
+
+For MCP: an ops tool that the actuator refuses now returns a tool error instead of a 401 challenge from the MCP endpoint, and `/mcp` requests may now run past `request_timeout`, up to the MCP `timeout` plus 5 seconds.
 
 ### v1.2.0
 

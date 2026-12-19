@@ -21,6 +21,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from ..deps import Body, Depends
 from ..errors import HTTPError
 from ..logs import log_event
+from ..production import _mark_gate
 from ..request import Request
 from ..response import JSONResponse, Response
 from ..routing import _parse_param_segment
@@ -796,6 +797,10 @@ class MCPServer:
         async def mcp_other(req: Request):
             return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Method Not Allowed: the MCP endpoint takes POST"), status=405, headers=[(b"allow", b"POST")])
 
+        # The endpoint checks its own auth= (production mode reports it when there is none);
+        # GET and DELETE only answer 405.
+        for handler in (mcp_endpoint, mcp_other):
+            _mark_gate(handler, "mcp")
         self.app.post(self.path, name="cheema_mcp", include_in_schema=False)(mcp_endpoint)
         self.app.get(self.path, name="cheema_mcp_get", include_in_schema=False)(mcp_other)
         self.app.delete(self.path, name="cheema_mcp_delete", include_in_schema=False)(mcp_other)
@@ -805,6 +810,8 @@ class MCPServer:
 
             async def protected_resource_metadata(req: Request):
                 return JSONResponse(server.protected_resource_metadata())
+
+            _mark_gate(protected_resource_metadata, "public")
 
             suffix = urlsplit(self.resource_url).path.rstrip("/")
             meta_paths = [f"/.well-known/oauth-protected-resource{suffix}"]
@@ -1259,6 +1266,9 @@ async def _only_from_mcp(req: Request) -> None:
     """Guard on the routes behind ``@mcp.tool()`` and ``@mcp.resource()``: only tool calls reach them."""
     if "cheema.mcp_call" not in req.scope:
         raise HTTPError(404, "Not Found")
+
+
+_mark_gate(_only_from_mcp, "mcp")
 
 
 class _AuthChallenge(Exception):

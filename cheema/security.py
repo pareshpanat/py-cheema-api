@@ -25,6 +25,14 @@ def _mark_security(dep, *, scheme_name: str, scheme: dict[str, Any], scopes: Opt
     dep.__cheema_security_scheme__ = (scheme_name, scheme)
     return dep
 
+def _note_hmac_secret(dep, secret: Optional[str], algorithms: Optional[list[str]], label: str):
+    """Record whether an HMAC signing secret is weak, for production mode's startup check."""
+    if secret and any(str(a).upper().startswith("HS") for a in (algorithms or ["HS256"])):
+        from .production import _note_secret
+
+        _note_secret(dep, secret, f"{label} secret")
+    return dep
+
 def _extract_bearer_token(req: Request, *, auto_error: bool) -> Optional[str]:
     header = req.headers.get("authorization", "")
     if len(header.encode("utf-8", "ignore")) > MAX_AUTH_HEADER_BYTES:
@@ -242,6 +250,7 @@ def jwt_auth(
             raise
         except Exception:
             raise HTTPError(401, "Invalid JWT token")
+    _note_hmac_secret(_dep, secret, algorithms, "jwt_auth")
     return _mark_security(
         _dep,
         scheme_name=scheme_name,
@@ -464,6 +473,7 @@ def websocket_jwt_auth(
             raise
         except Exception:
             raise HTTPError(401, "Invalid JWT token")
+    _note_hmac_secret(_dep, secret, algorithms, "websocket_jwt_auth")
     return _mark_security(
         _dep,
         scheme_name=scheme_name,
