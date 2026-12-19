@@ -367,3 +367,15 @@ def test_audit_chain_with_a_key_and_persistent_sinks(tmp_path):
     assert verify_audit_chain(lines)  # without the key the hashes don't match
     plain = AuditLog([MemoryAuditSink()])
     assert "_chain" not in plain.record("x").details  # off unless you opt in
+
+
+def test_audit_chain_over_a_jsonl_file_carries_on_after_a_restart(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    first = AuditLog([JSONLinesAuditSink(path)], chain=True)
+    first.record("a")
+    first.record("b")
+    second = AuditLog([JSONLinesAuditSink(path)], chain=True)
+    second.record("c")
+    assert second.verify() == []
+    assert [e["details"]["_chain"]["seq"] for e in JSONLinesAuditSink(path).read()] == [1, 2, 3]
+    assert AuditLog([], chain=True).verify()[0].startswith("no sink here")

@@ -195,6 +195,32 @@ class JSONLinesAuditSink:
             with open(self.path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
+    def read(self) -> list[dict[str, Any]]:
+        """Every event in the file, oldest first, as dicts (for ``verify_audit_chain()``)."""
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                return [json.loads(line) for line in fh if line.strip()]
+        except FileNotFoundError:
+            return []
+
+    def last_event(self) -> Optional[dict[str, Any]]:
+        """The newest event in the file, read from its end, or ``None``."""
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536))
+                tail = fh.read().splitlines()
+        except FileNotFoundError:
+            return None
+        for raw in reversed(tail):
+            if raw.strip():
+                try:
+                    return json.loads(raw)
+                except ValueError:
+                    return None
+        return None
+
 
 class SQLiteAuditSink:
     """Stores events in a SQLite table (``audit_events``) that ``query()`` and the actuator read.
@@ -318,11 +344,19 @@ class AuditLog:
         self._chain_head: Optional[tuple[int, str]] = None
 
     def _chain_start(self) -> tuple[int, str]:
-        for event in self.query(limit=1):
-            link = (event.details or {}).get(CHAIN_KEY)
-            if isinstance(link, dict) and isinstance(link.get("hash"), str):
-                return int(link.get("seq", 0)), link["hash"]
-        return 0, ""
+        """Carry on from the newest chained event in any sink that can tell (the furthest along wins)."""
+        best = (0, "")
+        candidates: list[Any] = list(self.query(limit=1))
+        for sink in self.sinks:
+            last = getattr(sink, "last_event", None)
+            if callable(last):
+                candidates.append(last())
+        for event in candidates:
+            details = (event.details if isinstance(event, AuditEvent) else (event or {}).get("details")) or {}
+            link = details.get(CHAIN_KEY) if isinstance(details, dict) else None
+            if isinstance(link, dict) and isinstance(link.get("hash"), str) and int(link.get("seq", 0)) > best[0]:
+                best = (int(link["seq"]), link["hash"])
+        return best
 
     def _link(self, event: AuditEvent) -> None:
         with self._chain_lock:
@@ -335,8 +369,18 @@ class AuditLog:
             self._chain_head = (seq, digest)
 
     def verify(self, limit: int = 10_000) -> list[str]:
-        """Check the chain over the newest ``limit`` events of the first searchable sink. An empty list means it holds."""
-        events = list(reversed(self.query(limit=limit)))
+        """Check the chain over the newest ``limit`` events. An empty list means it holds.
+
+        Events come from the first searchable sink (memory or SQLite), or else from a
+        ``JSONLinesAuditSink`` file.
+        """
+        if self.searchable:
+            events: list[Any] = list(reversed(self.query(limit=limit)))
+        else:
+            reader = next((s for s in self.sinks if callable(getattr(s, "read", None))), None)
+            if reader is None:
+                return ["no sink here can read events back; read them yourself and use verify_audit_chain()"]
+            events = reader.read()[-limit:]
         return verify_audit_chain(events, key=self._chain_key, from_start=len(events) < limit)
 
     def record(

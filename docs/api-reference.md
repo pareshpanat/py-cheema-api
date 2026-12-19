@@ -685,7 +685,7 @@ class UserIn(Model):
 - `cheema.webhooks`: `verify_webhook(secret, *, scheme="hmac-sha256", tolerance=300.0, header=None, timestamp_header=None, id_header=None, replay_cache=None, max_seen=100000)` (schemes `hmac-sha256`, `stripe`, `github`, `slack`, `standard`) and `sign_webhook(secret, body, *, scheme=..., timestamp=None, delivery_id="msg_1")`.
 - `cheema.uploads`: `detect_type(source)`, `check_upload(upload, *, allowed=None, max_bytes=None, archives=True, max_files=1000, max_total_size=100000000, max_ratio=100.0)`, `check_archive(source, ...)` and `safe_filename(name, *, default="file", max_length=120)`.
 - `Cheema(redact_secrets=True)`, `cheema.logs.RedactingFilter()` and `cheema.logs.install_log_redaction(*logger_names)`.
-- `AuditLog(..., chain=False, chain_key=None)`, `AuditLog.verify(limit=10000)` and `cheema.audit.verify_audit_chain(events, *, key=None, from_start=True)`.
+- `AuditLog(..., chain=False, chain_key=None)`, `AuditLog.verify(limit=10000)`, `JSONLinesAuditSink.read()` and `last_event()`, and `cheema.audit.verify_audit_chain(events, *, key=None, from_start=True)`.
 
 See [Production mode](production.md).
 

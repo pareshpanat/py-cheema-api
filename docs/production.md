@@ -257,7 +257,9 @@ so an edited event, a removed one (a gap) or a reordered one shows up in `verify
 `cheema.audit.verify_audit_chain(events, key=...)`, which also takes events read back from a
 JSON-lines file. `chain_key` uses HMAC-SHA256, so someone who can edit the store but doesn't
 have the key can't recompute the chain; `chain=True` alone uses SHA-256. After a restart the
-chain carries on from the newest event in the first searchable sink (memory or SQLite). Removing
+chain carries on from the newest event in a `SQLiteAuditSink` or `JSONLinesAuditSink` (the
+in-memory sink starts over, so keep one of those two when you chain). `verify()` reads the
+SQLite table or, failing that, the JSON-lines file. Removing
 the newest events leaves no gap, so copy the latest hash somewhere else from time to time (a log
 line, another system) and compare.
 
