@@ -248,6 +248,9 @@ class Cheema:
         self.router=Router()
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
+        # Paths that may run longer than request_timeout, such as the MCP endpoint when its tools
+        # are allowed more time: {path: seconds}.
+        self._path_timeouts: dict[str, float] = {}
         self.max_body_bytes=max_body_bytes
         self._sem=asyncio.Semaphore(max_concurrency)
         self._routes=[]
@@ -2299,7 +2302,16 @@ class Cheema:
         # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
         async with (nullcontext() if "cheema.mcp_call" in scope else self._sem):
             try:
-                async with timeout(self.request_timeout):
+                limit = self.request_timeout
+                if self._path_timeouts:
+                    path = scope.get("path", "")
+                    root = scope.get("root_path", "")
+                    if root and path.startswith(root):
+                        path = path[len(root):] or "/"
+                    longer = self._path_timeouts.get(path)
+                    if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
+                        limit = max(limit, longer)
+                async with timeout(limit):
                     resp=await self._http_handler(req, receive, send)
             except Exception as exc:
                 resp=await self._handle_exception(req, exc)

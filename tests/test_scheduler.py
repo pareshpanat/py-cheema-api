@@ -316,8 +316,12 @@ def test_four_workers_share_a_sqlite_lock_and_run_each_slot_once(tmp_path):
         return hits, schedulers, time.time() - began
 
     hits, schedulers, window = asyncio.run(main())
-    # Each slot is taken by exactly one worker, and each taken slot runs once.
-    assert len(taken) == len(set(taken)) == len(hits)
+    # Each slot is taken by exactly one worker and runs at most once. A taken slot can also end
+    # without a run: on a slow machine the previous run may still hold the shared "running"
+    # lock (that slot is skipped), and close() can stop a worker right after it took a slot.
+    assert len(taken) == len(set(taken))
+    skipped = sum(s.jobs["tick"].skipped for s in schedulers)
+    assert len(hits) <= len(taken) <= len(hits) + skipped + len(schedulers)
     assert sum(s.jobs["tick"].runs for s in schedulers) == len(hits)
     # How many slots fall in the window depends on how fast the machine is, not on the workers.
     assert 4 <= len(hits) <= int(window / 0.1) + 1
