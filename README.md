@@ -4,8 +4,6 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 
 ## Features
 
-Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.md](MIGRATION.md).
-
 ### Routing
 - Trie router with `{param}` path params
 - `APIRouter` composition with prefixes/tags via `include_router()`
