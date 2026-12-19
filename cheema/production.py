@@ -1,16 +1,18 @@
-"""Production mode: safe defaults and a startup check that refuses unsafe settings.
+"""Production mode: a startup security check, with stricter protections you can opt into.
 
 An app is in production when ``Cheema(production=True)`` is set, or, when that is left as
 ``None``, when ``CHEEMA_ENV`` is ``production`` or ``prod``, or an active config profile is
-``prod`` or ``production``. In production the app:
+``prod`` or ``production``. In production the app checks its settings at startup and logs a
+warning, with the fix, for a weak or well-known secret, CORS open to every origin, API docs
+without ``docs_auth``, an MCP endpoint without ``auth``, debug settings and more. Nothing else
+changes unless you opt in with ``SecurityPolicy``:
 
-- refuses to start while a route has no auth check and isn't marked ``@public``;
-- refuses to start with a weak or well-known secret, CORS open to every origin, API docs
-  without ``docs_auth``, an MCP endpoint without ``auth``, or the reloading dev server, and
-  says what to change;
-- adds ``SecurityHeadersMiddleware`` and, when allowed hosts are known, ``TrustedHostMiddleware``.
+- ``startup_check="refuse"`` stops the app instead of warning;
+- ``deny_by_default=True`` makes every route need an auth check unless marked ``@public``;
+- ``headers=True`` adds ``SecurityHeadersMiddleware``;
+- ``allowed_hosts`` (or ``CHEEMA_ALLOWED_HOSTS``) adds ``TrustedHostMiddleware``.
 
-``SecurityPolicy`` turns each part off or down. See ``docs/production.md``.
+``SecurityPolicy.strict()`` turns on the first three together. See ``docs/production.md``.
 """
 
 from __future__ import annotations
@@ -121,25 +123,33 @@ def is_production(app: Any = None, *, environ: Optional[dict[str, str]] = None) 
 
 @dataclass
 class SecurityPolicy:
-    """What production mode adds and checks. Every part is on by default.
+    """What production mode checks and adds. By default it only logs warnings; each change is opt-in.
 
-    ``deny_by_default``: a route needs an auth check or ``@public``. ``public_paths``: path
-    patterns (``"/health"``, ``"/public/*"``) that count as public without the decorator.
-    ``headers``: add ``SecurityHeadersMiddleware`` (``True``, ``False`` or the middleware's
-    keyword arguments as a dict). ``allowed_hosts``: add ``TrustedHostMiddleware`` for these
-    hosts (default: the comma-separated ``CHEEMA_ALLOWED_HOSTS``). ``public_docs``: allow
-    ``/docs``, ``/redoc`` and ``/openapi.json`` without ``docs_auth``. ``startup_check``:
-    ``"refuse"`` (default) stops the app on an unsafe setting, ``"warn"`` only logs it, ``"off"``
-    skips the check; ``CHEEMA_SECURITY_CHECK`` overrides it. ``ignore``: finding codes to skip.
+    ``startup_check``: ``"warn"`` (default) logs each unsafe setting with its fix, ``"refuse"``
+    stops the app on any finding of level ``"error"``, ``"off"`` skips the check;
+    ``CHEEMA_SECURITY_CHECK`` overrides it. ``deny_by_default`` (off): a route needs an auth check
+    or ``@public``. ``public_paths``: path patterns (``"/health"``, ``"/public/*"``) that count as
+    public without the decorator. ``headers`` (off): add ``SecurityHeadersMiddleware`` (``True``
+    or the middleware's keyword arguments as a dict). ``allowed_hosts``: add
+    ``TrustedHostMiddleware`` for these hosts (default: the comma-separated
+    ``CHEEMA_ALLOWED_HOSTS``, unset by default). ``public_docs``: don't report ``/docs``,
+    ``/redoc`` and ``/openapi.json`` without ``docs_auth``. ``ignore``: finding codes to skip.
     """
 
-    deny_by_default: bool = True
+    deny_by_default: bool = False
     public_paths: Iterable[str] = ()
-    headers: Union[bool, dict[str, Any]] = True
+    headers: Union[bool, dict[str, Any]] = False
     allowed_hosts: Optional[Iterable[str]] = None
     public_docs: bool = False
-    startup_check: str = "refuse"
+    startup_check: str = "warn"
     ignore: Iterable[str] = ()
+
+    @classmethod
+    def strict(cls, **overrides: Any) -> "SecurityPolicy":
+        """Refuse unsafe settings, require auth on every route unless ``@public``, and add security headers."""
+        options: dict[str, Any] = {"deny_by_default": True, "headers": True, "startup_check": "refuse"}
+        options.update(overrides)
+        return cls(**options)
 
     def __post_init__(self) -> None:
         if self.startup_check not in ("refuse", "warn", "off"):
@@ -177,7 +187,7 @@ class InsecureSettingsError(RuntimeError):
         lines = "\n  ".join(str(f) for f in self.findings)
         super().__init__(
             f"refusing to start in production: {len(self.findings)} unsafe setting(s)\n  {lines}\n"
-            f"(Production mode is on because of Cheema(production=True), {ENV_VAR} or a 'prod' profile. "
+            f"(SecurityPolicy(startup_check='refuse') or SecurityPolicy.strict() asked for this. "
             f"To start anyway while you fix these, set {CHECK_ENV_VAR}=warn.)"
         )
 

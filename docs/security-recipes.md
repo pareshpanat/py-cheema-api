@@ -47,7 +47,7 @@
 - Use subprotocol allow-lists where relevant
 
 ## Production mode
-- `CHEEMA_ENV=production` (or a `prod` profile) makes the app deny by default, refuse weak secrets, open CORS, public docs and MCP without auth at startup, and add security headers. See [Production mode](production.md).
+- `CHEEMA_ENV=production` (or a `prod` profile) logs a warning at startup for weak secrets, open CORS, public docs, MCP without auth and more. `SecurityPolicy.strict()` refuses to start instead, requires auth on every route unless `@public`, and adds security headers. See [Production mode](production.md).
 - `cheema.llm` guards apps that call a language model: mark user and fetched text as untrusted, and check model output before it reaches SQL, a command, a URL or a page.
 
 ## Recommended defaults

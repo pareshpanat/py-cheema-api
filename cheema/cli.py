@@ -202,11 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--path", default=None, help="the MCP endpoint's path when the app has more than one (default: its only one)")
     mc.add_argument("--check", action="store_true", help="list what the endpoint offers and warn about likely problems, then exit (exit code 1 on errors)")
     mc.add_argument("--token-env", default=None, metavar="VAR", help="environment variable holding a bearer token to send with each message, for endpoints with auth=")
-    sc = sub.add_parser("security", help="check the app's settings as production mode would, then exit", description="check the app's settings as production mode would (routes without auth, weak secrets, open CORS, public docs, MCP without auth) and print what to fix; exit code 1 when production mode would refuse to start")
+    sc = sub.add_parser("security", help="check the app's settings as production mode would, then exit", description="check the app's settings as production mode would (weak secrets, open CORS, public docs, MCP without auth, and with --strict routes without auth) and print what to fix; exit code 1 when a finding is an error, which SecurityPolicy(startup_check='refuse') would refuse")
     sc.add_argument("app", nargs="?", help="app import string, e.g. main:app (default: main:app, app:app or api:app if the file exists)")
     sc.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
     sc.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
     sc.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
+    sc.add_argument("--strict", action="store_true", help="check as SecurityPolicy.strict() would: also list routes without an auth check")
     for name, help_text, host, reload_default in (
         ("run", "serve an app (production defaults: 0.0.0.0, no reload)", "0.0.0.0", False),
         ("dev", "serve an app for development (127.0.0.1, reload on)", "127.0.0.1", True),
@@ -441,7 +442,9 @@ def run_security(args: argparse.Namespace, app_ref: str) -> int:
     if not callable(report):
         print(f"cheema: {app_ref} is not a Cheema app", file=sys.stderr)
         return 1
-    findings = report()
+    from .production import SecurityPolicy
+
+    findings = report(SecurityPolicy.strict()) if args.strict else report()
     errors = [f for f in findings if f.level == "error"]
     for f in findings:
         print(f"{f.level}: {f}")

@@ -694,7 +694,7 @@ class SecurityHeadersMiddleware:
     Responses to requests with an ``Authorization`` header get ``Cache-Control: no-store``
     unless they set their own, so a shared cache never keeps one user's reply. A header the
     route or an inner middleware set is left as it is; pass ``None`` to leave one out.
-    Production mode adds this middleware on its own (see ``docs/production.md``).
+    ``SecurityPolicy(headers=True)`` adds it in production mode (see ``docs/production.md``).
     """
 
     def __init__(
