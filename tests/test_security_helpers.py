@@ -379,3 +379,20 @@ def test_audit_chain_over_a_jsonl_file_carries_on_after_a_restart(tmp_path):
     assert second.verify() == []
     assert [e["details"]["_chain"]["seq"] for e in JSONLinesAuditSink(path).read()] == [1, 2, 3]
     assert AuditLog([], chain=True).verify()[0].startswith("no sink here")
+
+
+def test_fetch_tries_each_checked_address(monkeypatch):
+    local = Local({"/": (200, {}, b"ok")})
+
+    real = socket.getaddrinfo
+
+    def fake(host, port, *args, **kwargs):  # an address that refuses first, as when localhost is ::1 first
+        if host == "dual.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", port)), (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return real(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    try:
+        assert fetch(f"http://dual.example:{local.port}/", allow_private=True).body == b"ok"
+    finally:
+        local.close()
