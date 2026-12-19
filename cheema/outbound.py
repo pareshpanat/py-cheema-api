@@ -80,7 +80,7 @@ def _host_allowed(host: str, patterns: Iterable[str]) -> bool:
     return False
 
 
-def _resolve(host: str, port: int, allow_private: bool) -> str:
+def _resolve(host: str, port: int, allow_private: bool) -> list[str]:
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
@@ -88,7 +88,7 @@ def _resolve(host: str, port: int, allow_private: bool) -> str:
     if literal is not None:
         if not allow_private:
             check_address(literal)
-        return str(literal)
+        return [str(literal)]
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -99,29 +99,41 @@ def _resolve(host: str, port: int, allow_private: bool) -> str:
     if not allow_private:
         for a in addresses:  # every address, so a mixed answer can't slip a private one in
             check_address(a.split("%", 1)[0])
-    return addresses[0]
+    return addresses
+
+
+def _connect(ips: list[str], port: int, timeout: Optional[float]) -> socket.socket:
+    """Connect to the first checked address that answers (``localhost`` may be ``::1`` first)."""
+    last: Optional[OSError] = None
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout)
+        except OSError as exc:
+            last = exc
+    assert last is not None
+    raise last
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Connects to a checked IP address while checking the certificate for the host name."""
 
-    def __init__(self, host: str, ip: str, port: int, timeout: float, context: ssl.SSLContext):
+    def __init__(self, host: str, ips: list[str], port: int, timeout: float, context: ssl.SSLContext):
         super().__init__(host, port, timeout=timeout, context=context)
-        self._ip = ip
+        self._ips = ips
         self._ctx = context
 
     def connect(self) -> None:
-        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        sock = _connect(self._ips, self.port, self.timeout)
         self.sock = self._ctx.wrap_socket(sock, server_hostname=self.host)
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, ip: str, port: int, timeout: float):
+    def __init__(self, host: str, ips: list[str], port: int, timeout: float):
         super().__init__(host, port, timeout=timeout)
-        self._ip = ip
+        self._ips = ips
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = _connect(self._ips, self.port, self.timeout)
 
 
 def fetch(
@@ -171,16 +183,16 @@ def fetch(
             port = parts.port or (443 if scheme == "https" else 80)
         except ValueError:
             raise OutboundBlocked("the URL has an invalid port") from None
-        ip = _resolve(host, port, allow_private)
+        ips = _resolve(host, port, allow_private)
         if first_host is None:
             first_host = host
         elif host != first_host:
             send_headers = {k: v for k, v in send_headers.items() if k.lower() not in _SENSITIVE}
         conn: http.client.HTTPConnection
         if scheme == "https":
-            conn = _PinnedHTTPSConnection(host, ip, port, timeout, ctx)
+            conn = _PinnedHTTPSConnection(host, ips, port, timeout, ctx)
         else:
-            conn = _PinnedHTTPConnection(host, ip, port, timeout)
+            conn = _PinnedHTTPConnection(host, ips, port, timeout)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
