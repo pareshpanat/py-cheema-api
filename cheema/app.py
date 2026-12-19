@@ -1373,18 +1373,31 @@ class Cheema:
         allowed_origins: Any = (),
         max_result: int = 256_000,
         timeout: float = 30.0,
+        auth: Optional[Callable[..., Any]] = None,
+        resource_url: Optional[str] = None,
+        authorization_servers: Any = (),
+        scopes: Any = (),
+        audience: Any = None,
+        allow_writes: bool = False,
+        forward_headers: Any = (),
     ):
         """Serve chosen routes as Model Context Protocol tools at ``path``.
 
         Nothing is exposed until routes join: ``@mcp.expose()`` on a route, ``include`` (route
         names or operation ids), ``include_tags`` or ``include_paths`` (patterns such as
         ``"/reports/*"``); ``exclude`` keeps routes out. Only GET and
-        HEAD routes can be tools. Each call runs as an ordinary request through the app with
+        HEAD routes can be tools unless ``allow_writes`` is set. Each call runs as an ordinary request through the app with
         the caller's ``Authorization`` header, so the route's own auth, scopes, roles,
         validation and rate limits apply. ``name`` and ``version`` default to the app's title
         and version. Requests with an ``Origin`` header are refused unless it is in
         ``allowed_origins``. Replies are cut at ``max_result`` bytes and calls stop after
-        ``timeout`` seconds. Returns the ``MCPServer``. See ``docs/mcp.md``.
+        ``timeout`` seconds. With ``auth`` (such as ``jwt_auth(...)``) the endpoint itself needs a
+        token: it serves OAuth protected resource metadata for ``resource_url`` naming
+        ``authorization_servers`` and ``scopes``, answers 401 and 403 with ``WWW-Authenticate``
+        challenges and checks a JWT's audience against ``resource_url`` (or ``audience``;
+        ``False`` skips it). ``allow_writes=True`` lets routes marked ``@mcp.expose()`` be POST,
+        PUT, PATCH or DELETE tools. ``forward_headers`` names extra request headers sent on to
+        the route. Returns the ``MCPServer``. See ``docs/mcp.md``.
         """
         from .mcp import MCPServer
 
@@ -1401,6 +1414,13 @@ class Cheema:
             allowed_origins=allowed_origins,
             max_result=max_result,
             timeout=timeout,
+            auth=auth,
+            resource_url=resource_url,
+            authorization_servers=authorization_servers,
+            scopes=scopes,
+            audience=audience,
+            allow_writes=allow_writes,
+            forward_headers=forward_headers,
         )
         server.install()
         self._mcp_servers.append(server)

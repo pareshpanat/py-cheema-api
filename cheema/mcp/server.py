@@ -1,7 +1,7 @@
 """An MCP endpoint that serves chosen routes as agent tools.
 
 ``app.add_mcp("/mcp")`` returns an ``MCPServer``. Routes join with ``@mcp.expose()`` or by
-tag or name; nothing is exposed by default and only GET and HEAD routes can be tools.
+tag, name or path; nothing is exposed by default, and write routes need ``allow_writes=True``.
 Every tool call is sent through the app as an ordinary HTTP request, so middleware, the
 route's dependencies (auth, scopes, roles), validation and rate limits all apply.
 """
@@ -16,9 +16,10 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from ..deps import Body
+from ..errors import HTTPError
 from ..logs import log_event
 from ..request import Request
 from ..response import JSONResponse, Response
@@ -29,6 +30,9 @@ _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _READ_METHODS = {"GET", "HEAD"}
 _SKIP_HEADERS_FOR_TOOLS = {"header", "cookie"}
 _MARK = "__cheema_mcp_expose__"
+_FIXED_TOKEN = "__cheema_mcp_fixed_token__"
+_HEADER_NAME = re.compile(r"^[a-z0-9!#$%&'*+.^_`|~-]+$")
+_NEVER_FORWARD = {"authorization", "host", "cookie", "content-length", "content-type", "transfer-encoding", "connection", "te", "upgrade", "trailer", "keep-alive", "proxy-authorization"}
 _LIST_TTL_MS = 300_000
 
 
@@ -54,6 +58,7 @@ class MCPTool:
     path_params: tuple[str, ...]
     query_params: tuple[str, ...]
     body_key: Optional[str]
+    scopes: tuple[str, ...] = ()
 
     def definition(self) -> dict[str, Any]:
         tool: dict[str, Any] = {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
@@ -61,7 +66,12 @@ class MCPTool:
             tool["title"] = self.title
         if self.output_schema is not None:
             tool["outputSchema"] = self.output_schema
-        tool["annotations"] = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+        read_only = self.method in _READ_METHODS
+        tool["annotations"] = {
+            "readOnlyHint": read_only,
+            "destructiveHint": self.method == "DELETE",
+            "idempotentHint": self.method in ("GET", "HEAD", "PUT", "DELETE"),
+        }
         return tool
 
 
@@ -73,6 +83,12 @@ class MCPServer:
     tools; ``exclude`` keeps routes out even when a tag or pattern includes them. ``@mcp.expose()`` marks single routes. Requests that carry an ``Origin``
     header are refused unless the origin is in ``allowed_origins``. A tool's reply is cut at
     ``max_result`` bytes and a call is stopped after ``timeout`` seconds.
+
+    With ``auth``, the endpoint itself needs a token: it serves OAuth protected resource
+    metadata for ``resource_url``, answers 401 and 403 with ``WWW-Authenticate`` challenges and
+    checks that a JWT's audience is ``resource_url`` (or ``audience``). Write routes become tools
+    only with ``allow_writes=True`` and ``@mcp.expose()`` on the route. ``forward_headers``
+    names request headers sent on to the route besides ``Authorization``.
     """
 
     def __init__(
@@ -90,6 +106,13 @@ class MCPServer:
         allowed_origins: Iterable[str] = (),
         max_result: int = 256_000,
         timeout: float = 30.0,
+        auth: Optional[Callable[..., Any]] = None,
+        resource_url: Optional[str] = None,
+        authorization_servers: Iterable[str] = (),
+        scopes: Iterable[str] = (),
+        audience: Any = None,
+        allow_writes: bool = False,
+        forward_headers: Iterable[str] = (),
     ):
         if not path.startswith("/"):
             raise ValueError("the MCP path must start with '/'")
@@ -97,6 +120,20 @@ class MCPServer:
             raise ValueError("max_result must be at least 1024 bytes")
         if timeout <= 0:
             raise ValueError("timeout must be greater than 0")
+        if auth is not None and not callable(auth):
+            raise TypeError("auth must be a callable that takes the Request, such as jwt_auth(...)")
+        if auth is not None and not resource_url:
+            raise ValueError("auth needs resource_url, the public URL of this MCP endpoint (https://api.example.com/mcp)")
+        if resource_url is not None:
+            parts = urlsplit(resource_url)
+            if parts.scheme not in ("https", "http") or not parts.netloc or parts.fragment or parts.query:
+                raise ValueError("resource_url must be an absolute http(s) URL with no query or fragment")
+        forwarded = tuple(h.strip().lower() for h in forward_headers)
+        for header in forwarded:
+            if not _HEADER_NAME.match(header):
+                raise ValueError(f"forward_headers has an invalid header name: {header!r}")
+            if header in _NEVER_FORWARD:
+                raise ValueError(f"forward_headers can't include {header!r}")
         self.app = app
         self.path = path.rstrip("/") or "/"
         self.name = name or getattr(app, "_title", "py-cheema-api")
@@ -109,6 +146,13 @@ class MCPServer:
         self.allowed_origins = {o.rstrip("/").lower() for o in allowed_origins}
         self.max_result = int(max_result)
         self.timeout = float(timeout)
+        self.auth = auth
+        self.resource_url = resource_url.rstrip("/") if resource_url else None
+        self.authorization_servers = tuple(authorization_servers)
+        self.scopes = tuple(scopes)
+        self.audience = audience
+        self.allow_writes = bool(allow_writes)
+        self.forward_headers = forwarded
         self._marked: dict[Any, _ExposeOptions] = {}
         self._tools: Optional[dict[str, MCPTool]] = None
 
@@ -170,10 +214,14 @@ class MCPServer:
                 continue
             method = route.method.upper()
             if method not in _READ_METHODS:
-                if explicit:
-                    raise ValueError(f"route {route.name!r} is {method}; only GET and HEAD routes can be MCP tools")
-                log_event("mcp.route_skipped", level=30, route=route.name, method=method, reason="only GET and HEAD routes can be tools")
-                continue
+                if self.allow_writes and options is not None:
+                    pass
+                elif explicit:
+                    how = "mark it with @mcp.expose()" if self.allow_writes else "pass allow_writes=True to add_mcp() and mark it with @mcp.expose()"
+                    raise ValueError(f"route {route.name!r} is {method}; to make a write route an MCP tool, {how}")
+                else:
+                    log_event("mcp.route_skipped", level=30, route=route.name, method=method, reason="write routes need allow_writes=True and @mcp.expose()")
+                    continue
             if method == "HEAD" and any(r.method.upper() == "GET" and r.path == route.path for r in routes):
                 continue
             tool = self._tool_for(route, options or _ExposeOptions(), doc)
@@ -246,6 +294,11 @@ class MCPServer:
             schema = response.get("content", {}).get("application/json", {}).get("schema")
             if schema is not None and _resolve_ref(schema, components).get("type") == "object":
                 output_schema = _allow_null_properties(_json_schema(schema, components))
+        route_scopes: list[str] = []
+        for requirement in operation.get("security", []) or []:
+            if isinstance(requirement, dict):
+                for names in requirement.values():
+                    route_scopes.extend(n for n in names or [] if n not in route_scopes)
         return MCPTool(
             name=name,
             method=route.method.upper(),
@@ -258,6 +311,7 @@ class MCPServer:
             path_params=tuple(path_params),
             query_params=tuple(query_params),
             body_key=body_key,
+            scopes=tuple(route_scopes),
         )
 
     # -- the endpoint ----------------------------------------------------------------------
@@ -274,6 +328,24 @@ class MCPServer:
         self.app.get(self.path, name="cheema_mcp_get", include_in_schema=False)(mcp_other)
         self.app.delete(self.path, name="cheema_mcp_delete", include_in_schema=False)(mcp_other)
 
+        if self.auth is not None:
+            assert self.resource_url is not None
+
+            async def protected_resource_metadata(req: Request):
+                return JSONResponse(server.protected_resource_metadata())
+
+            suffix = urlsplit(self.resource_url).path.rstrip("/")
+            meta_paths = [f"/.well-known/oauth-protected-resource{suffix}"]
+            if suffix:
+                meta_paths.append("/.well-known/oauth-protected-resource")
+            taken = {r.path for r in self.app._routes if r.method.upper() == "GET"}
+            for i, meta_path in enumerate(meta_paths):
+                if meta_path in taken:
+                    continue
+                self.app.get(meta_path, name=f"cheema_mcp_resource_metadata_{len(self.app._mcp_servers)}_{i}", include_in_schema=False)(protected_resource_metadata)
+            if getattr(self.auth, _FIXED_TOKEN, False):
+                log_event("mcp.fixed_token_auth", level=30, message="the MCP endpoint uses a fixed token; use it only for tests and local work", path=self.path)
+
         async def _check_tools():
             _ = self.tools
 
@@ -285,6 +357,12 @@ class MCPServer:
         if origin is not None and origin.rstrip("/").lower() not in self.allowed_origins:
             log_event("mcp.origin_refused", level=30, origin=origin)
             return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Origin not allowed"), status=403)
+        principal: Any = None
+        if self.auth is not None:
+            try:
+                principal = await self._authenticate(req)
+            except _AuthChallenge as challenge:
+                return self._challenge_response(challenge)
         try:
             message = json.loads(raw.decode("utf-8")) if raw else None
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -316,7 +394,9 @@ class MCPServer:
                         f"Unsupported protocol version: {header_version}",
                         data={"requested": header_version, "supported": list(p.SUPPORTED_VERSIONS)},
                     )
-            result = await self._dispatch(method, params, req, modern=modern)
+            result = await self._dispatch(method, params, req, modern=modern, principal=principal)
+        except _AuthChallenge as challenge:
+            return self._challenge_response(challenge)
         except p.ProtocolError as exc:
             return JSONResponse(p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status)
         except _MethodNotFound:
@@ -335,7 +415,7 @@ class MCPServer:
     def _capabilities(self) -> dict[str, Any]:
         return {"tools": {"listChanged": False}}
 
-    async def _dispatch(self, method: str, params: dict[str, Any], req: Request, *, modern: bool) -> dict[str, Any]:
+    async def _dispatch(self, method: str, params: dict[str, Any], req: Request, *, modern: bool, principal: Any = None) -> dict[str, Any]:
         if method == "server/discover":
             result: dict[str, Any] = {
                 "supportedVersions": list(p.SUPPORTED_VERSIONS),
@@ -364,11 +444,59 @@ class MCPServer:
                 result["cacheScope"] = "public"
             return result
         if method == "tools/call":
-            return await self.call_tool(params, req)
+            return await self.call_tool(params, req, principal=principal)
         raise _MethodNotFound(method)
 
+    # -- auth ------------------------------------------------------------------------------
+    def protected_resource_metadata(self) -> dict[str, Any]:
+        """The OAuth protected resource metadata (RFC 9728) for this endpoint."""
+        meta: dict[str, Any] = {"resource": self.resource_url, "bearer_methods_supported": ["header"]}
+        if self.authorization_servers:
+            meta["authorization_servers"] = list(self.authorization_servers)
+        if self.scopes:
+            meta["scopes_supported"] = list(self.scopes)
+        meta["resource_name"] = self.name
+        return meta
+
+    def _metadata_url(self) -> str:
+        assert self.resource_url is not None
+        parts = urlsplit(self.resource_url)
+        return f"{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource{parts.path.rstrip('/')}"
+
+    async def _authenticate(self, req: Request) -> Any:
+        assert self.auth is not None
+        has_token = bool(req.headers.get("authorization"))
+        try:
+            principal = self.auth(req)
+            if inspect.isawaitable(principal):
+                principal = await principal
+        except HTTPError as exc:
+            if exc.status == 403:
+                raise _AuthChallenge(403, self.scopes, "insufficient_scope", exc.message or "Forbidden") from None
+            raise _AuthChallenge(401, self.scopes, "invalid_token" if has_token else None, "Unauthorized") from None
+        if principal is None or principal is False:
+            raise _AuthChallenge(401, self.scopes, "invalid_token" if has_token else None, "Unauthorized")
+        if isinstance(principal, dict) and not getattr(self.auth, _FIXED_TOKEN, False) and self.audience is not False:
+            expected = str(self.audience or self.resource_url).rstrip("/")
+            aud = principal.get("aud")
+            values = aud if isinstance(aud, list) else [aud]
+            if expected not in {str(v).rstrip("/") for v in values if v is not None}:
+                log_event("mcp.audience_refused", level=30, expected=expected)
+                raise _AuthChallenge(401, self.scopes, "invalid_token", "The token was not issued for this MCP endpoint")
+        return principal
+
+    def _challenge_response(self, challenge: "_AuthChallenge") -> Response:
+        parts = [f'resource_metadata="{self._metadata_url()}"']
+        if challenge.scopes:
+            parts.append(f'scope="{" ".join(challenge.scopes)}"')
+        if challenge.error:
+            parts.append(f'error="{challenge.error}"')
+        header = "Bearer " + ", ".join(parts)
+        body = p.error_body(None, p.INVALID_REQUEST, challenge.message)
+        return JSONResponse(body, status=challenge.status, headers=[(b"www-authenticate", header.encode("latin-1", "replace"))])
+
     # -- tool calls ------------------------------------------------------------------------
-    async def call_tool(self, params: dict[str, Any], req: Request) -> dict[str, Any]:
+    async def call_tool(self, params: dict[str, Any], req: Request, *, principal: Any = None) -> dict[str, Any]:
         name = params.get("name")
         tool = self.tools.get(name) if isinstance(name, str) else None
         if tool is None:
@@ -382,6 +510,8 @@ class MCPServer:
         unknown = sorted(set(arguments) - allowed)
         if unknown:
             return _tool_error(f"Unknown arguments: {', '.join(unknown)}. This tool takes: {', '.join(sorted(allowed)) or 'no arguments'}.")
+        if tool.body_key and tool.body_key in tool.input_schema.get("required", []) and arguments.get(tool.body_key) is None:
+            return _tool_error(f"Missing required arguments: {tool.body_key}.")
         missing = [n for n in tool.path_params if arguments.get(n) is None]
         if missing:
             return _tool_error(f"Missing required arguments: {', '.join(missing)}.")
@@ -391,8 +521,28 @@ class MCPServer:
             status, resp_headers, body, truncated = await asyncio.wait_for(self._send(tool, arguments, req), timeout=self.timeout)
         except asyncio.TimeoutError:
             log_event("mcp.tool_timeout", level=30, tool=tool.name, timeout=self.timeout)
+            self._audit(req, principal, tool, arguments, status=504, outcome="failure")
             return _tool_error(f"The tool took longer than {self.timeout:g} seconds and was stopped.")
+        outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
+        self._audit(req, principal, tool, arguments, status=status, outcome=outcome)
+        if self.auth is not None and status == 401:
+            raise _AuthChallenge(401, self.scopes, "invalid_token", "The route refused the token")
+        if self.auth is not None and status == 403 and tool.scopes:
+            raise _AuthChallenge(403, tool.scopes, "insufficient_scope", f"The {tool.name} tool needs these scopes: {' '.join(tool.scopes)}")
         return self._result(status, resp_headers, body, truncated)
+
+    def _audit(self, req: Request, principal: Any, tool: MCPTool, arguments: dict[str, Any], *, status: int, outcome: str) -> None:
+        audit = getattr(self.app, "_audit", None)
+        if audit is None:
+            return
+        audit.record_nowait(
+            "mcp.tool_call",
+            actor=principal,
+            target=tool.name,
+            outcome=outcome,
+            request=req,
+            details={"route": tool.route_name, "method": tool.method, "status": status, "arguments": dict(arguments)},
+        )
 
     def _build_path(self, tool: MCPTool, arguments: dict[str, Any]) -> str:
         out = []
@@ -423,8 +573,9 @@ class MCPServer:
             headers.append((b"content-type", b"application/json"))
             headers.append((b"content-length", str(len(body)).encode("ascii")))
         outer = req.scope
+        passed = {b"authorization", b"host", *(h.encode("latin-1") for h in self.forward_headers)}
         for key, value in outer.get("headers", []):
-            if key.lower() in (b"authorization", b"host"):
+            if key.lower() in passed:
                 headers.append((key.lower(), value))
         scope: dict[str, Any] = {
             "type": "http",
@@ -516,6 +667,40 @@ class MCPServer:
 
 class _MethodNotFound(Exception):
     pass
+
+
+class _AuthChallenge(Exception):
+    def __init__(self, status: int, scopes: Iterable[str], error: Optional[str], message: str):
+        super().__init__(message)
+        self.status = status
+        self.scopes = tuple(scopes)
+        self.error = error
+        self.message = message
+
+
+def fixed_token_auth(token: str, *, subject: str = "fixed-token", scopes: Iterable[str] = ()) -> Callable[..., Any]:
+    """An ``auth`` for ``add_mcp()`` that accepts one fixed bearer token, for tests and local work.
+
+    The endpoint logs a warning at startup when it uses one. Routes still run their own
+    dependencies, so a route behind ``jwt_auth`` still needs a JWT.
+    """
+    import hmac
+
+    if not token or len(token) < 16:
+        raise ValueError("fixed_token_auth needs a token of at least 16 characters")
+    expected = f"Bearer {token}".encode("utf-8")
+    principal = {"sub": subject, "scope": " ".join(scopes)}
+
+    async def check(req: Request) -> Any:
+        given = req.headers.get("authorization", "").encode("utf-8")
+        if not given:
+            raise HTTPError(401, "Missing Authorization header")
+        if not hmac.compare_digest(given, expected):
+            raise HTTPError(401, "Invalid token")
+        return dict(principal)
+
+    setattr(check, _FIXED_TOKEN, True)
+    return check
 
 
 class _InvalidParams(Exception):
