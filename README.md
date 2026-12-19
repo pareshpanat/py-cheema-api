@@ -142,6 +142,24 @@ Grouped by what most APIs reach for first. Coming from FastAPI? See [MIGRATION.m
 
 ## What's New
 
+### v1.2.0
+
+Agent tools: an app can now serve chosen routes, functions, data and ops info to Claude and other AI agents over the Model Context Protocol (MCP). It is off until you call `app.add_mcp()`, needs no extra packages, and every tool call runs through your app as an ordinary request, so your auth, scopes, roles, validation, middleware, rate limits and audit log all apply. See `docs/mcp.md`.
+
+- **Routes as tools:** `app.add_mcp("/mcp")` plus `@mcp.expose()` on a route, or `include=[...]`, `include_tags=[...]` and `include_paths=["/reports/*"]`, with `exclude=[...]` to keep routes out. Names, descriptions and input and output schemas come from the route and its docstring. Only GET and HEAD routes can be tools unless you pass `allow_writes=True` and mark the write route with `@mcp.expose()`.
+- **Signing in:** `auth=` makes the endpoint itself need a token. It serves OAuth protected resource metadata, answers 401 and 403 with `WWW-Authenticate` challenges and checks a JWT's audience. Routes still run their own auth. `fixed_token_auth()` is there for tests and local work.
+- **Tools, resources and prompts:** `@mcp.tool()` for functions that aren't routes, `@mcp.resource("orders://recent")` and `@mcp.expose_resource()` for read-only data (with row caps and CSV), and `@mcp.prompt()` for ready-made prompts.
+- **Ops, jobs and commands:** `mcp.add_ops(actuator)` offers health, info, metrics, circuit breakers and more as read-only tools under the actuator's own auth. `mcp.add_jobs()` lists scheduled jobs and job queues, with `allow_run=True` to run a job now. `mcp.add_commands([...])` offers `@app.command()` functions.
+- **Local agents and checks:** `cheema mcp main:app` serves the endpoint over stdio for agents that start a local command, and `cheema mcp main:app --check` lists the tools and warns about likely problems, such as more than 40 tools or write tools with no `auth=`.
+- **Testing:** `cheema.testing.MCPTestClient` calls tools, resources and prompts in tests the way an agent does.
+- **Safety defaults:** nothing is exposed until you choose it, replies are capped at 256 KB, calls stop after 30 seconds, requests from browser origins you haven't listed are refused, and each tool call is recorded as an `mcp.tool_call` audit event when an audit log is on.
+
+The endpoint speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25).
+
+#### Upgrading from 1.1.1
+
+Nothing changes unless you call `app.add_mcp()`. There are no breaking changes, and the two known WebSocket issues below are still open.
+
 ### v1.1.1
 
 A security release. A review of 1.1.0 found 13 problems, three of them serious, and all are fixed. Upgrade if you serve static files, use `ResponseCacheMiddleware`, or use `CORSMiddleware` with credentials.
@@ -352,10 +370,10 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.1.1
+- Current status: v1.2.0
 
 ## Known issues
-These affect v1.1.1 and earlier. Each has a workaround you can use now.
+These affect v1.2.0 and earlier. Each has a workaround you can use now.
 
 - **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
 
