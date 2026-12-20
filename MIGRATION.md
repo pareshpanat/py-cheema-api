@@ -126,7 +126,7 @@ read it as `request.app.state.pool`, not `request.state.pool`.
 **Validation error shape.** If you use the native `Model`/`field()` path
 instead of Pydantic, error responses follow py-cheema-api's own schema, not
 Pydantic's `ValidationError` format. If your client code parses 422 error
-bodies, check `docs/api-reference.md` for the exact shape before dropping the
+bodies, check the [API reference](https://pycheemaapi.devconsole.org/docs/api-reference/) for the exact shape before dropping the
 Pydantic extra.
 
 **Settings/env config.** FastAPI apps often hand-roll config loading.

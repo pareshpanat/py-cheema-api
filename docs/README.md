@@ -1,9 +1,11 @@
 # py-cheema-api Docs
 
+Published docs: https://pycheemaapi.devconsole.org/
+
 PyPI package: https://pypi.org/project/py-cheema-api/
 
 ## Tracks
-- Home (GitHub Pages entry): `index.md`
+- Home: `index.md`
 - Complete API Reference: `api-reference.md`
 - Tutorial: `tutorial.md`
 - Advanced: `advanced.md`
@@ -26,10 +28,3 @@ PyPI package: https://pypi.org/project/py-cheema-api/
 - Agent tools (MCP): `mcp.md`
 - Production mode and security helpers: `production.md`
 - Why py-cheema-api: `why-py-cheema-api.md`
-
-## Publish on GitHub Pages
-
-1. Commit and push `docs/*`.
-2. In GitHub repository settings, open **Pages**.
-3. Set source to your branch and `/docs` folder.
-4. Use `docs/index.md` as the entry page.

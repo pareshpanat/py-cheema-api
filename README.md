@@ -2,6 +2,8 @@
 
 py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-only) with a focus on predictable performance.
 
+Documentation: https://pycheemaapi.devconsole.org/
+
 ## Features
 
 ### Routing
@@ -147,7 +149,7 @@ py-cheema-api is a small, fast ASGI web framework built from scratch (stdlib-onl
 
 ### v1.2.1
 
-A security check for production, new security helpers, guards for apps that call a language model, tools from other MCP servers with presets for Databricks Genie and Snowflake Cortex, and fixes to the MCP endpoint from 1.2.0. See `docs/production.md` and `docs/mcp.md`.
+A security check for production, new security helpers, guards for apps that call a language model, tools from other MCP servers with presets for Databricks Genie and Snowflake Cortex, and fixes to the MCP endpoint from 1.2.0. See [Production mode](https://pycheemaapi.devconsole.org/docs/production/) and [Agent tools (MCP)](https://pycheemaapi.devconsole.org/docs/mcp/).
 
 Production mode is on when `CHEEMA_ENV` is `production` or `prod`, an active profile is `prod` or `production`, or you pass `Cheema(production=True)`. Attackers now use AI tools to find weak settings within hours of an app going live, and the check shows you those settings first. By default it only logs warnings, so nothing about how your app answers changes:
 
@@ -179,7 +181,7 @@ For MCP: an ops tool that the actuator refuses now returns a tool error instead 
 
 ### v1.2.0
 
-Agent tools: an app can now serve chosen routes, functions, data and ops info to Claude and other AI agents over the Model Context Protocol (MCP). It is off until you call `app.add_mcp()`, needs no extra packages, and every tool call runs through your app as an ordinary request, so your auth, scopes, roles, validation, middleware, rate limits and audit log all apply. See `docs/mcp.md`.
+Agent tools: an app can now serve chosen routes, functions, data and ops info to Claude and other AI agents over the Model Context Protocol (MCP). It is off until you call `app.add_mcp()`, needs no extra packages, and every tool call runs through your app as an ordinary request, so your auth, scopes, roles, validation, middleware, rate limits and audit log all apply. See [Agent tools (MCP)](https://pycheemaapi.devconsole.org/docs/mcp/).
 
 - **Routes as tools:** `app.add_mcp("/mcp")` plus `@mcp.expose()` on a route, or `include=[...]`, `include_tags=[...]` and `include_paths=["/reports/*"]`, with `exclude=[...]` to keep routes out. Names, descriptions and input and output schemas come from the route and its docstring. Only GET and HEAD routes can be tools unless you pass `allow_writes=True` and mark the write route with `@mcp.expose()`.
 - **Signing in:** `auth=` makes the endpoint itself need a token. It serves OAuth protected resource metadata, answers 401 and 403 with `WWW-Authenticate` challenges and checks a JWT's audience. Routes still run their own auth. `fixed_token_auth()` is there for tests and local work.
@@ -237,18 +239,18 @@ Low:
 
 New features, all optional and all on the standard library unless an extra is named:
 
-- **Logs and caching:** JSON logs with `Cheema(log_format="json")`, request and trace IDs on every line, an access log, presets for Datadog, New Relic, Graylog, CloudWatch, Google Cloud and Azure Monitor, per-route caching with `@app.get(..., cache=60)`, and `@cached` for any async function. See `docs/logging-and-caching.md`.
-- **Databases:** `app.add_database(...)` and `use_database()`, with a built-in `SQLiteDatabase` and extras for Postgres, MySQL, SQL Server, Oracle, Redis, MongoDB, DuckDB, Databricks SQL, Snowflake, BigQuery, DynamoDB, Cosmos DB and Firestore. Async SQLAlchemy URLs work with `register_sqlalchemy()`. See `docs/databases.md`.
-- **Versioned SQL migrations:** numbered `V001__name.sql` files, undo files and Python steps, run with `cheema migrate up|down|status|validate|repair` or at startup. See `docs/migrations.md`.
-- **Events across workers:** `@app.on(...)` and `app.emit(...)`, `Broadcast` channels on Redis or Postgres, durable job queues with `cheema worker`, CloudEvents, and brokers for RabbitMQ, SQS, SNS and Azure Service Bus. See `docs/events.md`.
-- **Data and dashboards:** streaming CSV, NDJSON and JSON arrays, DataFrames and query results returned straight from handlers, a login gate for mounted apps and `mount_streamlit()`. See `docs/data-and-dashboards.md`.
-- **Ops endpoints:** `app.add_actuator()` with health, info, metrics, Prometheus, log levels, env, thread dump, routes, startup timing, scheduled tasks, circuit breakers, feature flags, audit events and migrations, plus a small admin dashboard. See `docs/actuator.md`.
-- **Config files and profiles:** `app.toml` and `app-<profile>.toml`, `.env` files, `APP_*` overrides and typed settings checked at startup. See `docs/configuration.md`.
-- **Scheduled jobs:** `@app.every(minutes=5)` and `@app.cron("0 2 * * *")`, run once across workers with a SQLite or Redis lock. See `docs/scheduling.md`.
-- **Retry, timeout, circuit breaker and concurrency limits:** `@retry`, `@timeout`, `CircuitBreaker` and `@bulkhead`, and `HTTPError(..., headers=...)`. See `docs/resilience.md`.
-- **Startup and commands:** a startup banner, `@app.after_startup` hooks and your own `cheema cmd` commands. See `docs/startup-and-commands.md`.
-- **Feature flags:** `app.features` and `require_feature()`, with stable percentage rollouts. See `docs/feature-flags.md`.
-- **Role checks, audit events and translations:** `require_roles()`, `require_scopes()`, `app.audit(...)` and `app.add_translations("locales")`. See `docs/access-control.md`, `docs/audit.md` and `docs/translations.md`.
+- **Logs and caching:** JSON logs with `Cheema(log_format="json")`, request and trace IDs on every line, an access log, presets for Datadog, New Relic, Graylog, CloudWatch, Google Cloud and Azure Monitor, per-route caching with `@app.get(..., cache=60)`, and `@cached` for any async function. See [Logging and caching](https://pycheemaapi.devconsole.org/docs/logging-and-caching/).
+- **Databases:** `app.add_database(...)` and `use_database()`, with a built-in `SQLiteDatabase` and extras for Postgres, MySQL, SQL Server, Oracle, Redis, MongoDB, DuckDB, Databricks SQL, Snowflake, BigQuery, DynamoDB, Cosmos DB and Firestore. Async SQLAlchemy URLs work with `register_sqlalchemy()`. See [Databases](https://pycheemaapi.devconsole.org/docs/databases/).
+- **Versioned SQL migrations:** numbered `V001__name.sql` files, undo files and Python steps, run with `cheema migrate up|down|status|validate|repair` or at startup. See [Migrations](https://pycheemaapi.devconsole.org/docs/migrations/).
+- **Events across workers:** `@app.on(...)` and `app.emit(...)`, `Broadcast` channels on Redis or Postgres, durable job queues with `cheema worker`, CloudEvents, and brokers for RabbitMQ, SQS, SNS and Azure Service Bus. See [Events](https://pycheemaapi.devconsole.org/docs/events/).
+- **Data and dashboards:** streaming CSV, NDJSON and JSON arrays, DataFrames and query results returned straight from handlers, a login gate for mounted apps and `mount_streamlit()`. See [Data and dashboards](https://pycheemaapi.devconsole.org/docs/data-and-dashboards/).
+- **Ops endpoints:** `app.add_actuator()` with health, info, metrics, Prometheus, log levels, env, thread dump, routes, startup timing, scheduled tasks, circuit breakers, feature flags, audit events and migrations, plus a small admin dashboard. See [Actuator](https://pycheemaapi.devconsole.org/docs/actuator/).
+- **Config files and profiles:** `app.toml` and `app-<profile>.toml`, `.env` files, `APP_*` overrides and typed settings checked at startup. See [Configuration](https://pycheemaapi.devconsole.org/docs/configuration/).
+- **Scheduled jobs:** `@app.every(minutes=5)` and `@app.cron("0 2 * * *")`, run once across workers with a SQLite or Redis lock. See [Scheduled jobs](https://pycheemaapi.devconsole.org/docs/scheduling/).
+- **Retry, timeout, circuit breaker and concurrency limits:** `@retry`, `@timeout`, `CircuitBreaker` and `@bulkhead`, and `HTTPError(..., headers=...)`. See [Resilience](https://pycheemaapi.devconsole.org/docs/resilience/).
+- **Startup and commands:** a startup banner, `@app.after_startup` hooks and your own `cheema cmd` commands. See [Startup and commands](https://pycheemaapi.devconsole.org/docs/startup-and-commands/).
+- **Feature flags:** `app.features` and `require_feature()`, with stable percentage rollouts. See [Feature flags](https://pycheemaapi.devconsole.org/docs/feature-flags/).
+- **Role checks, audit events and translations:** `require_roles()`, `require_scopes()`, `app.audit(...)` and `app.add_translations("locales")`. See [Access control](https://pycheemaapi.devconsole.org/docs/access-control/), [Audit events](https://pycheemaapi.devconsole.org/docs/audit/) and [Translations](https://pycheemaapi.devconsole.org/docs/translations/).
 
 Fixes:
 
@@ -487,29 +489,32 @@ Open:
 
 Complete sample apps, with tests, are in the [py-cheema-api-sample](https://github.com/pareshpanat/py-cheema-api-sample) repository.
 
-## Documentation Tracks
-- Docs home (GitHub Pages entry): `docs/index.md`
-- Complete API reference: `docs/api-reference.md`
-- Tutorial: `docs/tutorial.md`
-- Advanced: `docs/advanced.md`
-- Deployment: `docs/deployment.md`
-- Logging and caching: `docs/logging-and-caching.md`
-- Databases: `docs/databases.md`
-- Events across workers: `docs/events.md`
-- Actuator ops endpoints: `docs/actuator.md`
-- Profiles and config files: `docs/configuration.md`
-- Scheduled jobs: `docs/scheduling.md`
-- Retry, timeout and circuit breaker: `docs/resilience.md`
-- Feature flags: `docs/feature-flags.md`
-- Startup banner, hooks and commands: `docs/startup-and-commands.md`
-- Role and scope checks: `docs/access-control.md`
-- Audit events: `docs/audit.md`
-- Translations: `docs/translations.md`
-- Versioned SQL migrations: `docs/migrations.md`
-- Data and dashboards: `docs/data-and-dashboards.md`
-- Agent tools (MCP): `docs/mcp.md`
-- Security recipes: `docs/security-recipes.md`
-- Why py-cheema-api + benchmark method: `docs/why-py-cheema-api.md`
+## Documentation
+
+Full documentation: https://pycheemaapi.devconsole.org/
+
+- [Complete API reference](https://pycheemaapi.devconsole.org/docs/api-reference/)
+- [Tutorial](https://pycheemaapi.devconsole.org/docs/tutorial/)
+- [Advanced](https://pycheemaapi.devconsole.org/docs/advanced/)
+- [Deployment](https://pycheemaapi.devconsole.org/docs/deployment/)
+- [Logging and caching](https://pycheemaapi.devconsole.org/docs/logging-and-caching/)
+- [Databases](https://pycheemaapi.devconsole.org/docs/databases/)
+- [Events across workers](https://pycheemaapi.devconsole.org/docs/events/)
+- [Actuator ops endpoints](https://pycheemaapi.devconsole.org/docs/actuator/)
+- [Profiles and config files](https://pycheemaapi.devconsole.org/docs/configuration/)
+- [Scheduled jobs](https://pycheemaapi.devconsole.org/docs/scheduling/)
+- [Retry, timeout and circuit breaker](https://pycheemaapi.devconsole.org/docs/resilience/)
+- [Feature flags](https://pycheemaapi.devconsole.org/docs/feature-flags/)
+- [Startup banner, hooks and commands](https://pycheemaapi.devconsole.org/docs/startup-and-commands/)
+- [Role and scope checks](https://pycheemaapi.devconsole.org/docs/access-control/)
+- [Audit events](https://pycheemaapi.devconsole.org/docs/audit/)
+- [Translations](https://pycheemaapi.devconsole.org/docs/translations/)
+- [Versioned SQL migrations](https://pycheemaapi.devconsole.org/docs/migrations/)
+- [Data and dashboards](https://pycheemaapi.devconsole.org/docs/data-and-dashboards/)
+- [Agent tools (MCP)](https://pycheemaapi.devconsole.org/docs/mcp/)
+- [Production mode and security helpers](https://pycheemaapi.devconsole.org/docs/production/)
+- [Security recipes](https://pycheemaapi.devconsole.org/docs/security-recipes/)
+- [Why py-cheema-api + benchmark method](https://pycheemaapi.devconsole.org/docs/why-py-cheema-api/)
 - Migrating from FastAPI: `MIGRATION.md`
 - Benchmark methodology: `BENCHMARKS.md`
 
