@@ -207,5 +207,12 @@
   "InsecureSettingsError",
   "public",
   "auth_check",
-  "rate_limit_key"
+  "rate_limit_key",
+  "LoginGuard",
+  "MemoryAttemptStore",
+  "hash_password",
+  "verify_password",
+  "needs_rehash",
+  "ahash_password",
+  "averify_password"
 ]
