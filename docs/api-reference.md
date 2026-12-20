@@ -1020,10 +1020,6 @@ Guide: [Events across workers](events.md).
   - `load_pydantic_settings(SettingsCls, **kwargs)`
   - `settings_dependency(SettingsCls, cache=True, **kwargs)`
 
-## 12. GitHub Pages Publishing
+## 12. Published Docs
 
-Use `/docs` as the Pages source:
-
-1. Push docs changes to GitHub.
-2. In your repository settings, set **Pages** source to branch `main` (or `master`) and folder `/docs`.
-3. Use `docs/index.md` as landing page and link all sections from there.
+The published docs are at https://pycheemaapi.devconsole.org/

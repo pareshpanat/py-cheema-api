@@ -57,6 +57,7 @@ cheema = "cheema.cli:main"
 
 [project.urls]
 Homepage = "https://pycheemaapi.devconsole.org/"
+Documentation = "https://pycheemaapi.devconsole.org/"
 Repository = "https://github.com/pareshpanat/py-cheema-api"
 Issues = "https://github.com/pareshpanat/py-cheema-api/issues"
 

@@ -1,6 +1,6 @@
 # py-cheema-api Documentation
 
-`py-cheema-api` API docs and usage guide for GitHub Pages publishing from `/docs`.
+`py-cheema-api` API docs and usage guide. The published docs are at https://pycheemaapi.devconsole.org/
 
 ## Start Here
 
