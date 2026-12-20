@@ -8,6 +8,7 @@
 - [Tutorial](tutorial.md)
 - [Advanced](advanced.md)
 - [Security Recipes](security-recipes.md)
+- [Sign-in security](login-security.md)
 - [Logging and Caching](logging-and-caching.md)
 - [Databases](databases.md)
 - [Events across workers](events.md)
