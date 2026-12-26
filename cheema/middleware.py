@@ -901,6 +901,7 @@ class SessionMiddleware:
             token = self._cookie_value(scope.get("headers"))
             scope["cheema.session_dirty"] = False
             scope["cheema.session_clear"] = False
+            scope["cheema.session_rotate"] = False
             if self.backend is None:
                 scope["cheema.session"] = self._decode_payload(token) if token else {}
             else:
@@ -940,6 +941,9 @@ class SessionMiddleware:
                             cookie_val = self._encode_payload(session_data)
                         else:
                             sid = scope.get("cheema.session_id")
+                            if sid and scope.get("cheema.session_rotate"):
+                                await _call_maybe_await(self.backend.delete, sid)
+                                sid = None
                             if not sid:
                                 sid = secrets.token_urlsafe(self.session_id_bytes)
                                 scope["cheema.session_id"] = sid
