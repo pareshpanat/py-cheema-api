@@ -104,6 +104,25 @@ def test_trailing_slash_redirect_configurable():
     assert start["status"] == 404
 
 
+def test_trailing_slash_redirect_sees_routes_added_after_a_request():
+    app = Cheema(redirect_slashes=True)
+
+    @app.get("/first")
+    async def first():
+        return {"ok": True}
+
+    start, _ = asyncio.run(run_http(app, path="/late/"))
+    assert start["status"] == 404
+
+    @app.get("/late")
+    async def late():
+        return {"ok": True}
+
+    start, _ = asyncio.run(run_http(app, path="/late/"))
+    assert start["status"] == 307
+    assert dict(start["headers"])[b"location"] == b"/late"
+
+
 def test_path_converters_int_uuid_path():
     app = Cheema()
     uid = str(uuid4())
