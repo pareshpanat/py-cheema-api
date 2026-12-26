@@ -1,3 +1,6 @@
+import asyncio
+import json
+
 import pytest
 
 from cheema import (
@@ -43,6 +46,8 @@ def fail(guard, times, ip="198.51.100.7", user="ada"):
 
 
 def locked(guard, ip="198.51.100.7", user="ada"):
+    if guard.retry_after(FakeReq(ip), user) <= 0:
+        return None  # only looking: check() would count a try
     try:
         guard.check(FakeReq(ip), user)
     except HTTPError as exc:
@@ -288,3 +293,114 @@ def test_a_login_route_end_to_end():
     # an account that doesn't exist answers exactly like a wrong password, then gets locked too
     assert client.post("/login", json={"username": "nobody", "password": "x"}).status_code == 401
     assert [e.action for e in audit.query(action="auth.lockout")] == ["auth.lockout"]
+
+
+# -- tries running at the same time -------------------------------------------
+
+
+def begin(guard, ip="198.51.100.7", user="ada"):
+    """check() as a route does it, before the password work. Returns the request, or None if refused."""
+    req = FakeReq(ip)
+    try:
+        guard.check(req, user)
+    except HTTPError:
+        return None
+    return req
+
+
+def test_parallel_wrong_passwords_get_no_more_than_the_limit():
+    app = Cheema()
+    guard = LoginGuard()
+    stored = hash_password("correct horse", log_n=10, r=8, p=1)
+    checked = []
+
+    class Credentials(Model):
+        username: str
+        password: str
+
+    @app.post("/login")
+    async def login(body: Credentials, req: Request):
+        guard.check(req, body.username)
+        checked.append(body.password)
+        if not await averify_password(body.password, stored):
+            guard.failure(req, body.username)
+            raise HTTPError(401, "Wrong username or password")
+        guard.success(req, body.username)
+        return {"ok": True}
+
+    async def post(i):
+        body = json.dumps({"username": "ada", "password": f"guess-{i}"}).encode()
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/login", "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")], "client": ("192.0.2.1", 1)}
+        await app(scope, receive, send)
+        return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+    async def burst():
+        return await asyncio.gather(*[post(i) for i in range(60)])
+
+    statuses = asyncio.run(burst())
+    assert sorted(statuses) == [401] * 5 + [429] * 55
+    assert len(checked) == 5
+
+
+def test_a_burst_from_one_address_does_not_lock_the_owner_out():
+    guard, _ = make()
+    tries = [begin(guard) for _ in range(30)]  # all start before any of them fails
+    running = [req for req in tries if req is not None]
+    assert len(running) == 5
+    for req in running:
+        guard.failure(req, "ada")
+    assert locked(guard) is not None
+    assert begin(guard, ip="203.0.113.9") is not None
+
+
+def test_parallel_tries_from_many_addresses_stop_at_the_per_user_limit():
+    guard, _ = make(max_failures_per_user=8)
+    tries = [begin(guard, ip=f"192.0.2.{i}") for i in range(20)]
+    assert len([req for req in tries if req is not None]) == 8
+
+
+def test_a_refusal_for_tries_still_running_does_not_set_a_lock():
+    guard, _ = make()
+    running = [begin(guard) for _ in range(5)]
+    with pytest.raises(HTTPError) as refused:
+        guard.check(FakeReq(), "ada")
+    assert refused.value.headers == {"Retry-After": "1"}
+    assert guard.retry_after(FakeReq(), "ada") == 0.0
+    guard.success(running[0], "ada")
+    assert begin(guard) is not None
+
+
+def test_a_try_is_counted_once_between_check_and_failure():
+    guard, _ = make()
+    counts = []
+    for _ in range(5):
+        req = begin(guard)
+        counts.append(guard.failure(req, "ada"))
+    assert counts == [1, 2, 3, 4, 5]
+    assert begin(guard) is None
+
+
+def test_good_sign_ins_do_not_count_against_the_address():
+    guard, _ = make(max_failures_per_ip=3)
+    for i in range(10):
+        req = begin(guard, user=f"user{i}")
+        assert req is not None
+        guard.success(req, f"user{i}")
+
+
+def test_a_try_that_reports_nothing_stays_counted_until_the_window_ends():
+    guard, clock = make()
+    for _ in range(5):
+        assert begin(guard) is not None
+    assert begin(guard) is None
+    clock.tick(901)
+    assert begin(guard) is not None

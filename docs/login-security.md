@@ -94,7 +94,7 @@ class Credentials(Model):
 
 @app.post("/login")
 async def login(body: Credentials, req: Request):
-    guard.check(req, body.username)                  # 429 while locked, before any password work
+    guard.check(req, body.username)                  # 429 while locked; counts this try
     user = users.get(body.username)
     if not await averify_password(body.password, user and user["hash"]):
         guard.failure(req, body.username)
@@ -105,11 +105,17 @@ async def login(body: Credentials, req: Request):
     return {"ok": True}
 ```
 
+Call `check()` once, before the password is looked at, then `failure()` or `success()`.
+`check()` is where a try is counted, so requests sent at the same moment share one allowance:
+with the default of 5, a sixth parallel guess gets `429` before its password is checked. A try
+that reports neither result (your handler raised in between, say) stays counted as a failed one
+until it is older than `window`.
+
 Turn the parts on when you are ready, without a code change:
 
 | Flag | Turns on | Switch it on with |
 |---|---|---|
-| `auth.lockout` | `check()` refusing locked sign-ins, and `failure()` counting toward a lock | `app.features.set("auth.lockout", True)`, the environment variable `FEATURE_AUTH_LOCKOUT=true`, or `"auth.lockout" = true` under `[features]` in your config |
+| `auth.lockout` | `check()` counting tries and refusing locked sign-ins, and `failure()` setting the lock | `app.features.set("auth.lockout", True)`, the environment variable `FEATURE_AUTH_LOCKOUT=true`, or `"auth.lockout" = true` under `[features]` in your config |
 | `auth.login_audit` | audit events for failures, successes and new locks | `FEATURE_AUTH_LOGIN_AUDIT=true` and the same other ways |
 
 See [Feature flags](feature-flags.md). Without `features=`, both parts are on for as long as you
@@ -142,12 +148,14 @@ proxy's. Otherwise every visitor shares one address count.
 ### Several workers
 
 `MemoryAttemptStore`, the default, keeps counts in the process. With four workers an attacker gets
-four times the allowance. To share counts, pass `store=` any object with these four methods and
-keep the counts in Redis or your database:
+four times the allowance. To share counts, pass `store=` any object with these five methods and
+keep the counts in Redis or your database. `hit` must record and count in one atomic step, or
+parallel requests can slip past the limit:
 
 ```python
 class SharedStore:
-    def hit(self, key: str, window: float, now: float) -> int: ...   # record a failure; return failures in the last `window` seconds
+    def hit(self, key: str, window: float, now: float) -> int: ...   # record a try; return tries in the last `window` seconds
+    def release(self, key: str, at: float) -> None: ...              # remove one try recorded at time `at`
     def lock(self, key: str, until: float) -> None: ...              # lock `key` until then and forget its failures
     def locked_until(self, key: str, now: float) -> float: ...       # the unlock time, or 0.0
     def reset(self, key: str) -> None: ...
@@ -168,7 +176,7 @@ name can't forge a log line. Passwords are never passed to the guard, so they ca
 Refused attempts while locked aren't recorded one by one, so an attacker can't fill the log. Find
 sign-ins with `app.audit.query(action="auth.login.*")`; see [Audit events](audit.md).
 
-A failure from `guard.failure(...)` is counted only while `auth.lockout` is on, so with only the
+A failure reported with `guard.failure(...)` is counted only while `auth.lockout` is on, so with only the
 audit flag on, `failures` is `0`.
 
 ## Limits

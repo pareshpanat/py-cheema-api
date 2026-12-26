@@ -74,7 +74,8 @@ def _as_bytes(password: Union[str, bytes]) -> bytes:
 
 
 def _check_params(log_n: int, r: int, p: int) -> None:
-    if not (1 <= log_n <= _MAX_LOG_N and 1 <= r <= _MAX_R and 1 <= p <= _MAX_P):
+    # scrypt also needs N < 2**(16 * r), which only bites when r is 1.
+    if not (1 <= log_n <= _MAX_LOG_N and 1 <= r <= _MAX_R and 1 <= p <= _MAX_P and log_n < 16 * r):
         raise ValueError(f"scrypt settings out of range: log_n={log_n}, r={r}, p={p}")
     if 128 * (1 << log_n) * r > _MAX_MEMORY:
         raise ValueError("scrypt settings need too much memory")

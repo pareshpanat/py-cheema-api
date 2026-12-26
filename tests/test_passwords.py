@@ -97,3 +97,10 @@ def test_async_versions():
         assert await averify_password("pw", None) is False
 
     asyncio.run(go())
+
+
+def test_settings_scrypt_cannot_run_are_refused_not_raised():
+    assert verify_password("x", "$scrypt$ln=16,r=1,p=1$AAAA$AAAA") is False
+    assert needs_rehash("$scrypt$ln=16,r=1,p=1$AAAA$AAAA") is True
+    with pytest.raises(ValueError, match="out of range"):
+        hash_password("x", log_n=16, r=1)

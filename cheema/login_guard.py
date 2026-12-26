@@ -15,7 +15,7 @@ off until you turn it on:
 
     @app.post("/login")
     async def login(body: Credentials, req: Request):
-        guard.check(req, body.username)                 # 429 while locked
+        guard.check(req, body.username)                 # 429 while locked; counts this try
         user = users.get(body.username)                 # your own user lookup
         if not await averify_password(body.password, user and user["hash"]):
             guard.failure(req, body.username)
@@ -28,9 +28,14 @@ off until you turn it on:
 Flags (turn them on with ``app.features.set(...)``, ``FEATURE_AUTH_LOCKOUT=true`` or the
 ``[features]`` table of your config):
 
-- ``auth.lockout``: ``check()`` refuses locked sign-ins and ``failure()`` counts toward a lock.
+- ``auth.lockout``: ``check()`` counts the try and refuses locked sign-ins, and ``failure()``
+  locks once the limit is reached.
 - ``auth.login_audit``: ``failure()``, ``success()`` and new locks are written to the audit log
   as ``auth.login.failure``, ``auth.login.success`` and ``auth.lockout``.
+
+``check()`` counts each try before the password is looked at, so requests sent in parallel
+can't get past the limit. Follow every ``check()`` with ``failure()`` or ``success()``: a try
+that reports neither stays counted as a failed one.
 
 Without ``features=`` both parts are always on for the guard you made (the audit part only when
 you pass ``audit=``).
@@ -74,9 +79,10 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 class MemoryAttemptStore:
     """Failure counts and locks, kept in this process.
 
-    A store has four methods, so a shared one is easy to write:
-    ``hit(key, window, now)`` records a failure and returns how many fall in the last
-    ``window`` seconds; ``lock(key, until)`` locks ``key`` until that time and forgets its
+    A store has five methods, so a shared one is easy to write:
+    ``hit(key, window, now)`` records a try and returns how many fall in the last
+    ``window`` seconds, in one atomic step; ``release(key, at)`` removes one try recorded at
+    time ``at``; ``lock(key, until)`` locks ``key`` until that time and forgets its
     failures; ``locked_until(key, now)`` returns the unlock time or ``0.0``; ``reset(key)``
     forgets a key.
 
@@ -100,6 +106,18 @@ class MemoryAttemptStore:
             while q and q[0] <= cutoff:
                 q.popleft()
             return len(q)
+
+    def release(self, key: str, at: float) -> None:
+        with self._lock:
+            q = self._hits.get(key)
+            if q is None:
+                return
+            try:
+                q.remove(at)
+            except ValueError:
+                return
+            if not q:
+                del self._hits[key]
 
     def lock(self, key: str, until: float) -> None:
         with self._lock:
@@ -187,6 +205,8 @@ class LoginGuard:
         self.audit_flag = audit_flag
         self.store = store if store is not None else MemoryAttemptStore()
         self._clock = clock
+        # Where a request keeps the tries check() counted until failure() or success().
+        self._slot = f"cheema.login_guard.{id(self)}"
         if features is not None:
             if lockout_flag not in features:
                 features.define(lockout_flag, default=False, description="Lock out repeated failed sign-ins (LoginGuard)")
@@ -215,6 +235,11 @@ class LoginGuard:
         ]
         return [item for item in keys if item[2] is not None]
 
+    def _held(self, req: Any) -> dict[str, list[tuple[int, float]]]:
+        """Store key to ``(count, time)`` of the tries this request has counted and not yet reported."""
+        scope = getattr(req, "scope", None)
+        return scope.setdefault(self._slot, {}) if isinstance(scope, dict) else {}
+
     # -- the three calls your login route makes ----------------------------
 
     def retry_after(self, req: Any, username: Any) -> float:
@@ -226,14 +251,40 @@ class LoginGuard:
         return max(0.0, until - now)
 
     def check(self, req: Any, username: Any) -> None:
-        """Raise ``HTTPError(429)`` with ``Retry-After`` when this sign-in is locked. Call it before checking the password."""
+        """Count this try, or raise ``HTTPError(429)`` with ``Retry-After`` when it isn't allowed.
+
+        Call it once, before checking the password, then report the result with ``failure()``
+        or ``success()``. Counting happens here so that requests running at the same time
+        share one allowance. A refused try is not counted.
+        """
+        if not self.lockout_enabled:
+            return
         wait = self.retry_after(req, username)
         if wait > 0:
-            raise HTTPError(
-                429,
-                "Too many failed sign-in attempts. Try again later.",
-                headers={"Retry-After": str(max(1, math.ceil(wait)))},
-            )
+            self._refuse(wait)
+        now = self._clock()
+        held = self._held(req)
+        taken: list[str] = []
+        for _scope_name, key, limit in self._keys(req, username):
+            count = self.store.hit(key, self.window, now)
+            taken.append(key)
+            held.setdefault(key, []).append((count, now))
+            # A lock may have been set since retry_after() looked.
+            until = self.store.locked_until(key, now)
+            if until > now or (limit is not None and count > limit):
+                # Give back what this try took, so a burst from one address doesn't
+                # use up the username's allowance for everyone else.
+                for other in taken:
+                    self.store.release(other, now)
+                    held[other].pop()
+                self._refuse(until - now)
+
+    def _refuse(self, wait: float) -> None:
+        raise HTTPError(
+            429,
+            "Too many failed sign-in attempts. Try again later.",
+            headers={"Retry-After": str(max(1, math.ceil(wait)))},
+        )
 
     def failure(self, req: Any, username: Any, *, reason: str = "bad_credentials") -> int:
         """Record a failed sign-in. Returns the failures so far for this username and address."""
@@ -241,8 +292,10 @@ class LoginGuard:
         count = 0
         locked: list[tuple[str, float]] = []
         if self.lockout_enabled:
+            held = self._held(req)
             for scope_name, key, limit in self._keys(req, username):
-                hits = self.store.hit(key, self.window, now)
+                # check() has usually counted this try already.
+                hits = held[key].pop()[0] if held.get(key) else self.store.hit(key, self.window, now)
                 if scope_name == "user_ip":
                     count = hits
                 if limit is not None and hits >= limit:
@@ -257,9 +310,13 @@ class LoginGuard:
     def success(self, req: Any, username: Any) -> None:
         """Record a good sign-in and clear this username's counts (the address-wide count stays, so spraying still adds up)."""
         if self.lockout_enabled:
+            held = self._held(req)
             for scope_name, key, _limit in self._keys(req, username):
+                attempt = held[key].pop() if held.get(key) else None
                 if scope_name != "ip":
                     self.store.reset(key)
+                elif attempt is not None:
+                    self.store.release(key, attempt[1])  # a good sign-in isn't a failed try
         if self.audit_enabled:
             self._record("auth.login.success", username, "success", req, {})
 
