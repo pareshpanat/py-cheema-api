@@ -269,6 +269,8 @@ class Cheema:
         self.max_body_bytes=max_body_bytes
         self._sem=asyncio.Semaphore(max_concurrency)
         self._routes=[]
+        self._route_keys_cache: set[tuple[str, str]] = set()
+        self._route_keys_size = 0
         self._route_by_handler={}
         self._openapi_cache=None
         self._title=title
@@ -2031,6 +2033,13 @@ class Cheema:
             return ProblemDetailsResponse.from_payload(problem_from_error(status, message, instance=path), encoders=self._json_encoders)
         return JSONResponse({"error": message}, status=status, encoders=self._json_encoders)
 
+    def _route_keys(self) -> set[tuple[str, str]]:
+        # Routes are only ever appended, so the count says when the set is stale.
+        if self._route_keys_size != len(self._routes):
+            self._route_keys_cache = {(r.method, r.path) for r in self._routes}
+            self._route_keys_size = len(self._routes)
+        return self._route_keys_cache
+
     async def _handle(self, req:Request, receive, send)->Response:
         static_res = self._serve_static(req.path, req=req)
         if static_res is not None:
@@ -2039,8 +2048,9 @@ class Cheema:
         if self.redirect_slashes and req.path != "/":
             alt = _alternate_slash_path(req.path)
             if alt:
-                has_exact = any(r.method == req.method and r.path == req.path for r in self._routes)
-                has_alt = any(r.method == req.method and r.path == alt for r in self._routes)
+                keys = self._route_keys()
+                has_exact = (req.method, req.path) in keys
+                has_alt = (req.method, alt) in keys
                 if has_alt and not has_exact:
                     q = req.scope.get("query_string", b"")
                     loc = alt + (("?" + q.decode("latin1")) if q else "")
