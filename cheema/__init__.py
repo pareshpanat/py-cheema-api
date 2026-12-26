@@ -109,6 +109,7 @@ from .jobs import (
 )
 from .jobstore import JobQueue, JobStore, MemoryJobStore, RedisJobStore, SQLiteJobStore
 from .lifespan import app_state_dependency, get_app_state
+from .login_guard import LoginGuard, MemoryAttemptStore
 from .logs import (
     JSONFormatter,
     LoggingMiddleware,
@@ -145,6 +146,13 @@ from .observability import (
     TracingMiddleware,
     get_request_id,
     set_request_id,
+)
+from .passwords import (
+    ahash_password,
+    averify_password,
+    hash_password,
+    needs_rehash,
+    verify_password,
 )
 from .problem import ProblemDetailsResponse
 from .production import (
@@ -346,6 +354,13 @@ __all__ = [
     "Feature",
     "FeatureFlags",
     "require_feature",
+    "LoginGuard",
+    "MemoryAttemptStore",
+    "hash_password",
+    "verify_password",
+    "needs_rehash",
+    "ahash_password",
+    "averify_password",
     "CLICommand",
     "require_roles",
     "require_scopes",

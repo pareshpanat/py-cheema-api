@@ -54,3 +54,5 @@
 - Keep request size limits strict
 - Keep multipart file/part/field limits explicit
 - Log security decisions with request IDs
+
+For passwords, new sessions on sign-in and lockout after repeated failures, see [Sign-in security](login-security.md).

@@ -514,6 +514,7 @@ Full documentation: https://pycheemaapi.devconsole.org/
 - [Agent tools (MCP)](https://pycheemaapi.devconsole.org/docs/mcp/)
 - [Production mode and security helpers](https://pycheemaapi.devconsole.org/docs/production/)
 - [Security recipes](https://pycheemaapi.devconsole.org/docs/security-recipes/)
+- [Sign-in security](https://pycheemaapi.devconsole.org/docs/login-security/)
 - [Why py-cheema-api + benchmark method](https://pycheemaapi.devconsole.org/docs/why-py-cheema-api/)
 - Migrating from FastAPI: `MIGRATION.md`
 - Benchmark methodology: `BENCHMARKS.md`

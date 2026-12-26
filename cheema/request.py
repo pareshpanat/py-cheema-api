@@ -548,10 +548,25 @@ class Request:
         self.scope["cheema.session_dirty"] = True
         self.scope["cheema.session_clear"] = False
 
+    def rotate_session(self):
+        """Give this visitor a new session id and keep their session data. Call it when someone signs in.
+
+        With ``SessionMiddleware(backend=...)`` the session id is kept between requests, so an
+        id an attacker planted in a victim's browser would become the victim's signed-in
+        session. Rotating makes a new id, saves the data under it and deletes the old one.
+        Without a backend the cookie holds the data itself and is re-issued on every change, so
+        this only makes sure it is sent again.
+        """
+        self.scope["cheema.session"] = dict(self.session)
+        self.scope["cheema.session_dirty"] = True
+        self.scope["cheema.session_clear"] = False
+        self.scope["cheema.session_rotate"] = True
+
     def clear_session(self):
         self.scope["cheema.session"] = {}
         self.scope["cheema.session_dirty"] = False
         self.scope["cheema.session_clear"] = True
+        self.scope["cheema.session_rotate"] = False
 
     async def stream(self, receive):
         if self._body is not None:
