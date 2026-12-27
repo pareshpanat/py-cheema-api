@@ -660,8 +660,8 @@ See [Sign-in security](login-security.md).
 - `verify_password(password, stored)`: `True` or `False`, in constant time; never raises. `stored` may be `None` (unknown user), which does the same work and returns `False`.
 - `needs_rehash(stored, *, log_n=16, r=8, p=2)`: `True` when `stored` was made with weaker settings, or is damaged.
 - `ahash_password(...)`, `averify_password(...)`: the same, run in a thread so an `async` handler isn't blocked.
-- `LoginGuard(*, max_failures=5, max_failures_per_ip=30, max_failures_per_user=25, window=900, lockout=900, audit=None, features=None, lockout_flag="auth.lockout", audit_flag="auth.login_audit", store=None)`: `check(req, username)` raises `429` with `Retry-After` while locked; `failure(req, username, *, reason="bad_credentials")` returns the failures counted; `success(req, username)` clears the count; `retry_after(req, username)` returns the seconds left, or `0`. With `features=`, both parts are off until their flag is on.
-- `MemoryAttemptStore(max_keys=100_000)`: the default in-process store. Pass your own `store=` with `hit`, `lock`, `locked_until` and `reset` to share counts between workers.
+- `LoginGuard(*, max_failures=5, max_failures_per_ip=30, max_failures_per_user=25, window=900, lockout=900, audit=None, features=None, lockout_flag="auth.lockout", audit_flag="auth.login_audit", store=None)`: `check(req, username)` counts the try, or raises `429` with `Retry-After` when it isn't allowed; call it once before checking the password. Then call `success(req, username)`, which clears the username's count, or `failure(req, username, *, reason="bad_credentials")`, which returns the failures counted. `retry_after(req, username)` returns the seconds left on a lock, or `0`. With `features=`, both parts are off until their flag is on.
+- `MemoryAttemptStore(max_keys=100_000)`: the default in-process store. Pass your own `store=` with `hit`, `release`, `lock`, `locked_until` and `reset` to share counts between workers.
 
 ### HTTP auth builders
 
