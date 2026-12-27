@@ -38,6 +38,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 ### Security and auth
 - Security primitives: `api_key_auth()`, `bearer_auth()`, `jwt_auth()`, OAuth2 password/auth-code/client-credentials helpers with OpenAPI security schemas
 - Session + CSRF protection primitives (`SessionMiddleware`, `CSRFMiddleware`, CSRF helpers)
+- Sign-in helpers: scrypt password hashing (`hash_password`, `verify_password`), a new session id on sign-in (`request.rotate_session()`) and `LoginGuard`, which locks out repeated failed sign-ins and can record them in the audit log
 - Role and scope checks on routes: `require_roles("admin", user=auth)`, `require_scopes("orders:write")`, any-of or all-of, nested claims and role hierarchies, with scopes shown in OpenAPI
 - Audit events: `app.audit("order.refunded", target=42)` and `@app.audit.audited(...)`, kept in memory, logs, a JSON-lines file or SQLite, searchable at `/actuator/auditevents`
 - A security check in production (`CHEEMA_ENV=production` or a `prod` profile) that warns at startup about weak secrets, open CORS, public docs, MCP without auth and debug settings with the fix for each; opt in to refusing to start, auth on every route unless `@public`, security headers and a host check with `SecurityPolicy.strict()`; `cheema security main:app` runs the check in CI
@@ -146,6 +147,20 @@ Documentation: https://pycheemaapi.devconsole.org/
 - CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
 
 ## What's New
+
+### v1.2.2
+
+Helpers for your sign-in route, and faster routing for apps with many routes. See [Sign-in security](https://pycheemaapi.devconsole.org/docs/login-security/).
+
+- **Password hashing:** `hash_password()`, `verify_password()` and `needs_rehash()` use scrypt from the standard library, with `ahash_password()` and `averify_password()` for async handlers. `verify_password(password, None)` does the same work for an unknown user, so a missing account isn't faster to refuse.
+- **New session on sign-in:** `request.rotate_session()` gives a new session id and keeps the data, so a session id planted before sign-in stops working when you use a server-side session backend (session fixation).
+- **Login guard:** `LoginGuard` answers 429 with `Retry-After` after repeated failed sign-ins, counted per username and address, per address and per username, and records `auth.login.*` and `auth.lockout` audit events. With `features=app.features`, both parts are off until you turn on `auth.lockout` and `auth.login_audit`.
+- **How tries are counted:** call `guard.check()` once before you check the password, then `guard.success()` or `guard.failure()`. `check()` counts the try right away, so requests sent in parallel can't get past the limit. A try that reports neither, for example because your handler raised in between, still counts toward the limit until the window ends (15 minutes by default).
+- **Faster routing:** the trailing-slash check no longer reads the whole route list on every request, so request time no longer grows with the number of routes. Responses and redirects are unchanged.
+
+#### Upgrading from 1.2.1
+
+There are no breaking changes. The sign-in helpers do nothing until your code calls them.
 
 ### v1.2.1
 
@@ -407,10 +422,10 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.2.1
+- Current status: v1.2.2
 
 ## Known issues
-These affect v1.2.1 and earlier. Each has a workaround you can use now.
+These affect v1.2.2 and earlier. Each has a workaround you can use now.
 
 - **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
 
