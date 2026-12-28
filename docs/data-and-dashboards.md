@@ -111,17 +111,17 @@ Cheema moves and serves rows. It does not filter, group, join or compute on them
 
 ### Streaming export compared with pandas
 
-Exporting 1,000,000 rows of four columns (int, string, float, bool) from a Python generator, Python 3.13, median of 3 runs, one machine, written to a null sink. Reproduce with `python benchmarks/bench_data_export.py`.
+Exporting 1,000,000 rows of four columns (int, string, float, bool) from a Python generator, Python 3.13, the middle of five sets of runs on one shared VM, written to a null sink. Reproduce with `python benchmarks/bench_data_export.py`.
 
 | | Cheema | pandas 3.1 (build DataFrame, then write) |
 |---|---:|---:|
-| CSV | 1.77 s | 1.56 s |
-| NDJSON | 3.92 s | 1.33 s |
-| Peak memory | 30 MB | 855 MB |
-| Installed size | about 1.2 MB, no dependencies | about 98 MB for pandas and numpy |
+| CSV | 4.4 s | 3.4 s |
+| NDJSON | 9.2 s | 2.7 s |
+| Peak memory | 34 MB | 810 MB |
+| Installed size | about 1.2 MB, no dependencies | about 96 MB for pandas and numpy |
 
-- Memory is the difference: Cheema's peak stayed at about 30 MB however many rows it wrote, while pandas needs the whole table in memory first.
-- CSV takes about the same time. pandas is about 3x faster at NDJSON, and faster whenever the data is already in a DataFrame.
+- Memory is the difference: Cheema's peak stayed at about 34 MB however many rows it wrote, while pandas needs the whole table in memory first.
+- pandas is faster at CSV, by about 1.2x to 1.5x between runs. It is about 3.4x faster at NDJSON, and faster whenever the data is already in a DataFrame.
 - Cheema's CSV uses `\r\n` line endings, so the same rows are about 3% larger than pandas's output.
 - This measures export only, on one machine and schema. It is not a comparison of compute.
 

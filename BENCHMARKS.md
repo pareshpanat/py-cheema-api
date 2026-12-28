@@ -110,27 +110,35 @@ scrutiny of its numbers.
 
 ## Published results: py-cheema-api vs FastAPI
 
-Sandbox run, py-cheema-api and FastAPI both served by uvicorn on the same
-machine, one at a time, sync handlers. Higher req/s is better; lower p99 is
-better.
+Measured 2026-12-28: py-cheema-api 1.2.2 plus the route fallback fix, and
+FastAPI 0.169.1 with pydantic 2.14, both served by uvicorn 0.55.0 (one worker,
+access log off, no uvloop or httptools), sync handlers, Python 3.13 on a shared
+4-core cloud VM (Xeon, 2.1 GHz). Each server was pinned to one core and the load
+generator (64 keep-alive connections) to the other three. The two frameworks
+took turns, scenario by scenario, for 15 rounds. Higher req/s is better; lower
+p99 is better.
 
 | Scenario | Cheema req/s | FastAPI req/s | Ratio | p99 ms (Cheema / FastAPI) |
 |---|---:|---:|---:|---:|
-| `GET /hello` | 9,951 | 6,920 | 1.44x | 14 / 15 |
-| Path-param GET | 9,613 | 6,308 | 1.52x | 13 / 16 |
-| Query-param GET | 8,689 | 5,652 | 1.54x | 15 / 17 |
-| Small POST (2 fields) | 8,935 | 5,609 | 1.59x | 16 / 18 |
-| Large POST (about 2 KB, nested) | 5,701 | 3,641 | 1.57x | 22 / 36 |
-| 100-row JSON list | 2,545 | 1,290 | 1.97x | 50 / 80 |
+| `GET /hello` | 3,093 | 2,770 | 1.15x | 40 / 41 |
+| Path-param GET | 3,326 | 2,626 | 1.23x | 40 / 44 |
+| Query-param GET | 2,995 | 2,363 | 1.26x | 33 / 49 |
+| Small POST (2 fields) | 2,730 | 2,291 | 1.15x | 48 / 50 |
+| Large POST (about 2 KB, nested) | 2,048 | 1,877 | 1.13x | 57 / 68 |
+| 100-row JSON list | 1,461 | 683 | 1.86x | 75 / 135 |
 
 Reading the table:
 
-- Cheema is about 1.4x to 2.0x faster than FastAPI on every scenario above,
-  with equal or lower p99 latency.
-- **Only the ratios are meaningful.** The load generator ran on the same CPU as
-  the server, so absolute req/s is lower than a dedicated rig would give.
+- Cheema was about 1.1x to 1.3x faster than FastAPI on the small requests and
+  about 1.9x faster on the 100-row list, with equal or lower p99 latency.
+- Ratio is the median of the round-by-round ratios, so it can differ slightly
+  from dividing the two req/s columns.
+- The machine is shared and noisy. In the middle half of rounds the small
+  request ratios ranged from 1.0x to 1.4x, and the list from 1.8x to 2.2x.
+- **Only the ratios are meaningful.** Absolute req/s depends on the machine.
+- The load generator is not part of this repository.
 - Not measured: real endpoints, database latency, multiple workers, HTTP/2 or
-  TLS, long soak runs, memory, cold start, install footprint.
+  TLS, long soak runs, install footprint.
 
 ### Large request bodies: a regression that was found and fixed
 
@@ -143,7 +151,7 @@ The validator now compiles each `Model`'s field types once into specialised
 closures and falls back to the original path to build error details, so error
 messages and `loc` values are unchanged. Validation of the same body measured
 about 33 µs in a micro-benchmark (down from about 600 µs), which is what moved
-the large-POST row above from 0.56x to 1.57x.
+the large-POST result from 0.56x to 1.57x in that harness.
 
 Models that use `field_validator` / `model_validator` hooks, unions, `Decimal`,
 dataclasses, TypedDicts or pydantic fields still use the general path and do
@@ -156,24 +164,28 @@ still an option, and cheema accepts it.
 `CSVResponse` and `NDJSONResponse`, and through pandas (`DataFrame(rows)` then
 `to_csv` / `to_json(orient="records", lines=True)`). Each engine runs in its own
 subprocess so peak RSS is not shared. 1,000,000 rows of 4 columns (int, string,
-float, bool), Python 3.13, median of 3 runs, null sink, one sandbox machine.
+float, bool), Python 3.13.18 in a fresh virtual environment, pinned to one core,
+null sink, the same VM as above on 2026-12-28. Times are the middle of five sets
+of runs.
 
 | Metric | Cheema | pandas 3.1 |
 |---|---:|---:|
-| CSV, 1M rows | 1.77 s | 1.56 s |
-| NDJSON, 1M rows | 3.92 s | 1.33 s |
-| Peak RSS | 30 MB | 855 MB |
-| Installed size | about 1.2 MB, no dependencies | about 98 MB (pandas and numpy only) |
-| Cold import | about 0.14 s | about 0.27 s |
+| CSV, 1M rows | 4.4 s | 3.4 s |
+| NDJSON, 1M rows | 9.2 s | 2.7 s |
+| Peak RSS | 34 MB | 810 MB |
+| Installed size, without bytecode | about 1.2 MB, no dependencies | about 96 MB (pandas and numpy only) |
+| Cold import | about 0.19 s | about 0.34 s |
 
 Reading the table:
 
 - The win is memory. Cheema streams in batches, so peak memory did not grow
   with the row count, where pandas holds the whole table.
-- CSV is close. pandas is about 12% faster here.
-- **pandas is about 3x faster at NDJSON**, and faster whenever the data is
-  already in a DataFrame. This is a loss and is reported as one.
+- **pandas is faster at CSV**, by about 1.2x to 1.5x between runs.
+- **pandas is about 3.4x faster at NDJSON**, and faster whenever the data is
+  already in a DataFrame. These are losses and are reported as such.
 - Cheema's CSV uses `\r\n`, so its output is about 3% larger for the same rows.
+- Peak RSS depends on the Python environment. With extra packages that load at
+  startup it was about 48 MB.
 - Not measured: network, a real ASGI server, other schemas, wide tables,
   compute (filter, group, join), or other pandas-free libraries.
 - Cheema has no DataFrame or array type, so this is not a pandas or numpy

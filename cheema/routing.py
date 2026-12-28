@@ -91,30 +91,41 @@ class Router:
         if root is None:
             return None
         node=root
-        params={}
+        params: Dict[str,str]={}
         segments=[s for s in path.split("/") if s]
+        end=len(segments)
+        # Places where a literal segment won although a {param} is registered there
+        # too: (node, index, params so far), tried if the literal leads to no route.
+        fallbacks=[]
+        try_static=True
         i=0
-        while i < len(segments):
-            seg = segments[i]
-            nxt=node.static.get(seg)
-            if nxt is not None:
-                node=nxt
-                i += 1
-                continue
-            if node.param is not None:
+        while True:
+            while i < end:
+                seg = segments[i]
+                nxt=node.static.get(seg) if try_static else None
+                try_static=True
+                if nxt is not None:
+                    if node.param is not None:
+                        fallbacks.append((node, i, dict(params)))
+                    node=nxt
+                    i += 1
+                    continue
+                if node.param is None:
+                    break
                 converter = node.param_converter or "str"
                 if converter == "path":
                     params[node.param_name or "param"] = "/".join(segments[i:])
                     node = node.param
-                    i = len(segments)
+                    i = end
                     continue
                 if not _is_valid_converter_value(converter, seg):
-                    return None
+                    break
                 params[node.param_name or "param"]=seg
                 node=node.param
                 i += 1
-                continue
-            return None
-        if node.handler is None:
-            return None
-        return Match(handler=node.handler, params=params)
+            if i == end and node.handler is not None:
+                return Match(handler=node.handler, params=params)
+            if not fallbacks:
+                return None
+            node, i, params = fallbacks.pop()
+            try_static=False
