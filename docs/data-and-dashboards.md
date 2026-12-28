@@ -188,4 +188,4 @@ mount_streamlit(app, "/dash", "dash.py", name="dash", auth=login_required(login_
 
 Run the whole thing as usual with `cheema run app:app` or `uvicorn app:app`. Streamlit reads `.streamlit/config.toml` next to the script, and it keeps some settings process-wide, so mount one Streamlit app per process.
 
-The same `auth=` gate works for NiceGUI, Gradio, a FastAPI admin or any other ASGI app you mount.
+The same `auth=` gate works for NiceGUI, Gradio or any other ASGI app you mount.

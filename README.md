@@ -11,7 +11,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 - `APIRouter` composition with prefixes/tags via `include_router()`
 - Reverse routing with `url_for()` / `url_path_for()` on the app and request, including static mounts and mounted sub-apps
 - API versioning with `app.include_version("v1", router, ...)`, serving versions side by side with `Deprecation`/`Sunset` headers
-- Sub-app mounting via `app.mount("/prefix", sub_app)` and host routing via `app.mount_host("*.example.com", app)`; mounted FastAPI, NiceGUI and other Starlette-based apps get their lifespan and the paths they expect
+- Sub-app mounting via `app.mount("/prefix", sub_app)` and host routing via `app.mount_host("*.example.com", app)`; mounted NiceGUI and other Starlette-based apps get their lifespan and the paths they expect
 
 ### Request parameters and validation
 - Parameter source markers: `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, with `gt`/`ge`/`lt`/`le`/`min_length`/`max_length`/`pattern` constraints shown in OpenAPI
@@ -327,7 +327,7 @@ Annotated parameters and a routing fix:
 
 Fixes:
 
-- Mounted apps: Cheema apps and Starlette-based apps (FastAPI, NiceGUI, ...) mounted with `app.mount()` now get startup and shutdown, and Starlette-based apps get the full path plus `root_path`, so their links, assets and `url_for` work. Options: `mount(..., lifespan=None, full_path=None)`.
+- Mounted apps: Cheema apps and Starlette-based apps (such as NiceGUI) mounted with `app.mount()` now get startup and shutdown, and Starlette-based apps get the full path plus `root_path`, so their links, assets and `url_for` work. Options: `mount(..., lifespan=None, full_path=None)`.
 - `OpenTelemetryTracingHook` continues the caller's trace from the incoming `traceparent` header (server span), instead of starting a new trace for every request.
 - `MemoryCache` evicts the least recently used entry, removes expired entries without scanning the whole cache, runs a `get_or_set` factory only once per key under concurrent requests, and has `sweep()`, `sweep_interval=` and `stats()`.
 - The SQLAlchemy session dependency commits, rolls back and closes in a worker thread instead of blocking the event loop, rolls back (and no longer commits) when the handler raises, and always closes the session even if the commit fails.
@@ -403,7 +403,7 @@ If you removed `from __future__ import annotations` to work around this bug, you
 - Fix: a handler function registered on two paths (for example shared by `/v1` and `/v2`) now serves both instead of 404ing on the first one.
 
 ### v1.0.1
-Parameter and testing fixes — see `MIGRATION.md` for the migration guide:
+Parameter and testing fixes:
 - `HTTPException` alias for `HTTPError`
 - `default=` support on all parameter markers (`Query`, `Header`, `Cookie`, `Form`, `File`, `Host`, `Body`)
 - Pydantic `BaseModel` responses now serialize cleanly instead of being wrapped in an envelope
@@ -531,22 +531,10 @@ Full documentation: https://pycheemaapi.devconsole.org/
 - [Security recipes](https://pycheemaapi.devconsole.org/docs/security-recipes/)
 - [Sign-in security](https://pycheemaapi.devconsole.org/docs/login-security/)
 - [Why py-cheema-api + benchmark method](https://pycheemaapi.devconsole.org/docs/why-py-cheema-api/)
-- Migrating from FastAPI: `MIGRATION.md`
 - Benchmark methodology: `BENCHMARKS.md`
 
 ## Benchmarks
-Sandbox comparison against FastAPI (both on uvicorn, same machine; only the ratios are meaningful):
-
-| Scenario | Cheema req/s | FastAPI req/s | Ratio |
-|---|---:|---:|---:|
-| `GET /hello` | 9,951 | 6,920 | 1.44x |
-| Path-param GET | 9,613 | 6,308 | 1.52x |
-| Query-param GET | 8,689 | 5,652 | 1.54x |
-| Small POST | 8,935 | 5,609 | 1.59x |
-| Large POST (about 2 KB) | 5,701 | 3,641 | 1.57x |
-| 100-row JSON list | 2,545 | 1,290 | 1.97x |
-
-p99 latency and the full caveats are in `BENCHMARKS.md`. To run the regression gate:
+The method and the published results are in `BENCHMARKS.md`. To run the regression gate:
 
 ```bash
 python benchmarks/bench_runtime.py --baseline benchmarks/baseline.json --tolerance 1.20 --gate
