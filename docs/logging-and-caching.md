@@ -29,7 +29,7 @@ The same settings come from the environment through `CheemaSettings` / `Cheema.f
 
 When you run under uvicorn, pass `--no-access-log` so you don't get two access lines per request.
 
-With no `log_format=`, py-cheema-api prints nothing: its loggers have a `NullHandler`, as libraries should.
+With no `log_format=`, py-cheema-api prints nothing: its loggers have a `NullHandler`, as libraries should. The one exception is [production mode](production.md): when nothing else would write its security findings, they are printed to standard error.
 
 ### What a line looks like
 
