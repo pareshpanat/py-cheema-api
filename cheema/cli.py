@@ -230,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
         p.add_argument("--banner", action=argparse.BooleanOptionalAction, default=None, help="print the startup banner (default: on, unless CHEEMA_BANNER is set or JSON logs are on)")
         if name == "run":
-            p.add_argument("--production", action="store_true", help="turn production mode on (sets CHEEMA_ENV=production): safe defaults and a startup check that refuses unsafe settings")
+            p.add_argument("--production", action="store_true", help="turn production mode on (sets CHEEMA_ENV=production): a startup check that warns about unsafe settings (the app refuses to start on them only if its SecurityPolicy says so)")
     return parser
 
 

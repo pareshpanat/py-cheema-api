@@ -1,6 +1,8 @@
 """Production mode: deny by default, the startup check and the default protections."""
 
 import asyncio
+import contextlib
+import io
 import logging
 
 import pytest
@@ -531,3 +533,65 @@ def test_cli_security_command(tmp_path, monkeypatch, capsys):
     assert "error: [route_without_auth]" in capsys.readouterr().out
     assert main(["security", "safe_main:app", "--app-dir", str(tmp_path), "--strict"]) == 0
     assert build_parser().parse_args(["run", "main:app", "--production"]).production is True
+
+
+# -- findings without a logging setup ------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def no_logging_setup(monkeypatch):
+    """Loggers as a new process has them: pytest's own handlers are taken off for the block."""
+    with monkeypatch.context() as patch:
+        patch.setattr(logging.getLogger(), "handlers", [])
+        loggers = {logging.getLogger("cheema"): [logging.NullHandler()], logging.getLogger("cheema.events"): []}
+        levels = {logger: logger.level for logger in loggers}
+        for logger, handlers in loggers.items():
+            patch.setattr(logger, "handlers", handlers)
+            patch.setattr(logger, "propagate", True)
+            patch.setattr(logger, "disabled", False)
+            logger.setLevel(logging.NOTSET)  # setLevel also clears logging's level cache
+        try:
+            yield patch
+        finally:
+            for logger, level in levels.items():
+                logger.setLevel(level)
+
+
+def test_findings_are_printed_once_when_logging_is_not_set_up(monkeypatch, capsys):
+    with no_logging_setup(monkeypatch), TestClient(Cheema(production=True)):
+        pass
+    err = capsys.readouterr().err
+    assert err.count("error: [docs_public] the API docs and schema are open to everyone") == 1
+    assert "warning: [no_allowed_hosts]" in err and "Fix: " in err
+
+
+def test_findings_are_not_printed_when_a_handler_will_write_them(monkeypatch, capsys):
+    stream = io.StringIO()
+    with no_logging_setup(monkeypatch) as patch:
+        patch.setattr(logging.getLogger(), "handlers", [logging.StreamHandler(stream)])
+        with TestClient(Cheema(production=True)):
+            pass
+    assert stream.getvalue().count("the API docs and schema are open to everyone") == 1
+    assert "docs_public" not in capsys.readouterr().err
+
+
+def test_a_raised_logger_level_still_silences_findings(monkeypatch, capsys):
+    with no_logging_setup(monkeypatch):
+        logging.getLogger("cheema").setLevel(logging.CRITICAL)
+        with TestClient(Cheema(production=True)):
+            pass
+    assert "docs_public" not in capsys.readouterr().err
+
+
+def test_nothing_is_printed_outside_production(monkeypatch, capsys):
+    with no_logging_setup(monkeypatch), TestClient(Cheema()):
+        pass
+    assert "security check" not in capsys.readouterr().err
+
+
+def test_a_refusal_prints_the_warnings_and_leaves_the_errors_to_the_exception(monkeypatch, capsys):
+    app = Cheema(production=True, security=SecurityPolicy(startup_check="refuse"))
+    with no_logging_setup(monkeypatch), pytest.raises(InsecureSettingsError, match="docs_public"):
+        asyncio.run(app._run_startup())
+    err = capsys.readouterr().err
+    assert "warning: [no_allowed_hosts]" in err and "docs_public" not in err

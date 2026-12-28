@@ -32,8 +32,9 @@ Production mode is on when any of these holds, checked in this order:
 you whether it is on.
 
 Findings are logged as `security.startup_check` events on the `cheema.events` logger (errors at
-`ERROR`, the rest at `WARNING`). Logging is quiet until you set it up, for example with
-`Cheema(log_format="json")`, so run `cheema security` to see them on the command line.
+`ERROR`, the rest at `WARNING`). If you haven't set up logging (no `logging.basicConfig()`,
+`Cheema(log_format=...)` or handler of your own), they are printed to standard error with their
+fixes, so you still see them. Raising the `cheema` logger's level above them silences them.
 
 ## Before you deploy: `cheema security`
 

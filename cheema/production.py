@@ -20,10 +20,11 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Optional, Union
 
-from .logs import log_event
+from .logs import events_logger, log_event
 
 __all__ = [
     "SecurityPolicy",
@@ -425,6 +426,35 @@ def _check_mode(policy: SecurityPolicy) -> str:
     return policy.startup_check
 
 
+def _events_reach_a_handler() -> bool:
+    """Whether anything is set up to write ``cheema.events`` records (a ``NullHandler`` doesn't)."""
+    current: Optional[logging.Logger] = events_logger
+    while current is not None:
+        if any(not isinstance(h, logging.NullHandler) for h in current.handlers):
+            return True
+        current = current.parent if current.propagate else None
+    return False
+
+
+def _print_if_unlogged(findings: list[SecurityFinding]) -> None:
+    """Print findings to standard error when the app has no logging setup to show them.
+
+    A logger level above a finding's level, a disabled logger or ``logging.disable()`` still
+    silences it.
+    """
+    if _events_reach_a_handler():
+        return
+    shown = [f for f in findings if events_logger.isEnabledFor(logging.ERROR if f.level == "error" else logging.WARNING)]
+    if not shown:
+        return
+    lines = "\n".join(f"{f.level}: {f}" for f in shown)
+    try:
+        sys.stderr.write(f"cheema: the production security check found settings to fix:\n{lines}\n")
+        sys.stderr.flush()
+    except Exception:  # pragma: no cover - a closed or missing stderr must not stop the app
+        pass
+
+
 def apply_production_defaults(app: Any) -> list[SecurityFinding]:
     """Run the startup check and add the default protections. Raises ``InsecureSettingsError``."""
     from .middleware import (
@@ -447,6 +477,8 @@ def apply_production_defaults(app: Any) -> list[SecurityFinding]:
             fix=f.fix,
             items=list(f.items[:20]),
         )
+    # When refusing, the exception below already lists the errors.
+    _print_if_unlogged([f for f in findings if f.level != "error"] if mode == "refuse" else findings)
     if errors and mode == "refuse":
         raise InsecureSettingsError(errors)
 
