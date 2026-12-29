@@ -5,6 +5,7 @@ import inspect
 import json
 import mimetypes
 import os
+import re
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -354,6 +355,15 @@ class SSEEvent:
     retry: Optional[int] = None
     comment: Optional[str] = None
 
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+def _sse_lines(text: str) -> list[str]:
+    """Split only where the SSE format ends a line (not at U+2028 and the like)."""
+    lines = _LINE_BREAK.split(text)
+    if len(lines) > 1 and lines[-1] == "":
+        lines.pop()
+    return lines
+
 def encode_sse_event(event: Any) -> bytes:
     if isinstance(event, bytes):
         if event.endswith(b"\n\n"):
@@ -376,20 +386,20 @@ def encode_sse_event(event: Any) -> bytes:
 
     lines: list[str] = []
     if payload.comment is not None:
-        for line in str(payload.comment).splitlines() or [""]:
+        for line in _sse_lines(str(payload.comment)):
             lines.append(f": {line}")
     if payload.id is not None:
-        lines.append(f"id: {payload.id}")
+        lines.append(f"id: {_LINE_BREAK.sub(' ', str(payload.id))}")
     if payload.event is not None:
-        lines.append(f"event: {payload.event}")
+        lines.append(f"event: {_LINE_BREAK.sub(' ', str(payload.event))}")
     if payload.retry is not None:
         lines.append(f"retry: {int(payload.retry)}")
     data = payload.data
-    if isinstance(data, (dict, list, int, float, bool)) or data is None:
+    if isinstance(data, (dict, list, int, float, bool)) or data is None or is_pydantic_model_instance(data) or (is_dataclass(data) and not isinstance(data, type)):
         text = dumps_json(data)
     else:
         text = str(data)
-    for line in text.splitlines() or [""]:
+    for line in _sse_lines(text):
         lines.append(f"data: {line}")
     return ("\n".join(lines) + "\n\n").encode("utf-8")
 

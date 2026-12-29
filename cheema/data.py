@@ -338,6 +338,7 @@ class NDJSONResponse(StreamingResponse):
         background: Optional[Background] = None,
     ):
         hdrs = _with_filename(headers, filename)
+        hdrs.append((b"x-accel-buffering", b"no"))  # let each line through a proxy as it is written
         self._rows = _Rows(rows, columns, batch_size)
         self._encoders = encoders
         self._batch_size = max(1, int(batch_size))

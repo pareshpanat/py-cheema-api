@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 from contextlib import contextmanager
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlencode
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
+from uuid import uuid4
 
 _UNSET = object()
 
@@ -43,6 +46,39 @@ class TestResponse:
         if not self.content:
             return None
         return json.loads(self.content.decode("utf-8"))
+
+
+def _encode_multipart(data: dict, files: Any) -> tuple[bytes, str]:
+    """``files`` is ``{field: file}`` or ``[(field, file), ...]``, where a file is bytes, an open
+    file, or ``(filename, bytes_or_file, content_type)``."""
+    boundary = "cheema-test-" + uuid4().hex
+    parts: list[bytes] = []
+
+    def part(disposition: str, body: bytes, content_type: str | None = None):
+        head = f"--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\n"
+        if content_type:
+            head += f"Content-Type: {content_type}\r\n"
+        parts.append(head.encode("utf-8") + b"\r\n" + body + b"\r\n")
+
+    def quoted(value: Any) -> str:
+        return str(value).replace("\\", "\\\\").replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+
+    for name, value in data.items():
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            part(f'name="{quoted(name)}"', str(item).encode("utf-8"))
+    for name, value in files.items() if isinstance(files, dict) else files:
+        filename, content_type = getattr(value, "name", name), None
+        if isinstance(value, tuple):
+            filename, value, *rest = value
+            content_type = rest[0] if rest else None
+        if hasattr(value, "read"):
+            value = value.read()
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        filename = str(filename).replace("\\", "/").rsplit("/", 1)[-1]
+        part(f'name="{quoted(name)}"; filename="{quoted(filename)}"', bytes(value), content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream")
+    parts.append(f"--{boundary}--\r\n".encode("ascii"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 class TestClient:
@@ -133,12 +169,29 @@ class TestClient:
                 raise RuntimeError("lifespan shutdown failed")
             await asyncio.sleep(0)
 
-    def request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, json=_UNSET, data=None, content: bytes | str | None = None) -> TestResponse:
+    def request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, json=_UNSET, data=None, content: bytes | str | None = None, files: Any = None, follow_redirects: bool = False) -> TestResponse:
         if json is not _UNSET:
             if json_body is not None:
                 raise TypeError("pass either 'json' or 'json_body', not both")
             json_body = json
-        return self._run(self._request(method, path, headers=headers, params=params, json_body=json_body, data=data, content=content))
+        if files is not None:
+            if json_body is not None or content is not None or (data is not None and not isinstance(data, dict)):
+                raise TypeError("files= goes with a data= dict only")
+            content, content_type = _encode_multipart(data or {}, files)
+            data = None
+            headers = {**(headers or {}), "content-type": content_type}
+        response = self._run(self._request(method, path, headers=headers, params=params, json_body=json_body, data=data, content=content))
+        for _ in range(10 if follow_redirects else 0):
+            location = response.headers.get("location")
+            if response.status_code not in (301, 302, 303, 307, 308) or not location:
+                break
+            url = urlsplit(urljoin("http://testserver" + path, location))
+            path = url.path + (f"?{url.query}" if url.query else "")
+            if response.status_code not in (307, 308) and method.upper() != "HEAD":
+                method, json_body, data, content = "GET", None, None, None
+                headers = {k: v for k, v in (headers or {}).items() if k.lower() != "content-type"}
+            response = self._run(self._request(method, path, headers=headers, json_body=json_body, data=data, content=content))
+        return response
 
     async def _request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, data=None, content: bytes | str | None = None) -> TestResponse:
         hdrs = {k.lower(): v for k, v in (headers or {}).items()}

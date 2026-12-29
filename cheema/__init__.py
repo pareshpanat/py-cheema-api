@@ -185,6 +185,7 @@ from .resilience import (
 )
 from .response import (
     BackgroundTask,
+    BackgroundTasks,
     EventSourceResponse,
     FileResponse,
     HTMLResponse,
@@ -213,8 +214,13 @@ from .scheduler import (
     SQLiteLock,
 )
 from .security import (
+    HTTPBasicCredentials,
     JWKSCache,
+    OAuth2PasswordRequestForm,
     api_key_auth,
+    api_key_cookie,
+    api_key_query,
+    basic_auth,
     bearer_auth,
     csrf_protect,
     csrf_token,
@@ -281,7 +287,13 @@ __all__ = [
     "model_validator",
     "type_validator",
     "api_key_auth",
+    "api_key_cookie",
+    "api_key_query",
+    "basic_auth",
     "bearer_auth",
+    "HTTPBasicCredentials",
+    "OAuth2PasswordRequestForm",
+    "BackgroundTasks",
     "jwt_auth",
     "oauth2_bearer",
     "oauth2_authorization_code",
