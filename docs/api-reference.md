@@ -348,7 +348,7 @@ Each of these can change how a working app answers, so each is off until you swi
 | `reject_unknown_results=True` | Returning an object that would be sent as `<object at 0x...>` is a `500`. |
 | `strict_json=True` | `NaN` and `Infinity` are refused in JSON requests and written as `null` in replies. |
 | `method_not_allowed=True` | A wrong method gets `405` with `Allow`, not `404`. |
-| `require_content_type=True` | A body without the Content-Type the route reads (JSON by default) gets `415`. This stops a plain HTML form from posting to a JSON route. |
+| `require_content_type=True` | A body without the Content-Type the route reads (JSON by default) gets `415`. This stops a plain HTML form from posting to a JSON route. Routes that read raw bytes (`application/octet-stream`) take any type. |
 | `openapi_version="3.1.0"` | The schema is written as OpenAPI 3.1. |
 
 ### Paths

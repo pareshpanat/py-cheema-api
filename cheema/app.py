@@ -923,7 +923,8 @@ class Cheema:
                         in_body = [entry for entry in compiled_body if entry[0] not in out]
                         if not in_body:
                             return out
-                    await check_content_type(req, receive, primary_media)
+                    declared = {entry[6] for entry in in_body if entry[6]}  # several parameters may name one type
+                    await check_content_type(req, receive, declared.pop() if len(declared) == 1 else None)
                     raw = await req.parse_payload(receive, media_type=primary_media)
                     multi = len(in_body) > 1
                     errors: list = []

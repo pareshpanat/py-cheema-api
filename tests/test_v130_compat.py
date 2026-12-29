@@ -228,3 +228,21 @@ def test_a_client_closing_a_websocket_is_not_logged_as_an_error():
 
     _websocket(app, "/ws", [{"type": "websocket.disconnect", "code": 1000}])
     assert [e.status_code for e in events] == [1000]
+
+
+def test_require_content_type_accepts_what_the_route_reads():
+    app = Cheema(require_content_type=True)
+
+    @app.post("/form")
+    def form(a: str = Body(embed=True, media_type="multipart/form-data"), b: str = Body(embed=True, media_type="multipart/form-data")):
+        return [a, b]
+
+    @app.post("/raw")
+    async def raw(data: bytes = Body(default=b"", media_type="application/octet-stream")):
+        return len(data)
+
+    client = TestClient(app)
+    body = b'--x\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--x\r\nContent-Disposition: form-data; name="b"\r\n\r\n2\r\n--x--\r\n'
+    assert client.request("POST", "/form", content=body, headers={"content-type": "multipart/form-data; boundary=x"}).json() == ["1", "2"]
+    assert client.request("POST", "/raw", content=b"{}", headers=JSON).json() == 2
+    assert client.request("POST", "/form", content=body, headers=JSON).status_code == 415

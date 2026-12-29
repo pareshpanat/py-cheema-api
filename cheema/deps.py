@@ -426,6 +426,8 @@ async def check_content_type(req: Any, receive: Any, media_type: Optional[str] =
     if not await req.body(receive):
         return
     expected = (media_type or "application/json").split(";", 1)[0].strip().lower()
+    if expected == "application/octet-stream":  # raw bytes, such as the MCP endpoint: any type will do
+        return
     sent = req.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if sent == expected or (expected == "application/json" and sent.endswith("+json")):
         return
