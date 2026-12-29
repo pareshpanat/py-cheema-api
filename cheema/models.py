@@ -287,8 +287,6 @@ def _build_fast_model(model_cls: type[Model]):
     side effects and must run exactly once).
     """
     mv = _collect_model_validators(model_cls)
-    if _reply_only_fields(model_cls):
-        return None
     if mv["before"] or mv["after"] or _collect_field_validators(model_cls):
         return None
     populate_by_name = _get_populate_by_name(model_cls)
@@ -310,6 +308,8 @@ def _build_fast_model(model_cls: type[Model]):
         alias = fi.alias if fi is not None and fi.alias else None
         steps.append((name, alias, node, is_optional(base_tp), default))
     steps = tuple(steps)
+    reply_only = _reply_only_fields(model_cls)
+    reply_filters: dict[str, Any] = {}
 
     def fast(raw: Any):
         if not isinstance(raw, dict):
@@ -340,6 +340,8 @@ def _build_fast_model(model_cls: type[Model]):
                 out[name] = None
             else:
                 out[name] = node(value)
+        if reply_only and _REPLY.get():
+            _add_reply_only_fields(model_cls, reply_only, reply_filters, raw, out)
         return out
 
     return fast

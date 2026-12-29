@@ -191,6 +191,7 @@ No API was removed. These replies differ from before:
 - A route now answers before the SPA fallback page or a static `404`.
 - A `422` may list more than one error, and a JSON syntax error has a `detail` with the line and column.
 - A required `dict`, list of models or union of models on `POST`, `PUT`, `PATCH` or `DELETE` is read from the body, in handlers and dependencies. A request that sends it in the query string still has it read from there.
+- A wrapped `response_model`, such as `list[User]`, takes longer than before, because every item is now filtered.
 - Server-sent events send pydantic and dataclass data as JSON.
 
 ### v1.2.2

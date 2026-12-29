@@ -30,6 +30,8 @@ def register_json_encoder(tp: type, fn: Encoder):
     _JSON_ENCODERS[tp] = fn
 
 def _find_encoder(value: Any, encoders: Optional[dict[type, Encoder]] = None):
+    if not _JSON_ENCODERS and not encoders:  # the usual case, checked for every value
+        return None
     merged = dict(_JSON_ENCODERS)
     if encoders:
         merged.update(encoders)

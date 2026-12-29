@@ -99,7 +99,7 @@ from .response import (
 )
 from .response_filter import compile_response_filter, wraps_model
 from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
-from .utils import call_callable, run_sync, timeout
+from .utils import call_callable, is_async_callable, run_sync, timeout
 
 if TYPE_CHECKING:
     from typing import Unpack
@@ -209,6 +209,7 @@ class Route:
     max_file_size: Optional[int] = None
     reply_trim: Optional[tuple[Any, Any, bool, bool]] = None
     stream_item: Any = None
+    async_handler: Optional[Handler] = None  # ``handler`` if it is async, so requests don't inspect it again
 
 
 @dataclass(slots=True)
@@ -924,8 +925,9 @@ class Cheema:
                         in_body = [entry for entry in compiled_body if entry[0] not in out]
                         if not in_body:
                             return out
-                    declared = {entry[6] for entry in in_body if entry[6]}  # several parameters may name one type
-                    await check_content_type(req, receive, declared.pop() if len(declared) == 1 else None)
+                    if self.require_content_type:
+                        declared = {entry[6] for entry in in_body if entry[6]}  # several parameters may name one type
+                        await check_content_type(req, receive, declared.pop() if len(declared) == 1 else None)
                     raw = await req.parse_payload(receive, media_type=primary_media)
                     multi = len(in_body) > 1
                     errors: list = []
@@ -950,7 +952,8 @@ class Cheema:
                             out[name] = validator(value, loc_prefix=loc_prefix)
                         except HTTPError as exc:
                             _collect(errors, exc)
-                    _raise_collected(errors)
+                    if errors:
+                        _raise_collected(errors)
                     return out
 
                 validate_body_fn=_vb
@@ -1038,6 +1041,7 @@ class Cheema:
                 max_file_size=max_file_size,
                 reply_trim=reply_trim,
                 stream_item=stream_item,
+                async_handler=fn if is_async_callable(fn) else None,
             )
             self.router.add(method, path, r)
             self._routes.append(r)
@@ -2465,7 +2469,10 @@ class Cheema:
                             cache_hit.headers = [*list(cache_hit.headers or []), *list(hit_sub.headers)]
                         return cache_hit
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
-                res = await call_callable(route.handler, **call_kwargs)
+                if route.handler is route.async_handler:  # unless the handler was swapped since
+                    res = await route.handler(**call_kwargs)
+                else:
+                    res = await call_callable(route.handler, **call_kwargs)
                 returned = res
                 if route.validate_response_fn is not None:
                     if not isinstance(res, Response):
@@ -2684,6 +2691,12 @@ class Cheema:
                 result.prepare_for_request(req.headers, method=req.method)
             return result
         status = int(status_code_override) if status_code_override is not None else 200
+        if response_class_override is None and not self.reject_unknown_results:
+            # The common replies, ahead of the checks for the rarer ones.
+            if isinstance(result, (dict, list)):
+                return JSONResponse(result, status=status, encoders=self._json_encoders)
+            if type(result) is str:
+                return TextResponse(result, status=status)
         if self.reject_unknown_results:
             unknown = _unknown_value(result, self._json_encoders)
             if unknown is not None:
