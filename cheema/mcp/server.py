@@ -781,7 +781,10 @@ class MCPServer:
         if success:
             response = operation["responses"][success[0]]
             schema = response.get("content", {}).get("application/json", {}).get("schema")
-            if schema is not None and _resolve_ref(schema, components).get("type") == "object":
+            # list[Out], dict[str, Out] and the like are filtered but not validated, so a client
+            # that checks replies against a schema could refuse a good one.
+            unchecked = route.response_model is not None and route.validate_response_fn is None and not route.responses and not route.openapi_extra
+            if schema is not None and not unchecked and _resolve_ref(schema, components).get("type") == "object":
                 output_schema = _allow_null_properties(_json_schema(schema, components))
         route_scopes: list[str] = []
         for requirement in operation.get("security", []) or []:
