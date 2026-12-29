@@ -65,7 +65,7 @@ def table_kind(data: Any) -> Optional[str]:
         return None
     if isinstance(data, type):
         return None
-    if hasattr(data, "schema") and (_has(data, "to_batches") or _has(data, "read_next_batch")):
+    if hasattr(data, "schema") and (_has(data, "to_batches") or _has(data, "read_next_batch") or (_has(data, "to_pylist") and hasattr(data, "num_columns"))):
         return "pyarrow"
     if _has(data, "iter_rows") and hasattr(data, "columns"):
         return "polars"
@@ -109,6 +109,9 @@ async def _iter_table(data: Any, kind: str, batch_size: int) -> AsyncIterator[An
             for batch in data.to_batches(max_chunksize=batch_size) if _accepts(data.to_batches, "max_chunksize") else data.to_batches():
                 for row in _batch_rows(batch, columns):
                     yield row
+        elif not _has(data, "read_next_batch"):  # a single RecordBatch
+            for row in _batch_rows(data, columns):
+                yield row
         else:
             while True:
                 try:

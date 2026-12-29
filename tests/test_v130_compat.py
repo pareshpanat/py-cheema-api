@@ -246,3 +246,24 @@ def test_require_content_type_accepts_what_the_route_reads():
     assert client.request("POST", "/form", content=body, headers={"content-type": "multipart/form-data; boundary=x"}).json() == ["1", "2"]
     assert client.request("POST", "/raw", content=b"{}", headers=JSON).json() == 2
     assert client.request("POST", "/form", content=body, headers=JSON).status_code == 415
+
+
+def test_a_single_arrow_record_batch_is_filtered_like_a_table():
+    class Out(Model):
+        a: int
+
+    class Batch:  # what a pyarrow.RecordBatch offers, so pyarrow isn't needed here
+        schema = None
+        column_names = ["a", "secret"]
+        num_columns = 2
+
+        def to_pylist(self):
+            return [{"a": 1, "secret": "s"}]
+
+    app = Cheema()
+
+    @app.get("/x", response_model=list[Out])
+    def x():
+        return Batch()
+
+    assert TestClient(app).get("/x").json() == [{"a": 1}]
