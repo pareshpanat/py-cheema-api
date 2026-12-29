@@ -163,7 +163,7 @@ Fixes for things that went wrong without an error, and the features behind many 
 - Server-sent event `id` and `event` values can't add fields to the stream.
 - `204` replies have no `null` body, `bytes` are sent as bytes, and generators are streamed as JSON Lines.
 - The docs pages escape their title and work behind a proxy path.
-- A badly formed or very deeply nested JSON body is a `422` that says where.
+- A badly formed JSON body is a `422` that says where, and a body nested too deeply to parse is a `422` instead of a `500`.
 - Production warnings show even when logging isn't set up, and `cheema run --production` help says what it does.
 
 **Added**
