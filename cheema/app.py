@@ -59,7 +59,7 @@ from .logs import (
     log_event,
 )
 from .middleware import MiddlewareStack
-from .models import Model, compile_model_validator, compile_type_validator
+from .models import _REPLY, Model, compile_model_validator, compile_type_validator
 from .mounts import MountedLifespan, is_starlette_app
 from .openapi import build_openapi
 from .problem import ProblemDetailsResponse, problem_from_error
@@ -731,7 +731,11 @@ class Cheema:
                 def _vr(obj:Any):
                     if obj is None or not isinstance(obj,dict):
                         raise HTTPError(500,"Response must be a JSON object for response_model")
-                    return rv(obj)
+                    token = _REPLY.set(True)
+                    try:
+                        return rv(obj)
+                    finally:
+                        _REPLY.reset(token)
                 validate_resp=_vr
             elif model is not None and is_pydantic_model_class(model):
                 def _vr_pyd(obj: Any):

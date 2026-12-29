@@ -41,7 +41,7 @@ from typing import (
 
 from .annotations import class_annotations, inherited_annotations, is_unresolved
 from .data import is_table, iter_rows, table_columns
-from .models import FieldInfo, Model, _discriminator_tags_for_arg
+from .models import FieldInfo, Model, _discriminator_tags_for_arg, _model_config
 from .pydantic_compat import is_pydantic_model_class, is_pydantic_model_instance
 from .response import _find_encoder
 
@@ -153,7 +153,9 @@ def _field_types(cls: Any, typevars: dict[Any, Any]) -> tuple[dict[str, Any], bo
         return out, cls.model_config.get("extra") == "allow"
 
     if issubclass(cls, Model):
-        for name, ann in inherited_annotations(cls).items():
+        # inherit_fields=False keeps a model to its own fields; otherwise parents' fields count.
+        inherit = _model_config(cls).get("inherit_fields", True)
+        for name, ann in (inherited_annotations if inherit else class_annotations)(cls).items():
             if ann is ClassVar or get_origin(ann) is ClassVar:
                 continue
             info = getattr(cls, name, None)

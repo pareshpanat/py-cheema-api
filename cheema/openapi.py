@@ -8,9 +8,8 @@ from collections import abc
 from typing import Annotated, Any, Dict, Set, Union, get_args, get_origin
 from uuid import UUID
 
-from .annotations import class_annotations
 from .deps import Param, ParamSpec, callable_plan
-from .models import Model, model_to_json_schema, type_to_schema
+from .models import Model, _model_fields, model_to_json_schema, type_to_schema
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
 from .request import UploadFile
 from .response_filter import wraps_model
@@ -81,7 +80,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             done.add(model)
             if isinstance(model, type) and issubclass(model, Model):
                 components["schemas"][model.__name__] = model_to_json_schema(model)
-                for _, tp in class_annotations(model).items():
+                for _, tp in _model_fields(model).items():
                     for nested in _find_models(tp):
                         if nested not in done:
                             seen.add(nested)

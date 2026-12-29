@@ -625,6 +625,26 @@ Optional compatibility:
 
 - If `pydantic>=2` is installed, `pydantic.BaseModel` can also be used for request bodies and `response_model`.
 
+### Models that inherit from models
+
+Replies sent through `response_model` keep the fields of parent models:
+
+```python
+class Record(Model):
+    id: int
+
+class User(Record):
+    name: str
+
+@app.get("/me", response_model=User)
+def me():
+    return {"id": 1, "name": "Ada", "password": "x"}  # sends id and name
+```
+
+Request bodies and the OpenAPI schema use only the model's own fields unless you set `model_config = {"inherit_fields": True}` on the model or a parent. Parent fields are then validated, required when they have no default, and listed in the schema. With `False`, parent fields are ignored in replies too.
+
+Without `True`, parent fields are copied into a `response_model=User` reply as returned: they are not validated, and field validators don't run on them.
+
 ### What `response_model` sends
 
 `response_model=Out` validates the reply and sends only the fields of `Out`.
