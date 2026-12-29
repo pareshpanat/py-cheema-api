@@ -135,7 +135,8 @@ def test_bad_json_says_where_and_deep_json_is_not_a_500():
     bad = client.request("POST", "/x", content=b'{\n "a": }', headers={"content-type": "application/json"})
     assert bad.status_code == 422 and bad.json()["detail"]["line"] == 2
     deep = b'{"a":' * 100_000 + b"1" + b"}" * 100_000
-    assert client.request("POST", "/x", content=deep).status_code in (413, 422)
+    # Python 3.14+ can parse this depth, so it may be accepted; older versions refuse it.
+    assert client.request("POST", "/x", content=deep).status_code in (200, 413, 422)
 
 
 def test_strict_json():
