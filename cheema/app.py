@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+import warnings
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, is_dataclass
 from datetime import date, datetime, timezone
@@ -24,9 +25,16 @@ from typing import (
 )
 from urllib.parse import quote
 
-from .annotations import signature
+from .annotations import is_unresolved, resolved_return, signature
 from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
-from .data import is_table, pick_format, table_response
+from .data import (
+    CSVResponse,
+    JSONArrayResponse,
+    NDJSONResponse,
+    is_table,
+    pick_format,
+    table_response,
+)
 from .databases.base import check_database
 from .deps import (
     DependencyGroup,
@@ -72,6 +80,7 @@ from .pydantic_compat import (
 )
 from .request import Request, State, WebSocket
 from .response import FileResponse, HTMLResponse, JSONResponse, Response, TextResponse
+from .response_filter import compile_response_filter, wraps_model
 from .routing import Router, _is_valid_converter_value, _parse_param_segment
 from .utils import call_callable, timeout
 
@@ -150,6 +159,8 @@ class Route:
     response_model: Optional[Any] = None
     status_code: Optional[int] = None
     validate_response_fn: Optional[Callable] = None
+    response_filter_fn: Optional[Callable] = None
+    response_model_derived: bool = False
     include_in_schema: bool = True
     internal: bool = False
     tags: list[str] | None = None
@@ -195,6 +206,25 @@ def _database_info(db: Any) -> dict[str, Any]:
     return {"backend": type(db).__name__}
 
 
+def _filter_response(shape: Callable[[Any], Any], result: Any, response_class: Optional[type]) -> Any:
+    """Apply a ``response_model`` filter without changing which kind of reply the client gets."""
+    if isinstance(result, Response):
+        return result
+    streams_rows = response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
+    if is_table(result):
+        return result if response_class is not None and not streams_rows else shape(result)
+    if streams_rows and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
+        return shape.rows(result)
+    filtered = shape(result)
+    if filtered is result:
+        return result
+    # _to_response sends anything that isn't a JSON value as {"ok": true, "result": ...}.
+    plain = result is None or isinstance(result, (dict, list, int, float, str)) or is_pydantic_model_instance(result)
+    if response_class is None and not plain and isinstance(filtered, (dict, list)):
+        return {"ok": True, "result": filtered}
+    return filtered
+
+
 class APIRouter:
     def __init__(self, *, prefix: str = "", tags: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
         if prefix and not prefix.startswith("/"):
@@ -209,7 +239,9 @@ class APIRouter:
             merged_tags = list(dict.fromkeys([*self.tags, *(tags or [])]))
             merged_dependencies = [*self.dependencies, *_normalize_dependencies(dependencies)]
             # include_router() runs elsewhere, so resolve while these names are in scope.
-            prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in merged_dependencies)], types_=[response_model])
+            localns = sys._getframe(1).f_locals
+            returns = resolved_return(fn, localns)
+            prepare_annotations(localns, calls=[fn, *(d.call for d in merged_dependencies)], types_=[response_model, returns if wraps_model(returns) else None])
             self._routes.append(RouteDef(method=method.upper(), path=path, handler=fn, name=name, operation_id=operation_id, response_model=response_model, status_code=status_code, include_in_schema=include_in_schema, internal=internal, tags=merged_tags or None, summary=summary, description=description, responses=responses, security=security, deprecated=deprecated, callbacks=callbacks, webhooks=webhooks, examples=examples, response_description=response_description, openapi_extra=openapi_extra, dependencies=merged_dependencies or None, response_class=response_class, cache=cache))
             return fn
         return deco
@@ -259,8 +291,12 @@ def _sri_attrs(url: str) -> str:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False):
         self.router=Router()
+        # list[Out], Out | None and other shapes around a model send only the model's fields.
+        self.filter_response_containers = bool(filter_response_containers)
+        # Treat a handler's ``-> Out`` annotation as response_model=Out when none is given.
+        self.response_model_from_annotation = bool(response_model_from_annotation)
         self.middleware=MiddlewareStack()
         self.request_timeout=request_timeout
         # Paths that may run longer than request_timeout, such as the MCP endpoint when its tools
@@ -615,7 +651,19 @@ class Cheema:
             raise ValueError(f"cache= works on GET and HEAD routes, not {method}")
         def deco(fn:Handler):
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
-            prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in explicit_dependencies)], types_=[response_model])
+            localns = sys._getframe(1).f_locals
+            model, derived = response_model, False
+            if model is None and self.response_model_from_annotation:
+                returns = resolved_return(fn, localns)
+                if is_unresolved(returns):
+                    warnings.warn(
+                        f"{getattr(fn, '__qualname__', fn)}: cannot resolve the return annotation {returns!r}; "
+                        "the reply will not be filtered. Import the type at runtime (not only under TYPE_CHECKING).",
+                        stacklevel=2,
+                    )
+                elif wraps_model(returns):
+                    model, derived = returns, True
+            prepare_annotations(localns, calls=[fn, *(d.call for d in explicit_dependencies)], types_=[model])
             specs,sig=compile_route_plan(fn, request_type=Request)
             warn_unresolved(fn, specs)
             if explicit_dependencies:
@@ -677,18 +725,24 @@ class Cheema:
 
                 validate_body_fn=_vb
             validate_resp=None
-            if response_model is not None and isinstance(response_model,type) and issubclass(response_model,Model):
-                rv=compile_model_validator(response_model)
+            response_filter=None
+            if model is not None and isinstance(model,type) and issubclass(model,Model):
+                rv=compile_model_validator(model)
                 def _vr(obj:Any):
                     if obj is None or not isinstance(obj,dict):
                         raise HTTPError(500,"Response must be a JSON object for response_model")
                     return rv(obj)
                 validate_resp=_vr
-            elif response_model is not None and is_pydantic_model_class(response_model):
+            elif model is not None and is_pydantic_model_class(model):
                 def _vr_pyd(obj: Any):
-                    parsed = validate_pydantic_model(response_model, obj, loc_prefix=("response",))
+                    parsed = validate_pydantic_model(model, obj, loc_prefix=("response",))
+                    if type(parsed) is not model:
+                        # An instance of a subclass is accepted as it is: send only the declared fields.
+                        return model.__pydantic_serializer__.to_python(parsed, mode="json")
                     return dump_pydantic_model(parsed)
                 validate_resp = _vr_pyd
+            elif model is not None and (self.filter_response_containers or derived):
+                response_filter = compile_response_filter(model, self._json_encoders)
             inferred_security, security_schemes = _extract_security(specs)
             effective_security = security if security is not None else inferred_security
             r = Route(
@@ -705,9 +759,11 @@ class Cheema:
                 request_body_param_name=body_param_name,
                 request_body_param_names=body_param_names,
                 validate_body_fn=validate_body_fn,
-                response_model=response_model,
+                response_model=model,
                 status_code=status_code,
                 validate_response_fn=validate_resp,
+                response_filter_fn=response_filter,
+                response_model_derived=derived,
                 include_in_schema=include_in_schema,
                 internal=internal,
                 tags=tags,
@@ -2108,9 +2164,12 @@ class Cheema:
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
                 res = await call_callable(route.handler, **call_kwargs)
                 if route.validate_response_fn is not None:
-                    if isinstance(res, Response):
+                    if not isinstance(res, Response):
+                        res=route.validate_response_fn(res)
+                    elif not route.response_model_derived:
                         raise HTTPError(500,"response_model cannot be used with raw Response objects")
-                    res=route.validate_response_fn(res)
+                elif route.response_filter_fn is not None:
+                    res = _filter_response(route.response_filter_fn, res, route.response_class)
             except BaseException as exc:
                 # Generator dependencies are closed, not thrown into; this lets them see the error.
                 req.scope["cheema.handler_error"] = exc

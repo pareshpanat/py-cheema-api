@@ -4,7 +4,8 @@ import hashlib
 import inspect
 import json
 import types
-from typing import Any, Dict, Set, Union, get_args, get_origin
+from collections import abc
+from typing import Annotated, Any, Dict, Set, Union, get_args, get_origin
 from uuid import UUID
 
 from .annotations import class_annotations
@@ -12,7 +13,11 @@ from .deps import Param, ParamSpec, callable_plan
 from .models import Model, model_to_json_schema, type_to_schema
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
 from .request import UploadFile
+from .response_filter import wraps_model
 from .routing import _parse_param_segment
+
+# Shapes around a model that get their own schema (generic classes such as Page[Out] don't).
+_WRAPPERS = (Annotated, Union, types.UnionType, list, tuple, set, frozenset, dict, abc.Sequence, abc.Iterable, abc.Collection, abc.Mapping, abc.MutableMapping)
 
 
 def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, Any]:
@@ -38,6 +43,33 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 components["schemas"][name] = pydantic_model_json_schema(m)
             return {"$ref": f"#/components/schemas/{name}"}
         return _schema_for_param(m, components, seen)
+
+    def wrapped_schema(tp: Any) -> dict[str, Any]:
+        """The schema of a ``response_model`` such as ``list[Out]`` or ``Out | None``."""
+        while get_origin(tp) is Annotated:
+            tp = get_args(tp)[0]
+        origin, args = get_origin(tp), get_args(tp)
+        if origin in (Union, types.UnionType):
+            members = [wrapped_schema(a) for a in args if a is not type(None)]
+            schema = members[0] if len(members) == 1 else {"oneOf": members}
+            return {"nullable": True, "allOf": [schema]} if type(None) in args else schema
+        if tp is Any:
+            return {}
+        if origin in (list, tuple, set, frozenset, abc.Sequence, abc.Iterable, abc.Collection):
+            inner = [a for a in args if a is not Ellipsis]
+            return {"type": "array", "items": wrapped_schema(inner[0]) if len(set(inner)) == 1 else {}}
+        if origin in (dict, abc.Mapping, abc.MutableMapping) and len(args) == 2:
+            return {"type": "object", "additionalProperties": wrapped_schema(args[1])}
+        if is_pydantic_model_class(tp):
+            # Nested models come back under $defs; the references point at components.
+            schema = dict(pydantic_model_json_schema(tp))
+            for name, nested in schema.pop("$defs", {}).items():
+                components["schemas"].setdefault(name, nested)
+            components["schemas"][tp.__name__] = schema
+            return {"$ref": f"#/components/schemas/{tp.__name__}"}
+        if isinstance(origin, type):
+            return {"type": "object"}  # a generic class, or a container not listed above
+        return _schema_for_param(tp, components, seen)
 
     def ensure():
         queue = list(seen)
@@ -229,6 +261,9 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             operation["responses"][success_code] = {"description": default_desc, "content": {"application/json": {"schema": model_ref_any(route.response_model)}}}
         elif success_code not in operation["responses"]:
             operation["responses"][success_code] = {"description": default_desc}
+            if route.response_model is not None and get_origin(route.response_model) in _WRAPPERS and wraps_model(route.response_model):
+                schema = wrapped_schema(route.response_model)
+                operation["responses"][success_code]["content"] = {"application/json": {"schema": schema}}
 
         _apply_route_examples(operation, route.examples, request_media_type)
 

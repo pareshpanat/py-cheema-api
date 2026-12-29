@@ -106,6 +106,8 @@ Cheema(
     production=None,
     security=None,
     redact_secrets=False,
+    filter_response_containers=True,
+    response_model_from_annotation=False,
 )
 ```
 
@@ -622,6 +624,27 @@ Typed validation and schema base class.
 Optional compatibility:
 
 - If `pydantic>=2` is installed, `pydantic.BaseModel` can also be used for request bodies and `response_model`.
+
+### What `response_model` sends
+
+`response_model=Out` validates the reply and sends only the fields of `Out`.
+
+With a model inside another type, such as `list[Out]`, `Out | None`, `dict[str, Out]`, a union, a dataclass or a typed dict, the reply keeps only the declared fields, at every depth:
+
+```python
+@app.get("/users", response_model=list[UserOut])
+def users():
+    return rows  # a "password" key in a row is not sent
+```
+
+- Keys are removed and nothing else changes: these replies are not validated, converted or given defaults, and field validators and pydantic serializers don't run. pydantic fields with `exclude=True` are left out and `SecretStr` values are masked.
+- Keys must match a field name or alias, including case. A warning is logged when none of an object's keys match.
+- A union without a discriminator keeps a key that any of its models declares. `dict` or `Any` as one of the choices allows any content.
+- DataFrames, Arrow tables and database cursors returned for `list[Out]` lose the undeclared columns.
+- These are sent as they are: a `Response` you build yourself, rows that are plain tuples or lists, objects that are not dicts, models or dataclasses, and a reply whose shape doesn't match the type (a dict where a list is declared).
+- `Cheema(filter_response_containers=False)` turns this off.
+
+`Cheema(response_model_from_annotation=True)` also treats a handler's return annotation (`-> Out`, `-> list[Out]`) as its `response_model` when the route gives none. It is off by default. A `Response` returned by such a handler is sent as it is.
 
 ### Field and validator decorators
 

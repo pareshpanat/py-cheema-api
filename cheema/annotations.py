@@ -127,6 +127,35 @@ def resolved_signature(fn: Any, localns: Optional[Mapping[str, Any]] = None) -> 
     return sig
 
 
+_RETURNS: dict[Any, Any] = {}
+
+
+def resolved_return(fn: Any, localns: Optional[Mapping[str, Any]] = None) -> Any:
+    """The return annotation of `fn` as a real type.
+
+    ``inspect.Signature.empty`` when there is none; a string or forward reference when it
+    can't be resolved (see ``is_unresolved``).
+    """
+    try:
+        return _RETURNS[fn]
+    except (KeyError, TypeError):
+        pass
+    try:
+        ann = signature(fn).return_annotation
+    except (TypeError, ValueError):
+        return inspect.Signature.empty
+    if is_unresolved(ann):
+        ann = _evaluate(ann, _globals_for(fn), localns)
+    if not is_unresolved(ann):
+        if len(_RETURNS) >= _SIGNATURES_LIMIT:
+            _RETURNS.clear()
+        try:
+            _RETURNS[fn] = ann
+        except TypeError:  # unhashable callable
+            pass
+    return ann
+
+
 def _resolve_own(cls: type, localns: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     raw = _own_annotations(cls)
     if not any(is_unresolved(a) for a in raw.values()):
