@@ -542,60 +542,69 @@ def compile_model_validator(model_cls: type[Model]):
             _validation_error(list(loc_prefix) or ["body"], "Input should be an object", "type_error.object")
 
         out = _ValidatedModel()
+        errors: list = []  # one field's error doesn't hide the next one's
         for field_name, alias, tp, fi, default_value in compiled:
-            optional = is_optional(tp)
-            base = unwrap_optional(tp)
+            try:
+                optional = is_optional(tp)
+                base = unwrap_optional(tp)
 
-            present = False
-            source_key = field_name
-            if alias:
-                if alias in raw:
-                    present = True
-                    source_key = alias
-                elif populate_by_name and field_name in raw:
+                present = False
+                source_key = field_name
+                if alias:
+                    if alias in raw:
+                        present = True
+                        source_key = alias
+                    elif populate_by_name and field_name in raw:
+                        present = True
+                        source_key = field_name
+                elif field_name in raw:
                     present = True
                     source_key = field_name
-            elif field_name in raw:
-                present = True
-                source_key = field_name
 
-            if not present:
-                if default_value is not _MISSING:
-                    out[field_name] = default_value
-                    continue
-                if optional:
+                if not present:
+                    if default_value is not _MISSING:
+                        out[field_name] = default_value
+                        continue
+                    if optional:
+                        out[field_name] = None
+                        continue
+                    missing_key = alias or field_name
+                    _validation_error([*loc_prefix, missing_key], "Field required", "value_error.missing")
+
+                value = raw[source_key]
+                field_loc = [*loc_prefix, source_key]
+                if value is None and optional:
                     out[field_name] = None
                     continue
-                missing_key = alias or field_name
-                _validation_error([*loc_prefix, missing_key], "Field required", "value_error.missing")
 
-            value = raw[source_key]
-            field_loc = [*loc_prefix, source_key]
-            if value is None and optional:
-                out[field_name] = None
-                continue
+                validators = field_validators.get(field_name, {"before": [], "after": []})
+                parsed = value
+                for fn in validators["before"]:
+                    try:
+                        parsed = _invoke_callable(fn, model_cls, parsed)
+                    except HTTPError as exc:
+                        _with_prefixed_loc(exc, field_loc)
+                    except Exception as exc:
+                        _validation_error(field_loc, str(exc), "value_error.field_validator")
 
-            validators = field_validators.get(field_name, {"before": [], "after": []})
-            parsed = value
-            for fn in validators["before"]:
-                try:
-                    parsed = _invoke_callable(fn, model_cls, parsed)
-                except HTTPError as exc:
-                    _with_prefixed_loc(exc, field_loc)
-                except Exception as exc:
-                    _validation_error(field_loc, str(exc), "value_error.field_validator")
+                parsed = validate_value(field_name, parsed, base, fi, loc=field_loc)
 
-            parsed = validate_value(field_name, parsed, base, fi, loc=field_loc)
+                for fn in validators["after"]:
+                    try:
+                        parsed = _invoke_callable(fn, model_cls, parsed)
+                    except HTTPError as exc:
+                        _with_prefixed_loc(exc, field_loc)
+                    except Exception as exc:
+                        _validation_error(field_loc, str(exc), "value_error.field_validator")
 
-            for fn in validators["after"]:
-                try:
-                    parsed = _invoke_callable(fn, model_cls, parsed)
-                except HTTPError as exc:
-                    _with_prefixed_loc(exc, field_loc)
-                except Exception as exc:
-                    _validation_error(field_loc, str(exc), "value_error.field_validator")
-
-            out[field_name] = parsed
+                out[field_name] = parsed
+            except HTTPError as exc:
+                detail = exc.detail
+                if exc.status != 422 or not isinstance(detail, dict) or not isinstance(detail.get("errors"), list):
+                    raise
+                errors.extend(detail["errors"])
+        if errors:
+            raise HTTPError(422, "Validation Error", {"errors": errors})
 
         if reply_only and _REPLY.get():
             _add_reply_only_fields(model_cls, reply_only, reply_filters, raw, out)

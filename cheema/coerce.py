@@ -120,7 +120,7 @@ def is_model_type(tp: Any) -> bool:
     """A ``Model``, pydantic model, dataclass or typed dict (but not an uploaded file)."""
     from .request import UploadFile
 
-    if not isinstance(tp, type) or tp is UploadFile or tp is Model:
+    if not isinstance(tp, type) or issubclass(tp, UploadFile) or tp is Model:
         return False
     return (
         issubclass(tp, Model)

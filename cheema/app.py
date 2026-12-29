@@ -234,7 +234,7 @@ def _filter_response(shape: Callable[[Any], Any], result: Any, response_class: O
     streams_rows = response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
     if is_table(result):
         return result if response_class is not None and not streams_rows else shape(result)
-    if streams_rows and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
+    if (streams_rows or response_class is None) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
         return shape.rows(result)
     filtered = shape(result)
     if filtered is result:
