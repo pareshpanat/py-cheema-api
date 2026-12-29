@@ -108,6 +108,15 @@ Cheema(
     redact_secrets=False,
     filter_response_containers=True,
     response_model_from_annotation=False,
+    typed_params=False,
+    dependency_cleanup=False,
+    validate_dependency_bodies=False,
+    reject_unknown_results=False,
+    strict_json=False,
+    method_not_allowed=False,
+    require_content_type=False,
+    openapi_version="3.0.3",
+    default_response_class=None,
 )
 ```
 
@@ -327,6 +336,38 @@ Methods:
 - `CheemaSettings.from_env(prefix="CHEEMA_")`
 - `to_cheema_kwargs()`
 
+### Stricter options
+
+Each of these can change how a working app answers, so each is off until you switch it on.
+
+| `Cheema(...)` | What it does |
+|---|---|
+| `typed_params=True` | Query, path, header, cookie and form values typed `date`, `datetime`, `time`, `UUID`, `Decimal`, an `Enum`, `Literal`, `set` or `tuple` arrive as that type, and bad input gets `422`. `bytes = File()` gets the file's content. |
+| `dependency_cleanup=True` | Code after `yield` runs after a successful request, and the dependency sees the handler's error. An error there becomes the reply. A streamed body is sent before cleanup. What `@contextmanager` and `@asynccontextmanager` functions return is entered and exited. |
+| `validate_dependency_bodies=True` | A `Body()` parameter of a dependency is validated against its annotation. |
+| `reject_unknown_results=True` | Returning an object that would be sent as `<object at 0x...>` is a `500`. |
+| `strict_json=True` | `NaN` and `Infinity` are refused in JSON requests and written as `null` in replies. |
+| `method_not_allowed=True` | A wrong method gets `405` with `Allow`, not `404`. |
+| `require_content_type=True` | A body without the Content-Type the route reads (JSON by default) gets `415`. This stops a plain HTML form from posting to a JSON route. |
+| `openapi_version="3.1.0"` | The schema is written as OpenAPI 3.1. |
+
+### Paths
+
+- `GET` routes also answer `HEAD`, with the same dependencies and handler and no body. Register `app.head()` to do something else.
+- Routes may share a position with different names or converters: `/u/{user_id}` with `/u/{id}/posts`, or `/n/{n:int}` with `/n/{slug}`. Literal text is tried first, then `int`, `float`, `uuid` and text.
+- One segment may hold several parameters with text between them: `/files/{name}.{ext}`.
+- With `mount_static()`, a file that exists is served; otherwise a matching route answers before the SPA fallback or the `404`.
+- `app.exception_handler(404)` (or another status code) handles that status, including unknown paths for 404.
+
+### Routers
+
+`APIRouter` has `websocket()` and `include_router()`.
+
+### Route options
+
+- `max_body_bytes=` and `max_file_size=` raise or lower the limits for one route, such as an upload.
+- `response_model_include=`, `response_model_exclude=` (top-level field names), `response_model_exclude_unset=` and `response_model_exclude_none=`.
+
 ## 2. Request and WebSocket API
 
 ### `Request`
@@ -424,6 +465,25 @@ Property:
 - `normalize_ws_close_code(code)`
 - `ws_close_reason(code)`
 
+### Parameters
+
+- A model, dataclass, pydantic model or typed dict as `Query()`, `Header()`, `Cookie()` or `Form()` reads one value per field:
+
+  ```python
+  class Filters(Model):
+      q: str
+      limit: int = 10
+
+  @app.get("/search")
+  def search(filters: Annotated[Filters, Query()]):
+      ...
+  ```
+
+- On `POST`, `PUT`, `PATCH` and `DELETE`, a required `dict`, a list of models or a union of models comes from the body, and so does a model in a dependency.
+- A `422` lists every bad input it found. Dependencies don't run for a request whose parameters before them are already bad.
+- `request: MyRequest` works for a subclass of `Request` that only adds methods and properties.
+- `tasks: BackgroundTasks` and `tasks.add_task(fn, *args)` run work after the reply is sent. An error there can't change the reply, which has gone, so log it in the task.
+
 ## 3. Responses
 
 ### Base types
@@ -497,6 +557,13 @@ async def item_page(item_id: int, req: Request):
 
 - Global registration: `register_json_encoder(type_, encoder_fn)`
 - Per-app registration: `app.json_encoder(type_, encoder_fn)`
+
+### Streams, bytes and empty replies
+
+- A handler that uses `yield` is sent as JSON Lines, one item per line. Annotate it (`-> AsyncIterator[Item]`) or set `response_model=Item` to describe the items in the schema; with `response_model`, each item keeps only the declared fields. `response_class=EventSourceResponse` sends server-sent events instead.
+- A plain generator runs in worker threads, one step at a time, so what it uses must allow that (for sqlite, `check_same_thread=False`). Use an async generator otherwise.
+- Headers and cookies can't change once a stream has started: set them before the first item.
+- `bytes` are sent as `application/octet-stream`. Returning `None` with status 204 or 304 sends no body.
 
 ## 4. Errors and Dependency Injection
 
@@ -750,6 +817,22 @@ See [Production mode](production.md).
 - `JWKSCache(ttl_seconds=300, fetcher=None)`
 - Method: `get(url)`
 
+### Basic, query, cookie and password-form sign-in
+
+```python
+from cheema import Depends, HTTPBasicCredentials, OAuth2PasswordRequestForm, basic_auth
+
+@app.get("/me")
+def me(who: HTTPBasicCredentials = Depends(basic_auth())):
+    ...  # check who.password with secrets.compare_digest
+
+@app.post("/token")
+def token(form: OAuth2PasswordRequestForm = Depends()):
+    ...
+```
+
+`api_key_query()` and `api_key_cookie()` read an API key from the query string or a cookie. Like `api_key_auth()`, they only check that it is there: compare it yourself.
+
 ## 7. Middleware
 
 Add middleware via `app.use(...)` or `app.use_asgi(...)`.
@@ -976,6 +1059,10 @@ Returned by `AsyncTestClient.websocket_connect(...)`.
 - Receive: `receive`, `receive_text`, `receive_json`
 - Lifecycle: `close`
 - Properties: `accepted`, `closed`, `subprotocol`
+
+### Uploads and redirects in tests
+
+`client.post("/upload", files={"file": ("a.txt", b"hi", "text/plain")}, data={"note": "x"})` sends a multipart form. `follow_redirects=True` follows redirects within the app.
 
 ## 10. Job Queue Primitives
 

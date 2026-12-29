@@ -148,6 +148,49 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v1.3.0
+
+Fixes for things that went wrong without an error, and the features behind many of them.
+
+**Data**
+
+- `response_model=list[User]`, `User | None` and other shapes around a model now send only the declared fields, as do pydantic subclass instances. DataFrames and database cursors lose the other columns.
+- A model that inherits from another keeps the parent's fields in replies.
+
+**Fixed**
+
+- Static files no longer hide routes, and `/users/me/posts` is found beside `/users/{user_id}/posts`.
+- Server-sent event `id` and `event` values can't add fields to the stream.
+- `204` replies have no `null` body, `bytes` are sent as bytes, and generators are streamed as JSON Lines.
+- The docs pages escape their title and work behind a proxy path.
+- A badly formed or very deeply nested JSON body is a `422` that says where.
+- Production warnings show even when logging isn't set up, and `cheema run --production` help says what it does.
+
+**Added**
+
+- `HEAD` for `GET` routes, `exception_handler(404)`, router WebSockets and nested routers.
+- Parameters that share a path position, and `/files/{name}.{ext}`.
+- Models for query, header, cookie and form parameters, and every validation error at once.
+- `BackgroundTasks`, per-route upload limits, `response_model_exclude_unset` and friends, `default_response_class`.
+- `basic_auth()`, `api_key_query()`, `api_key_cookie()`, `OAuth2PasswordRequestForm`.
+- Test client `files=` and `follow_redirects=`.
+
+**Off until you switch them on**
+
+`typed_params`, `dependency_cleanup`, `validate_dependency_bodies`, `reject_unknown_results`, `strict_json`, `method_not_allowed`, `require_content_type`, `response_model_from_annotation` and `openapi_version="3.1.0"`. See [the API reference](docs/api-reference.md#stricter-options).
+
+#### Upgrading from 1.2.2
+
+No API was removed. These replies differ from before:
+
+- Fields that a wrapped `response_model` doesn't declare are gone. Keys must match field names, including case. `Cheema(filter_response_containers=False)` turns this off.
+- A child model sends its parent's fields, so check any that relied on leaving them out; `model_config = {"inherit_fields": False}` does that.
+- `HEAD` runs the `GET` handler instead of answering `404`. A check of your own that looks only for `GET` should include `HEAD`.
+- A route now answers before the SPA fallback page or a static `404`.
+- A `422` may list more than one error, and a JSON syntax error has a `detail` with the line and column.
+- A required `dict`, list of models or union of models on `POST`, `PUT`, `PATCH` or `DELETE` is read from the body.
+- Server-sent events send pydantic and dataclass data as JSON.
+
 ### v1.2.2
 
 Helpers for your sign-in route, and faster routing for apps with many routes. See [Sign-in security](https://pycheemaapi.devconsole.org/docs/login-security/).
@@ -422,10 +465,10 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.2.2
+- Current status: v1.3.0
 
 ## Known issues
-These affect v1.2.2 and earlier. Each has a workaround you can use now.
+These affect v1.3.0 and earlier. Each has a workaround you can use now.
 
 - **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
 
