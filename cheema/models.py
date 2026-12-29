@@ -11,6 +11,7 @@ from enum import Enum
 from typing import (
     Annotated,
     Any,
+    ClassVar,
     Dict,
     Literal,
     NotRequired,
@@ -22,7 +23,7 @@ from typing import (
 )
 from uuid import UUID
 
-from .annotations import class_annotations, inherited_annotations
+from .annotations import class_annotations, inherited_annotations, is_unresolved
 from .errors import HTTPError
 from .pydantic_compat import is_pydantic_model_class, validate_pydantic_model
 
@@ -159,6 +160,36 @@ def _get_schema_by_alias(model_cls: type[Model]) -> bool:
     return bool(_model_config(model_cls).get("schema_by_alias", False))
 
 
+# Set while a single ``response_model`` validates a reply.
+_REPLY: ContextVar[bool] = ContextVar("cheema_reply_validation", default=False)
+
+
+def _is_class_var(annotation: Any) -> bool:
+    return annotation is ClassVar or get_origin(annotation) is ClassVar
+
+
+def _model_fields(model_cls: type[Model]) -> dict[str, Any]:
+    """The fields a model is validated and described with.
+
+    ``model_config = {"inherit_fields": True}`` adds the fields of parent models.
+    """
+    own = class_annotations(model_cls)
+    if not _model_config(model_cls).get("inherit_fields"):
+        return own
+    return {n: t for n, t in inherited_annotations(model_cls).items() if n in own or not _is_class_var(t)}
+
+
+def _reply_only_fields(model_cls: type[Model]) -> dict[str, Any]:
+    """Parent fields that a reply keeps although requests don't use them.
+
+    That is the case when ``inherit_fields`` isn't set either way.
+    """
+    if "inherit_fields" in _model_config(model_cls):
+        return {}
+    own = class_annotations(model_cls)
+    return {n: t for n, t in inherited_annotations(model_cls).items() if n not in own and not _is_class_var(t)}
+
+
 def _invoke_callable(fn, *args):
     try:
         return fn(*args)
@@ -256,11 +287,13 @@ def _build_fast_model(model_cls: type[Model]):
     side effects and must run exactly once).
     """
     mv = _collect_model_validators(model_cls)
+    if _reply_only_fields(model_cls):
+        return None
     if mv["before"] or mv["after"] or _collect_field_validators(model_cls):
         return None
     populate_by_name = _get_populate_by_name(model_cls)
     steps = []
-    for name, tp in class_annotations(model_cls).items():
+    for name, tp in _model_fields(model_cls).items():
         base_tp, ann_fi = _split_annotated(tp)
         dv = getattr(model_cls, name, _MISSING)
         fi = None
@@ -463,7 +496,9 @@ def compile_model_validator(model_cls: type[Model]):
     if model_cls in _VALIDATOR_CACHE:
         return _VALIDATOR_CACHE[model_cls]
 
-    annotations = class_annotations(model_cls)
+    annotations = _model_fields(model_cls)
+    reply_only = _reply_only_fields(model_cls)
+    reply_filters: dict[str, Any] = {}
     populate_by_name = _get_populate_by_name(model_cls)
     field_validators = _collect_field_validators(model_cls)
     model_validators = _collect_model_validators(model_cls)
@@ -507,60 +542,72 @@ def compile_model_validator(model_cls: type[Model]):
             _validation_error(list(loc_prefix) or ["body"], "Input should be an object", "type_error.object")
 
         out = _ValidatedModel()
+        errors: list = []  # one field's error doesn't hide the next one's
         for field_name, alias, tp, fi, default_value in compiled:
-            optional = is_optional(tp)
-            base = unwrap_optional(tp)
+            try:
+                optional = is_optional(tp)
+                base = unwrap_optional(tp)
 
-            present = False
-            source_key = field_name
-            if alias:
-                if alias in raw:
-                    present = True
-                    source_key = alias
-                elif populate_by_name and field_name in raw:
+                present = False
+                source_key = field_name
+                if alias:
+                    if alias in raw:
+                        present = True
+                        source_key = alias
+                    elif populate_by_name and field_name in raw:
+                        present = True
+                        source_key = field_name
+                elif field_name in raw:
                     present = True
                     source_key = field_name
-            elif field_name in raw:
-                present = True
-                source_key = field_name
 
-            if not present:
-                if default_value is not _MISSING:
-                    out[field_name] = default_value
-                    continue
-                if optional:
+                if not present:
+                    if default_value is not _MISSING:
+                        out[field_name] = default_value
+                        continue
+                    if optional:
+                        out[field_name] = None
+                        continue
+                    missing_key = alias or field_name
+                    _validation_error([*loc_prefix, missing_key], "Field required", "value_error.missing")
+
+                value = raw[source_key]
+                field_loc = [*loc_prefix, source_key]
+                if value is None and optional:
                     out[field_name] = None
                     continue
-                missing_key = alias or field_name
-                _validation_error([*loc_prefix, missing_key], "Field required", "value_error.missing")
 
-            value = raw[source_key]
-            field_loc = [*loc_prefix, source_key]
-            if value is None and optional:
-                out[field_name] = None
-                continue
+                validators = field_validators.get(field_name, {"before": [], "after": []})
+                parsed = value
+                for fn in validators["before"]:
+                    try:
+                        parsed = _invoke_callable(fn, model_cls, parsed)
+                    except HTTPError as exc:
+                        _with_prefixed_loc(exc, field_loc)
+                    except Exception as exc:
+                        _validation_error(field_loc, str(exc), "value_error.field_validator")
 
-            validators = field_validators.get(field_name, {"before": [], "after": []})
-            parsed = value
-            for fn in validators["before"]:
-                try:
-                    parsed = _invoke_callable(fn, model_cls, parsed)
-                except HTTPError as exc:
-                    _with_prefixed_loc(exc, field_loc)
-                except Exception as exc:
-                    _validation_error(field_loc, str(exc), "value_error.field_validator")
+                parsed = validate_value(field_name, parsed, base, fi, loc=field_loc)
 
-            parsed = validate_value(field_name, parsed, base, fi, loc=field_loc)
+                for fn in validators["after"]:
+                    try:
+                        parsed = _invoke_callable(fn, model_cls, parsed)
+                    except HTTPError as exc:
+                        _with_prefixed_loc(exc, field_loc)
+                    except Exception as exc:
+                        _validation_error(field_loc, str(exc), "value_error.field_validator")
 
-            for fn in validators["after"]:
-                try:
-                    parsed = _invoke_callable(fn, model_cls, parsed)
-                except HTTPError as exc:
-                    _with_prefixed_loc(exc, field_loc)
-                except Exception as exc:
-                    _validation_error(field_loc, str(exc), "value_error.field_validator")
+                out[field_name] = parsed
+            except HTTPError as exc:
+                detail = exc.detail
+                if exc.status != 422 or not isinstance(detail, dict) or not isinstance(detail.get("errors"), list):
+                    raise
+                errors.extend(detail["errors"])
+        if errors:
+            raise HTTPError(422, "Validation Error", {"errors": errors})
 
-            out[field_name] = parsed
+        if reply_only and _REPLY.get():
+            _add_reply_only_fields(model_cls, reply_only, reply_filters, raw, out)
 
         result = out
         for fn in model_validators["after"]:
@@ -576,6 +623,33 @@ def compile_model_validator(model_cls: type[Model]):
 
     _VALIDATOR_CACHE[model_cls] = validate
     return validate
+
+
+def _add_reply_only_fields(model_cls: type[Model], fields: dict[str, Any], filters: dict[str, Any], raw: dict, out: dict) -> None:
+    """Copy the parent fields of a reply across.
+
+    They are not validated, so a reply that was sent before is still sent. Models inside them
+    keep only their declared keys.
+    """
+    from .response_filter import compile_response_filter  # it imports this module
+
+    for name, tp in fields.items():
+        default = getattr(model_cls, name, _MISSING)
+        info = default if isinstance(default, FieldInfo) else _split_annotated(tp)[1]
+        alias = info.alias if info is not None else None
+        if alias and alias in raw:
+            value = raw[alias]
+        elif name in raw:
+            value = raw[name]
+        elif default is not _MISSING and not isinstance(default, FieldInfo):
+            out[name] = default
+            continue
+        else:
+            continue
+        if name not in filters:
+            filters[name] = None if is_unresolved(tp) else compile_response_filter(tp)
+        keep = filters[name]
+        out[name] = value if keep is None else keep(value)
 
 
 def compile_type_validator(tp: Any):
@@ -602,7 +676,7 @@ def _validate_literal(val: Any, tp: Any, loc: list[Any]):
 def _discriminator_tags_for_arg(arg: Any, discriminator: str) -> list[Any]:
     annotation = None
     if isinstance(arg, type) and issubclass(arg, Model):
-        annotation = class_annotations(arg).get(discriminator)
+        annotation = _model_fields(arg).get(discriminator)
     elif _is_typed_dict_class(arg):
         annotation = class_annotations(arg).get(discriminator)
     elif isinstance(arg, type) and is_dataclass(arg):
@@ -886,7 +960,7 @@ def model_to_json_schema(model_cls: type[Model]) -> Dict[str, Any]:
 
 
 def _model_schema(model_cls: type[Model]) -> Dict[str, Any]:
-    annotations = class_annotations(model_cls)
+    annotations = _model_fields(model_cls)
     required = []
     props = {}
     schema_by_alias = _get_schema_by_alias(model_cls)

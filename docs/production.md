@@ -185,7 +185,7 @@ except OutboundBlocked as exc:
 It resolves the host once, refuses the request if any address is private, loopback, link-local,
 multicast or reserved (IPv4, IPv6 and IPv4-mapped), and connects to the address it checked, so
 DNS can't swap in a private one in between. Each redirect is checked the same way, and
-`Authorization` and cookies aren't sent on to another host. URLs with user names are refused and
+`Authorization` and cookies aren't sent on to another host, port or scheme (the usual upgrade from `http` to `https` keeps them). URLs with user names are refused and
 replies are cut at `max_bytes`. `schemes=("https",)` requires TLS; `allow_private=True` turns
 the address check off for trusted internal services. `fetch()` is the same without `await`.
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 from urllib.request import urlopen
 
+from .deps import Form
 from .errors import HTTPError
 from .request import Request
 
@@ -60,6 +61,74 @@ def api_key_auth(header_name: str = "x-api-key", *, scheme_name: str = "ApiKeyAu
         scheme_name=scheme_name,
         scheme={"type": "apiKey", "in": "header", "name": header_name},
     )
+
+@dataclass(frozen=True, slots=True)
+class HTTPBasicCredentials:
+    username: str
+    password: str
+
+def basic_auth(*, realm: Optional[str] = None, scheme_name: str = "BasicAuth", auto_error: bool = True):
+    """The username and password of an ``Authorization: Basic`` header.
+
+    It only reads them: check them yourself, comparing with ``secrets.compare_digest``.
+    """
+    challenge = "Basic" if realm is None else f'Basic realm="{realm}"'
+
+    async def _dep(req: Request):
+        header = req.headers.get("authorization", "")
+        scheme, _, value = header.partition(" ")
+        if scheme.lower() == "basic" and value and len(header) <= MAX_AUTH_HEADER_BYTES:
+            try:
+                username, colon, password = base64.b64decode(value.strip(), validate=True).decode("utf-8").partition(":")
+            except ValueError:
+                colon = ""
+            if colon:
+                return HTTPBasicCredentials(username, password)
+        if auto_error:
+            raise HTTPError(401, "Missing or invalid Basic credentials", headers={"WWW-Authenticate": challenge})
+        return None
+    return _mark_security(_dep, scheme_name=scheme_name, scheme={"type": "http", "scheme": "basic"})
+
+def api_key_query(name: str = "api_key", *, scheme_name: str = "ApiKeyQuery", auto_error: bool = True):
+    """An API key from the query string. Headers are safer: URLs end up in logs."""
+    async def _dep(req: Request):
+        values = req.query_params_multi.get(name)
+        if values and values[0]:
+            return values[0]
+        if auto_error:
+            raise HTTPError(401, "Missing API key", {"query": name})
+        return None
+    return _mark_security(_dep, scheme_name=scheme_name, scheme={"type": "apiKey", "in": "query", "name": name})
+
+def api_key_cookie(name: str = "api_key", *, scheme_name: str = "ApiKeyCookie", auto_error: bool = True):
+    """An API key from a cookie. Protect routes that change things against CSRF as well."""
+    async def _dep(req: Request):
+        value = req.cookies.get(name)
+        if value:
+            return value
+        if auto_error:
+            raise HTTPError(401, "Missing API key", {"cookie": name})
+        return None
+    return _mark_security(_dep, scheme_name=scheme_name, scheme={"type": "apiKey", "in": "cookie", "name": name})
+
+class OAuth2PasswordRequestForm:
+    """The form an OAuth2 password login posts: ``form: OAuth2PasswordRequestForm = Depends()``."""
+
+    def __init__(
+        self,
+        username: str = Form(),
+        password: str = Form(),
+        grant_type: Optional[str] = Form(default=None, pattern="^password$"),
+        scope: str = Form(default=""),
+        client_id: Optional[str] = Form(default=None),
+        client_secret: Optional[str] = Form(default=None),
+    ):
+        self.username = username
+        self.password = password
+        self.grant_type = grant_type
+        self.scopes = scope.split()
+        self.client_id = client_id
+        self.client_secret = client_secret
 
 def bearer_auth(*, scheme_name: str = "BearerAuth", bearer_format: Optional[str] = None, auto_error: bool = True):
     async def _dep(req: Request):

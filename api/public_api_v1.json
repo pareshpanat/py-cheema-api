@@ -214,5 +214,11 @@
   "verify_password",
   "needs_rehash",
   "ahash_password",
-  "averify_password"
+  "averify_password",
+  "api_key_cookie",
+  "api_key_query",
+  "basic_auth",
+  "HTTPBasicCredentials",
+  "OAuth2PasswordRequestForm",
+  "BackgroundTasks"
 ]

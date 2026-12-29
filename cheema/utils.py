@@ -24,3 +24,19 @@ async def call_callable(fn, *args, **kwargs):
     if inspect.isawaitable(result):
         return await result
     return result
+
+
+def watch_disconnect(receive, record):
+    """``receive`` that reports the code a WebSocket client closed with.
+
+    When the client closes first the app sends no ``websocket.close``, so middleware that only
+    watches what is sent can't tell a normal disconnect from a failure.
+    """
+
+    async def watched():
+        message = await receive()
+        if message.get("type") == "websocket.disconnect":
+            record(int(message.get("code") or 1005))
+        return message
+
+    return watched

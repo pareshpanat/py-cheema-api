@@ -24,7 +24,7 @@ from ..logs import log_event
 from ..production import _mark_gate
 from ..request import Request
 from ..response import JSONResponse, Response
-from ..routing import _parse_param_segment
+from ..routing import _segment_parts
 from . import protocol as p
 from .components import (
     ROWS_CUT_HEADER,
@@ -1159,12 +1159,14 @@ class MCPServer:
     def _build_path(self, tool: MCPTool, arguments: dict[str, Any]) -> str:
         out = []
         for seg in tool.path.split("/"):
-            if seg.startswith("{") and seg.endswith("}"):
-                pname, converter = _parse_param_segment(seg)
-                value = _plain(arguments[pname])
-                out.append(quote(value, safe="/" if converter == "path" else ""))
-            else:
-                out.append(seg)
+            built = ""
+            for part in _segment_parts(seg):
+                if isinstance(part, str):
+                    built += part
+                else:
+                    pname, converter = part
+                    built += quote(_plain(arguments[pname]), safe="/" if converter == "path" else "")
+            out.append(built)
         return "/".join(out)
 
     async def _send(self, tool: MCPTool, arguments: dict[str, Any], req: Request) -> tuple[int, dict[str, str], bytes, bool]:

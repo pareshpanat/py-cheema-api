@@ -5,6 +5,7 @@ import inspect
 import json
 import mimetypes
 import os
+import re
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -16,6 +17,7 @@ from typing import Any, Callable, Iterable, Optional, Tuple, Union
 from uuid import UUID
 
 from .pydantic_compat import dump_pydantic_model, is_pydantic_model_instance
+from .utils import call_callable
 
 Headers = Iterable[Tuple[bytes, bytes]]
 Body = Union[bytes, bytearray, memoryview]
@@ -353,6 +355,15 @@ class SSEEvent:
     retry: Optional[int] = None
     comment: Optional[str] = None
 
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+def _sse_lines(text: str) -> list[str]:
+    """Split only where the SSE format ends a line (not at U+2028 and the like)."""
+    lines = _LINE_BREAK.split(text)
+    if len(lines) > 1 and lines[-1] == "":
+        lines.pop()
+    return lines
+
 def encode_sse_event(event: Any) -> bytes:
     if isinstance(event, bytes):
         if event.endswith(b"\n\n"):
@@ -375,20 +386,20 @@ def encode_sse_event(event: Any) -> bytes:
 
     lines: list[str] = []
     if payload.comment is not None:
-        for line in str(payload.comment).splitlines() or [""]:
+        for line in _sse_lines(str(payload.comment)):
             lines.append(f": {line}")
     if payload.id is not None:
-        lines.append(f"id: {payload.id}")
+        lines.append(f"id: {_LINE_BREAK.sub(' ', str(payload.id))}")
     if payload.event is not None:
-        lines.append(f"event: {payload.event}")
+        lines.append(f"event: {_LINE_BREAK.sub(' ', str(payload.event))}")
     if payload.retry is not None:
         lines.append(f"retry: {int(payload.retry)}")
     data = payload.data
-    if isinstance(data, (dict, list, int, float, bool)) or data is None:
+    if isinstance(data, (dict, list, int, float, bool)) or data is None or is_pydantic_model_instance(data) or (is_dataclass(data) and not isinstance(data, type)):
         text = dumps_json(data)
     else:
         text = str(data)
-    for line in text.splitlines() or [""]:
+    for line in _sse_lines(text):
         lines.append(f"data: {line}")
     return ("\n".join(lines) + "\n\n").encode("utf-8")
 
@@ -567,6 +578,19 @@ class FileResponse(Response):
         if end < start:
             await send({"type":"http.response.body","body":b""})
         await self._run_background()
+
+class BackgroundTasks:
+    """Work to run after the response is sent. Declare a parameter with this type to get one."""
+
+    def __init__(self):
+        self.tasks: list[BackgroundTask] = []
+
+    def add_task(self, fn: Callable[..., Any], *args, **kwargs) -> None:
+        self.tasks.append(BackgroundTask(fn, *args, **kwargs))
+
+    async def __call__(self) -> None:
+        for task in self.tasks:
+            await call_callable(task.fn, *task.args, **task.kwargs)
 
 class BackgroundTask:
     def __init__(self, fn: Callable[..., Any], *args, **kwargs):

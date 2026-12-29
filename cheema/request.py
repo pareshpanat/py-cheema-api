@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass
 from tempfile import SpooledTemporaryFile
@@ -415,6 +416,17 @@ def _origin_for_scope(scope: dict, host_header: Optional[str]) -> str:
             host = "localhost"
     return f"{scheme}://{host}"
 
+def _not_json(name: str):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is out of range")
+    return number
+
+
 @dataclass(slots=True)
 class Request:
     scope: dict
@@ -599,8 +611,13 @@ class Request:
         if not b:
             return None
         try:
+            if getattr(self.scope.get("app"), "strict_json", False):
+                return json.loads(b.decode("utf-8"), parse_constant=_not_json, parse_float=_finite_float)
             return json.loads(b.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except json.JSONDecodeError as exc:
+            where = {"line": exc.lineno, "column": exc.colno, "message": exc.msg}
+            raise HTTPError(422, "Malformed JSON body", where) from exc
+        except (ValueError, RecursionError) as exc:  # not UTF-8, not a finite number, or nested too deeply
             raise HTTPError(422, "Malformed JSON body") from exc
 
     def _limit(self, key: str, default: int):
@@ -736,11 +753,18 @@ class Request:
                 buffer += nxt
             raw_headers, buffer = buffer.split(b"\r\n\r\n", 1)
             headers: dict[str, str] = {}
+            # Browsers send file names as UTF-8. Reading them that way is opt-in, since an app may
+            # already decode the Latin-1 text it gets itself.
+            utf8 = bool(getattr(self.scope.get("app"), "utf8_filenames", False))
             for line in raw_headers.split(b"\r\n"):
                 if b":" not in line:
                     continue
                 k, v = line.split(b":", 1)
-                headers[k.decode("latin1").lower().strip()] = v.decode("latin1").strip()
+                key = k.decode("latin1").lower().strip()
+                try:
+                    headers[key] = v.decode("utf-8" if utf8 and key == "content-disposition" else "latin1").strip()
+                except UnicodeDecodeError:
+                    headers[key] = v.decode("latin1").strip()
             disp, disp_params = _parse_disposition(headers.get("content-disposition", ""))
             if disp != "form-data":
                 return

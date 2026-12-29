@@ -38,6 +38,7 @@ class Local:
                 pass
 
             def do_GET(self):
+                Local.seen.append(dict(self.headers))  # before replying, so the client can't get ahead of it
                 status, headers, body = routes.get(self.path, (404, {}, b"nope"))
                 self.send_response(status)
                 for k, v in headers.items():
@@ -45,7 +46,6 @@ class Local:
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                Local.seen.append(dict(self.headers))
 
         Local.seen = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -123,6 +123,69 @@ def test_redirects_are_checked_and_drop_credentials(monkeypatch):
     finally:
         start.close()
         target.close()
+
+
+def test_a_redirect_from_https_to_http_drops_credentials(monkeypatch):
+    import cheema.outbound as outbound
+
+    target = Local({"/final": (200, {}, b"done")})
+    start = Local({"/": (302, {"location": f"http://127.0.0.1:{target.port}/final"}, b"")})
+    # There is no certificate here, so the "https" hop is a plain connection underneath.
+    monkeypatch.setattr(outbound, "_PinnedHTTPSConnection", lambda host, ips, port, timeout, ctx: outbound._PinnedHTTPConnection(host, ips, port, timeout))
+    sent = {"Authorization": "Bearer t", "Cookie": "s=1", "X-Keep": "1"}
+    try:
+        fetch(f"https://127.0.0.1:{start.port}/", headers=sent, allow_private=True)
+        first, last = Local.seen[-2:]
+        assert first["Authorization"] == "Bearer t" and first["Cookie"] == "s=1"
+        assert "Authorization" not in last and "Cookie" not in last and last["X-Keep"] == "1"
+        # Another port on the same host is another service.
+        fetch(f"http://127.0.0.1:{start.port}/", headers=sent, allow_private=True)
+        assert "Authorization" not in Local.seen[-1] and "Cookie" not in Local.seen[-1]
+    finally:
+        start.close()
+        target.close()
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "kept"),
+    [
+        ("https://a.example/", "/next", True),
+        ("https://a.example/", "https://a.example:443/next", True),
+        ("http://a.example/", "https://a.example/next", True),
+        ("http://a.example:8080/", "https://a.example/next", False),
+        ("http://a.example/", "https://a.example:8443/next", False),
+        ("https://a.example/", "http://a.example/next", False),
+        ("https://a.example/", "https://a.example:8443/next", False),
+        ("https://a.example/", "https://b.example/next", False),
+    ],
+)
+def test_which_redirects_keep_sign_in_headers(monkeypatch, first, then, kept):
+    import cheema.outbound as outbound
+
+    sent: list[dict] = []
+
+    class Fake:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, verb, path, body=None, headers=None):
+            sent.append(dict(headers))
+
+        def getresponse(self):
+            reply = type("Reply", (), {})()
+            reply.status = 302 if len(sent) == 1 else 200
+            reply.getheaders = lambda: [("location", then)] if len(sent) == 1 else []
+            reply.read = lambda size=-1: b""
+            return reply
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(outbound, "_PinnedHTTPConnection", Fake)
+    monkeypatch.setattr(outbound, "_PinnedHTTPSConnection", Fake)
+    monkeypatch.setattr(outbound, "_resolve", lambda host, port, allow_private: ["93.184.216.34"])
+    fetch(first, headers={"Authorization": "Bearer t"})
+    assert ("Authorization" in sent[1]) is kept
 
 
 # -- log and error-page redaction ---------------------------------------------------------------

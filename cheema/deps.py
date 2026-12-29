@@ -1,18 +1,32 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
+import math
 import re
 import types
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Annotated, Any, Callable, Dict, Optional, Union, get_args, get_origin
 
 from .annotations import class_annotations, is_unresolved, resolved_signature
+from .coerce import (
+    convert_values,
+    is_body_type,
+    is_model_type,
+    model_values,
+    strip_type,
+)
 from .errors import HTTPError
+from .models import compile_model_validator, compile_type_validator
 from .request import Request, UploadFile, WebSocket
-from .response import MutableHeaders, Response
+from .response import BackgroundTasks, MutableHeaders, Response
 from .utils import call_callable, run_sync
+
+# Requests with a method outside this set have no body to read a parameter from.
+_BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 
 def _param_error(source: str, name: str, msg: str, typ: str, ctx: Optional[dict[str, Any]] = None, input_value: Any = None):
@@ -20,6 +34,8 @@ def _param_error(source: str, name: str, msg: str, typ: str, ctx: Optional[dict[
     if ctx:
         err["ctx"] = ctx
     if input_value is not None:
+        if isinstance(input_value, float) and not math.isfinite(input_value):
+            input_value = str(input_value)  # NaN and Infinity aren't valid JSON
         err["input"] = input_value
     raise HTTPError(422, "Validation Error", {"errors": [err]})
 
@@ -158,6 +174,14 @@ def normalize_parameter(annotation: Any, default: Any) -> tuple[Any, Any]:
     rest of the planner only has to handle the older ``x: int = Query(...)`` style. Done
     once per route at registration (and cached for dependencies), never per request.
     """
+    while True:  # ``type X = Annotated[...]``, also inside another Annotated
+        if type(annotation).__name__ == "TypeAliasType":
+            annotation = annotation.__value__
+        elif get_origin(annotation) is Annotated and type(get_args(annotation)[0]).__name__ == "TypeAliasType":
+            base, *meta = get_args(annotation)
+            annotation = Annotated[(base.__value__, *meta)]
+        else:
+            break
     if get_origin(annotation) is Annotated:
         args = get_args(annotation)
         base, meta = args[0], args[1:]
@@ -213,7 +237,7 @@ def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], Non
             _param_error(source, alias, "Too long", "value_error.max_length", {"max_length": max_length}, input_value=value)
 
     def check_item(value: Any):
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
             if gt is not None and not value > gt:
                 _param_error(source, alias, "Value too small", "value_error.number.not_gt", {"gt": gt}, input_value=value)
             if ge is not None and not value >= ge:
@@ -238,10 +262,15 @@ def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], Non
 
     return check
 
+def _is_subclass(annotation: Any, bases: tuple[Any, ...]) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, bases)
+
 def _plan_parameter(name: str, annotation: Any, default: Any, *, request_types: tuple[Any, ...]) -> ParamSpec:
-    if annotation in request_types or (isinstance(annotation, str) and annotation in {t.__name__ for t in request_types}):
+    if annotation in request_types or (isinstance(annotation, str) and annotation in {t.__name__ for t in request_types}) or _is_subclass(annotation, request_types):
         return ParamSpec(name, "request", annotation, default)
     annotation, default = normalize_parameter(annotation, default)
+    if annotation is BackgroundTasks:
+        return ParamSpec(name, "background", annotation, default)
     if annotation is Response:
         return ParamSpec(name, "response", annotation, default)
     if isinstance(default, Depends):
@@ -354,6 +383,56 @@ def cast_scalar(raw, ann):
         raw = raw[0]
     return _cast_single(raw, ann)
 
+def _as_request(req: Any, annotation: Any) -> Any:
+    """The request as the subclass a parameter asks for."""
+    cls = type(req)
+    if not isinstance(annotation, type) or annotation is cls or not issubclass(annotation, cls):
+        return req
+    copy = annotation.__new__(annotation)
+    for f in dataclasses.fields(cls):
+        setattr(copy, f.name, getattr(req, f.name))
+    return copy
+
+def get_background(req: Any) -> BackgroundTasks:
+    """The ``BackgroundTasks`` shared by the handler and dependencies of one request."""
+    tasks = req.scope.get("cheema.background")
+    if tasks is None:
+        tasks = req.scope["cheema.background"] = BackgroundTasks()
+    return tasks
+
+def _cast(values: list[str], ann: Any, typed: bool, *, last: bool = False) -> Any:
+    if typed:
+        return convert_values(values, ann, last=last)
+    return cast_scalar(values if _is_list_annotation(ann) else values[-1 if last else 0], ann)
+
+def query_value(values: list[str], ann: Any) -> Any:
+    """A query value as it was passed before 1.3.0 read this parameter from the body."""
+    return cast_scalar(values if _is_list_annotation(ann) else values[0], ann)
+
+def _validate_body_value(ann: Any, value: Any) -> Any:
+    base = strip_type(ann)
+    if (base is dict or get_origin(base) is dict) and not isinstance(value, dict):
+        raise HTTPError(422, "Validation Error", {"errors": [{"loc": ["body"], "msg": "Input should be an object", "type": "type_error.object"}]})
+    if isinstance(base, type) and is_model_type(base):
+        validator = compile_model_validator(base) if hasattr(base, "schema") and not hasattr(base, "model_validate") else compile_type_validator(base)
+    else:
+        validator = compile_type_validator(ann)
+    return validator(value, loc_prefix=("body",))
+
+async def check_content_type(req: Any, receive: Any, media_type: Optional[str] = None) -> None:
+    """With ``require_content_type``, refuse a body whose Content-Type isn't what the route reads."""
+    if not getattr(req.scope.get("app"), "require_content_type", False):
+        return
+    if not await req.body(receive):
+        return
+    expected = (media_type or "application/json").split(";", 1)[0].strip().lower()
+    if expected == "application/octet-stream":  # raw bytes, such as the MCP endpoint: any type will do
+        return
+    sent = req.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if sent == expected or (expected == "application/json" and sent.endswith("+json")):
+        return
+    raise HTTPError(415, "Unsupported Media Type", {"expected": expected})
+
 async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dict[str, str], query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path_param_names: set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], body_cache_ref):
     name = spec.name
     ann = spec.annotation
@@ -368,11 +447,29 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
         alias = name
         required = default is inspect._empty
         fallback_default = None if default is inspect._empty else default
+    app = req.scope.get("app")
+    typed = bool(getattr(app, "typed_params", False))
+    # Only with a marker such as ``Query()``: an unmarked model keeps its meaning from before 1.3.0.
+    if spec.kind == "param" and source in ("query", "header", "cookie", "form"):
+        model = strip_type(ann)
+        if is_model_type(model):
+            if source == "query":
+                sent = query_multi
+            elif source == "header":
+                sent = headers_multi
+            elif source == "cookie":
+                sent = {k: [v] for k, v in cookies.items()}
+            else:
+                sent = await req.form_multi(receive)
+            data = model_values(model, sent, header=source == "header")
+            if not data and not required:
+                return fallback_default
+            return compile_type_validator(model)(data, loc_prefix=(source,))
     if source == "path":
         if alias not in path:
             _param_error("path", alias, "Field required", "value_error.missing")
         try:
-            return cast_scalar(path[alias], ann)
+            return _cast([path[alias]], ann, typed) if typed else cast_scalar(path[alias], ann)
         except ValueError:
             _param_error("path", alias, "Invalid parameter type", "type_error.path", {"expected": str(ann)}, input_value=path.get(alias))
     if source == "query":
@@ -382,7 +479,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 _param_error("query", alias, "Field required", "value_error.missing")
             return fallback_default
         try:
-            return cast_scalar(vals if _is_list_annotation(ann) else vals[0], ann)
+            return _cast(vals, ann, typed)
         except ValueError:
             _param_error("query", alias, "Invalid parameter type", "type_error.query", {"expected": str(ann)}, input_value=vals if _is_list_annotation(ann) else vals[0])
     if source == "header":
@@ -393,7 +490,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 _param_error("header", alias, "Field required", "value_error.missing")
             return fallback_default
         try:
-            return cast_scalar(vals if _is_list_annotation(ann) else vals[-1], ann)
+            return _cast(vals, ann, typed, last=True)
         except ValueError:
             _param_error("header", alias, "Invalid parameter type", "type_error.header", {"expected": str(ann)}, input_value=vals if _is_list_annotation(ann) else vals[-1])
     if source == "cookie":
@@ -403,7 +500,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 _param_error("cookie", alias, "Field required", "value_error.missing")
             return fallback_default
         try:
-            return cast_scalar(val, ann)
+            return _cast([val], ann, typed)
         except ValueError:
             _param_error("cookie", alias, "Invalid parameter type", "type_error.cookie", {"expected": str(ann)}, input_value=val)
     if source == "host":
@@ -414,7 +511,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
             return fallback_default
         host = vals[-1].split(":", 1)[0].strip()
         try:
-            return cast_scalar(host, ann)
+            return _cast([host], ann, typed)
         except ValueError:
             _param_error("header", "host", "Invalid parameter type", "type_error.header", {"expected": str(ann)}, input_value=host)
     if source in ("form", "file"):
@@ -425,15 +522,18 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 _param_error(source, alias, "Field required", "value_error.missing")
             return fallback_default
         if source == "file":
+            # With typed_params, ``bytes = File()`` gets the content instead of the UploadFile.
+            item = strip_type(ann)
+            as_bytes = typed and (item is bytes or (get_origin(item) is list and get_args(item)[:1] == (bytes,)))
             if _is_list_annotation(ann):
                 files = [v for v in vals if isinstance(v, UploadFile)]
-                return files
+                return [await f.read() for f in files] if as_bytes else files
             file_value = next((v for v in vals if isinstance(v, UploadFile)), None)
             if file_value is None:
                 _param_error("file", alias, "Expected uploaded file", "type_error.file")
-            return file_value
+            return await file_value.read() if as_bytes else file_value
         try:
-            return cast_scalar(vals if _is_list_annotation(ann) else vals[0], ann)
+            return _cast(vals, ann, typed)
         except ValueError:
             _param_error("form", alias, "Invalid parameter type", "type_error.form", {"expected": str(ann)}, input_value=vals if _is_list_annotation(ann) else vals[0])
     if source == "body":
@@ -478,6 +578,85 @@ def callable_plan(fn: Callable[..., Any]) -> list[ParamSpec]:
         _CALL_PLANS[fn] = plan
     return plan
 
+def _collect(errors: list, exc: HTTPError) -> None:
+    """Keep the errors of a failed parameter, so that every bad input is reported at once."""
+    detail = exc.detail
+    if exc.status != 422 or not isinstance(detail, dict) or not isinstance(detail.get("errors"), list):
+        raise exc
+    errors.extend(detail["errors"])
+
+def _raise_collected(errors: list) -> None:
+    if errors:
+        raise HTTPError(422, "Validation Error", {"errors": errors})
+
+class _Cleanup:
+    """Finishes a dependency after the request, when ``dependency_cleanup`` is on."""
+
+    def __init__(self, target: Any, *, is_async: bool, context: bool = False):
+        self.target = target
+        self.is_async = is_async
+        self.context = context
+
+    async def __call__(self, exc: Optional[BaseException] = None) -> None:
+        if self.context:
+            info = (None, None, None) if exc is None else (type(exc), exc, exc.__traceback__)
+            if self.is_async:
+                await self.target.__aexit__(*info)
+            else:
+                await run_sync(self.target.__exit__, *info)
+            return
+        try:
+            finished = await (self._step_async(exc) if self.is_async else run_sync(self._step, exc))
+        except BaseException as raised:
+            if raised is exc:
+                return  # it saw the error and let it pass; the caller raises it
+            raise
+        if not finished:
+            if self.is_async:
+                await self.target.aclose()
+            else:
+                await run_sync(self.target.close)
+            if exc is None:
+                raise RuntimeError("Dependency generator yielded more than once")
+
+    async def _step_async(self, exc: Optional[BaseException]) -> bool:
+        try:
+            if exc is None:
+                await anext(self.target)
+            else:
+                await self.target.athrow(exc)
+        except StopAsyncIteration:
+            return True
+        return False
+
+    def _step(self, exc: Optional[BaseException]) -> bool:
+        # StopIteration can't cross a thread's future, so report it as a value.
+        try:
+            if exc is None:
+                next(self.target)
+            else:
+                self.target.throw(exc)
+        except StopIteration:
+            return True
+        return False
+
+async def run_cleanups(cleanups: list, exc: Optional[BaseException] = None) -> None:
+    """Finish dependencies, newest first. ``exc`` is the error the request failed with.
+
+    An error raised by one is handed to the ones before it and raised at the end.
+    """
+    pending = exc
+    for cb in reversed(cleanups):
+        try:
+            if isinstance(cb, _Cleanup):
+                await cb(pending)
+            else:
+                await call_callable(cb)
+        except BaseException as raised:
+            pending = raised
+    if pending is not None and pending is not exc:
+        raise pending
+
 async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], dep_cache:Dict[Callable,Any], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     out={}
     query_multi=req.query_params_multi
@@ -487,6 +666,8 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
     body_cache_ref = {"value": None}
     cleanups: list[Callable[[], Any]] = []
     overrides = dependency_overrides or {}
+    errors: list = []
+    body_failed = False
 
     async def resolve_dep_call(dep: Depends):
         fn = dep.call
@@ -499,20 +680,41 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
             dep_cache[fn] = val
         return val
 
-    for s in specs:
-        if s.kind=="request":
-            out[s.name] = req
-            continue
-        if s.kind=="dep":
-            out[s.name] = await resolve_dep_call(s.dep)
-            continue
-        if s.kind=="response":
-            out[s.name] = get_sub_response(req)
-            continue
-        value = await _read_param_value(s, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=validate_body_fn, body_param_name=body_param_name, body_param_names=body_param_names, body_cache_ref=body_cache_ref)
-        if s.check is not None and value is not None:
-            s.check(value)
-        out[s.name] = value
+    try:
+        for s in specs:
+            if s.kind=="request":
+                out[s.name] = _as_request(req, s.annotation)
+                continue
+            if s.kind=="dep":
+                _raise_collected(errors)  # no dependency runs for a request already known to be bad
+                out[s.name] = await resolve_dep_call(s.dep)
+                continue
+            if s.kind=="response":
+                out[s.name] = get_sub_response(req)
+                continue
+            if s.kind=="background":
+                out[s.name] = get_background(req)
+                continue
+            from_body = bool(validate_body_fn and body_param_names is not None and s.name in body_param_names)
+            if from_body and body_failed:
+                continue  # the body is validated as a whole, and its errors are already listed
+            try:
+                value = await _read_param_value(s, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=validate_body_fn, body_param_name=body_param_name, body_param_names=body_param_names, body_cache_ref=body_cache_ref)
+                if s.check is not None and value is not None:
+                    s.check(value)
+            except HTTPError as exc:
+                body_failed = body_failed or from_body
+                _collect(errors, exc)
+                continue
+            out[s.name] = value
+        _raise_collected(errors)
+    except BaseException as exc:
+        if getattr(req.scope.get("app"), "dependency_cleanup", False):
+            await run_cleanups(cleanups, exc)
+        else:
+            for cb in reversed(cleanups):
+                await call_callable(cb)
+        raise
     return out, cleanups
 
 async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path: Dict[str, str], receive, path_param_names: set[str], dep_cache: Dict[Callable, Any], cleanups: list[Callable[[], Any]], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
@@ -520,15 +722,22 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
     fn = overrides.get(fn, fn)
     kwargs: dict[str, Any] = {}
     body_cache_ref = {"value": None}
+    app = req.scope.get("app")
+    validate_bodies = bool(getattr(app, "validate_dependency_bodies", False))
+    errors: list = []
     for spec in callable_plan(fn):
         name = spec.name
         if spec.kind == "request":
-            kwargs[name] = req
+            kwargs[name] = _as_request(req, spec.annotation)
             continue
         if spec.kind == "response":
             kwargs[name] = get_sub_response(req)
             continue
+        if spec.kind == "background":
+            kwargs[name] = get_background(req)
+            continue
         if spec.kind == "dep":
+            _raise_collected(errors)
             default = spec.dep
             dep_fn = overrides.get(default.call, default.call)
             if default.cache and dep_fn in dep_cache:
@@ -540,18 +749,40 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
                 dep_cache[dep_fn] = dep_val
             kwargs[name] = dep_val
             continue
-        value = await _read_param_value(spec, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, body_cache_ref=body_cache_ref)
-        if spec.check is not None and value is not None:
-            spec.check(value)
+        try:
+            # A model in a dependency comes from the body, as it does in a handler.
+            model_body = (
+                spec.kind == "auto" and spec.default is inspect._empty and name not in path_param_names
+                and req.scope.get("method") in _BODY_METHODS and is_body_type(spec.annotation)
+                and name not in query_multi
+            )
+            if model_body:
+                await check_content_type(req, receive)
+                body = await req.parse_payload(receive)
+                if body is None:
+                    _param_error("body", name, "Body required", "value_error.missing")
+                wrapped = isinstance(body, dict) and isinstance(body.get(name), (dict, list))
+                value = _validate_body_value(spec.annotation, body[name] if wrapped else body)
+            else:
+                value = await _read_param_value(spec, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, body_cache_ref=body_cache_ref)
+                if validate_bodies and spec.kind == "param" and spec.param is not None and spec.param.source == "body" and spec.annotation is not inspect._empty and value is not None:
+                    value = _validate_body_value(spec.annotation, value)
+            if spec.check is not None and value is not None:
+                spec.check(value)
+        except HTTPError as exc:
+            _collect(errors, exc)
+            continue
         kwargs[name] = value
+    _raise_collected(errors)
 
     result = await call_callable(fn, **kwargs)
+    full = bool(getattr(app, "dependency_cleanup", False))
     if inspect.isasyncgen(result):
         try:
             value = await anext(result)
         except StopAsyncIteration:
             raise HTTPError(500, "Dependency generator did not yield a value")
-        cleanups.append(result.aclose)
+        cleanups.append(_Cleanup(result, is_async=True) if full else result.aclose)
         return value
     if inspect.isgenerator(result):
         try:
@@ -560,7 +791,16 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             raise HTTPError(500, "Dependency generator did not yield a value")
         async def _close_sync_generator(gen=result):
             await run_sync(gen.close)
-        cleanups.append(_close_sync_generator)
+        cleanups.append(_Cleanup(result, is_async=False) if full else _close_sync_generator)
+        return value
+    # Only what @contextmanager made: connections and files have __enter__ too, and are left alone.
+    if full and isinstance(result, contextlib._AsyncGeneratorContextManager):
+        value = await result.__aenter__()
+        cleanups.append(_Cleanup(result, is_async=True, context=True))
+        return value
+    if full and isinstance(result, contextlib._GeneratorContextManager):
+        value = await run_sync(result.__enter__)
+        cleanups.append(_Cleanup(result, is_async=False, context=True))
         return value
     return result
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional
 from uuid import UUID
@@ -50,14 +51,64 @@ def _parse_param_segment(seg: str):
     return name, converter
 
 
+_PARAM = re.compile(r"\{[^{}]*\}")
+
+
+def _segment_parts(seg: str) -> list:
+    """Split one path segment into literal strings and ``(name, converter)`` pairs.
+
+    ``"{name}.{ext}"`` gives ``[("name", "str"), ".", ("ext", "str")]``. A segment whose
+    braces don't form such a pattern is read as before 1.3.0: one parameter when it starts
+    and ends with a brace, plain text otherwise.
+    """
+    parts: list = []
+    pos = 0
+    try:
+        for found in _PARAM.finditer(seg):
+            if found.start() > pos:
+                parts.append(seg[pos:found.start()])
+            parts.append(_parse_param_segment(found.group()))
+            pos = found.end()
+        if pos < len(seg):
+            parts.append(seg[pos:])
+    except ValueError:
+        parts = []
+    adjacent = any(not isinstance(a, str) and not isinstance(b, str) for a, b in zip(parts, parts[1:]))
+    path_in_mixed = len(parts) > 1 and any(not isinstance(p, str) and p[1] == "path" for p in parts)
+    if parts and not adjacent and not path_in_mixed:
+        return parts
+    if seg.startswith("{") and seg.endswith("}"):
+        return [_parse_param_segment(seg)]
+    return [seg]
+
+
+def _segment_params(seg: str) -> list[tuple[str, str]]:
+    return [p for p in _segment_parts(seg) if not isinstance(p, str)]
+
+
+# Which dynamic segment is tried first where several fit: ones with literal text, then the
+# narrower converters.
+_ORDER = {"int": 1, "float": 2, "uuid": 3, "str": 4, "path": 5}
+
+
+class _Param:
+    __slots__ = ("key", "converters", "pattern", "rank", "node")
+
+    def __init__(self, key: tuple, converters: tuple, pattern: Optional[re.Pattern], rank: int):
+        self.key = key
+        self.converters = converters
+        self.pattern = pattern  # None when the whole segment is one parameter
+        self.rank = rank
+        self.node = _Node()
+
+
 class _Node:
-    __slots__=("static","param","param_name","param_converter","handler")
+    __slots__=("static","params","handler","names")
     def __init__(self):
         self.static={}
-        self.param=None
-        self.param_name=None
-        self.param_converter="str"
+        self.params: list[_Param]=[]
         self.handler=None
+        self.names: tuple[str, ...]=()
 
 class Router:
     def __init__(self): self._trees={}
@@ -67,65 +118,78 @@ class Router:
             raise ValueError("path must start with /")
         root=self._trees.setdefault(method, _Node())
         node=root
+        names: list[str] = []
         segments = [s for s in path.split("/") if s]
         for idx, seg in enumerate(segments):
-            if seg.startswith("{") and seg.endswith("}"):
-                name, converter = _parse_param_segment(seg)
-                if converter == "path" and idx != len(segments) - 1:
-                    raise ValueError("path converter must be the final segment")
-                if node.param is None:
-                    node.param=_Node()
-                    node.param_name=name
-                    node.param_converter=converter
-                elif node.param_name != name or node.param_converter != converter:
-                    raise ValueError(f"conflicting dynamic route segment: {seg}")
-                node=node.param
-            else:
+            parts = _segment_parts(seg)
+            found = [p for p in parts if not isinstance(p, str)]
+            if not found:
                 node=node.static.setdefault(seg, _Node())
+                continue
+            converters = tuple(converter for _name, converter in found)
+            if "path" in converters and idx != len(segments) - 1:
+                raise ValueError("path converter must be the final segment")
+            names.extend(name or "param" for name, _converter in found)
+            key = tuple(p if isinstance(p, str) else ("{}", p[1]) for p in parts)
+            child = next((p for p in node.params if p.key == key), None)
+            if child is None:
+                if len(parts) == 1:
+                    child = _Param(key, converters, None, _ORDER[converters[0]])
+                else:
+                    pattern = re.compile("".join(re.escape(p) if isinstance(p, str) else "(.+?)" for p in parts))
+                    child = _Param(key, converters, pattern, 0)
+                node.params.append(child)
+                node.params.sort(key=lambda p: p.rank)
+            node=child.node
         if node.handler is not None:
             raise ValueError(f"duplicate route: {method} {path}")
         node.handler=handler
+        node.names=tuple(names)
 
     def match(self, method:str, path:str)->Optional[Match]:
         root=self._trees.get(method.upper())
         if root is None:
             return None
-        node=root
-        params: Dict[str,str]={}
         segments=[s for s in path.split("/") if s]
-        end=len(segments)
-        # Places where a literal segment won although a {param} is registered there
-        # too: (node, index, params so far), tried if the literal leads to no route.
-        fallbacks=[]
-        try_static=True
-        i=0
-        while True:
-            while i < end:
-                seg = segments[i]
-                nxt=node.static.get(seg) if try_static else None
-                try_static=True
-                if nxt is not None:
-                    if node.param is not None:
-                        fallbacks.append((node, i, dict(params)))
-                    node=nxt
-                    i += 1
-                    continue
-                if node.param is None:
-                    break
-                converter = node.param_converter or "str"
-                if converter == "path":
-                    params[node.param_name or "param"] = "/".join(segments[i:])
-                    node = node.param
-                    i = end
-                    continue
-                if not _is_valid_converter_value(converter, seg):
-                    break
-                params[node.param_name or "param"]=seg
-                node=node.param
+        found = self._find(root, segments, 0, ())
+        if found is None:
+            return None
+        node, values = found
+        return Match(handler=node.handler, params=dict(zip(node.names, values)))
+
+    def methods(self, path: str) -> list[str]:
+        """The HTTP methods that have a route for ``path``."""
+        return sorted(m for m in self._trees if m != "WS" and self.match(m, path) is not None)
+
+    def _find(self, node: _Node, segments: list[str], i: int, values: tuple):
+        # Literal segments win over {param}; a branch that leads nowhere is backed out of.
+        end = len(segments)
+        while i < end:
+            seg = segments[i]
+            static = node.static.get(seg)
+            if not node.params:
+                if static is None:
+                    return None
+                node = static
                 i += 1
-            if i == end and node.handler is not None:
-                return Match(handler=node.handler, params=params)
-            if not fallbacks:
-                return None
-            node, i, params = fallbacks.pop()
-            try_static=False
+                continue
+            if static is not None:
+                found = self._find(static, segments, i + 1, values)
+                if found is not None:
+                    return found
+            for param in node.params:
+                if param.pattern is not None:
+                    hit = param.pattern.fullmatch(seg)
+                    if hit is None or not all(map(_is_valid_converter_value, param.converters, hit.groups())):
+                        continue
+                    found = self._find(param.node, segments, i + 1, values + hit.groups())
+                elif param.converters[0] == "path":
+                    found = self._find(param.node, segments, end, values + ("/".join(segments[i:]),))
+                elif _is_valid_converter_value(param.converters[0], seg):
+                    found = self._find(param.node, segments, i + 1, values + (seg,))
+                else:
+                    continue
+                if found is not None:
+                    return found
+            return None
+        return (node, values) if node.handler is not None else None

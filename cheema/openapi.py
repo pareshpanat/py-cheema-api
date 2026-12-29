@@ -5,16 +5,24 @@ import inspect
 import json
 import types
 from collections import abc
+from dataclasses import MISSING
 from typing import Annotated, Any, Dict, Set, Union, get_args, get_origin
 from uuid import UUID
 
-from .annotations import class_annotations
+from .coerce import is_model_type, model_params, strip_type
 from .deps import Param, ParamSpec, callable_plan
-from .models import Model, model_to_json_schema, type_to_schema
+from .models import (
+    FieldInfo,
+    Model,
+    _model_fields,
+    is_optional,
+    model_to_json_schema,
+    type_to_schema,
+)
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
 from .request import UploadFile
 from .response_filter import wraps_model
-from .routing import _parse_param_segment
+from .routing import _segment_params, _segment_parts
 
 # Shapes around a model that get their own schema (generic classes such as Page[Out] don't).
 _WRAPPERS = (Annotated, Union, types.UnionType, list, tuple, set, frozenset, dict, abc.Sequence, abc.Iterable, abc.Collection, abc.Mapping, abc.MutableMapping)
@@ -43,6 +51,15 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 components["schemas"][name] = pydantic_model_json_schema(m)
             return {"$ref": f"#/components/schemas/{name}"}
         return _schema_for_param(m, components, seen)
+
+    def body_schema(tp: Any) -> dict[str, Any]:
+        """The schema of a body parameter. A bare ``dict`` or ``list`` is an object or an array, not a string."""
+        bare = strip_type(tp)
+        if bare is dict:
+            return {"type": "object"}
+        if bare is list:
+            return {"type": "array", "items": {}}
+        return model_ref_any(tp)
 
     def wrapped_schema(tp: Any) -> dict[str, Any]:
         """The schema of a ``response_model`` such as ``list[Out]`` or ``Out | None``."""
@@ -81,7 +98,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             done.add(model)
             if isinstance(model, type) and issubclass(model, Model):
                 components["schemas"][model.__name__] = model_to_json_schema(model)
-                for _, tp in class_annotations(model).items():
+                for _, tp in _model_fields(model).items():
                     for nested in _find_models(tp):
                         if nested not in done:
                             seen.add(nested)
@@ -138,7 +155,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
 
         converters = _path_converters(route.path)
         documented: set[tuple[str, str]] = set()
-        for p in _documented_param_specs(route):
+        for p in _expand_model_params(_documented_param_specs(route), route):
             if p.kind == "param" and p.param is not None:
                 explicit: Param = p.param
                 kind = explicit.source
@@ -169,7 +186,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                     form_required.append(param_name)
                 continue
             if kind == "body":
-                schema = model_ref_any(ann)
+                schema = body_schema(ann)
                 if p.kind == "param" and p.param is not None and p.param.schema:
                     schema = dict(p.param.schema)
                 if p.kind == "param" and p.param is not None:
@@ -235,7 +252,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": model_ref_any(route.request_body_model)}}}
         elif route.request_body_type is not None:
             request_media_type = "application/json"
-            operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": _schema_for_param(route.request_body_type, components, seen)}}}
+            operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": body_schema(route.request_body_type)}}}
 
         if "requestBody" in operation:
             if body_description:
@@ -265,6 +282,12 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 schema = wrapped_schema(route.response_model)
                 operation["responses"][success_code]["content"] = {"application/json": {"schema": schema}}
 
+        if route.stream_item is not None:
+            # A handler that yields: the schema is that of one line or event.
+            events = route.response_class is not None and route.response_class.__name__ == "EventSourceResponse"
+            media = "text/event-stream" if events else "application/x-ndjson"
+            operation["responses"][success_code] = {"description": default_desc, "content": {media: {"schema": wrapped_schema(route.stream_item)}}}
+
         _apply_route_examples(operation, route.examples, request_media_type)
 
         if route.openapi_extra:
@@ -289,6 +312,8 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
     doc: dict[str, Any] = {"openapi": "3.0.3", "info": {"title": title, "version": version}, "paths": paths, "components": components}
     if webhooks:
         doc["webhooks"] = webhooks
+    if getattr(app, "openapi_version", "3.0.3") == "3.1.0":
+        doc = _as_openapi_31(doc)
     if ws_docs:
         doc["x-cheema-websockets"] = ws_docs
         doc["x-cheema-websocket-conventions"] = {
@@ -308,6 +333,27 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             },
         }
     return doc
+
+
+def _as_openapi_31(doc: dict[str, Any]) -> dict[str, Any]:
+    """3.1 uses JSON Schema, where ``null`` is a type rather than ``nullable: true``."""
+
+    def convert(node: Any) -> Any:
+        if isinstance(node, list):
+            return [convert(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        out = {key: convert(value) for key, value in node.items() if not (key == "nullable" and isinstance(value, bool))}
+        if node.get("nullable") is True:
+            if isinstance(out.get("type"), str):
+                out["type"] = [out["type"], "null"]
+            else:
+                out = {"anyOf": [out, {"type": "null"}]}
+        return out
+
+    result = convert(doc)
+    result["openapi"] = "3.1.0"
+    return result
 
 
 def _find_models(tp) -> Set[type]:
@@ -494,20 +540,41 @@ def _openapi_path(path: str) -> str:
         return path
     out = []
     for seg in path.split("/"):
-        if seg.startswith("{") and seg.endswith("}"):
-            name, _converter = _parse_param_segment(seg)
-            seg = "{" + name + "}"
-        out.append(seg)
+        out.append("".join(part if isinstance(part, str) else "{" + part[0] + "}" for part in _segment_parts(seg)))
     return "/".join(out)
 
 
 def _path_converters(path: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for seg in path.split("/"):
-        if seg.startswith("{") and seg.endswith("}"):
-            name, converter = _parse_param_segment(seg)
-            out[name] = converter
+    return {name: converter for seg in path.split("/") for name, converter in _segment_params(seg)}
+
+
+def _expand_model_params(specs: list[ParamSpec], route) -> list[ParamSpec]:
+    """A query, header, cookie or form model is documented as its fields."""
+    out: list[ParamSpec] = []
+    for spec in specs:
+        model = strip_type(spec.annotation)
+        if spec.kind != "param" or spec.param is None or spec.param.source not in ("query", "header", "cookie", "form") or not is_model_type(model):
+            out.append(spec)
+            continue
+        for name, alias, ann in model_params(model):
+            key = alias or name
+            if spec.param.source == "header":
+                key = key.replace("_", "-")
+            param = Param(source=spec.param.source, alias=key, required=_field_required(model, name, ann))
+            out.append(ParamSpec(name, "param", strip_type(ann), inspect._empty, param=param))
     return out
+
+
+def _field_required(model: Any, name: str, ann: Any) -> bool:
+    if is_pydantic_model_class(model):
+        return model.model_fields[name].is_required()
+    if _is_dataclass_cls(model):
+        field = model.__dataclass_fields__[name]
+        return field.default is MISSING and field.default_factory is MISSING
+    if _is_typed_dict_cls(model):
+        return name in model.__required_keys__
+    default = getattr(model, name, inspect._empty)
+    return (default is inspect._empty or isinstance(default, FieldInfo)) and not is_optional(ann)
 
 
 def _documented_param_specs(route) -> list[ParamSpec]:
