@@ -2375,13 +2375,14 @@ class Cheema:
         # A GET route also answers HEAD, unless HEAD has its own route.
         if method == "HEAD" and self.router.match("HEAD", req.path) is None and (alt is None or self.router.match("HEAD", alt) is None):
             method = "GET"
-        # Files win over routes; the fallback page and "no such file" don't.
-        static_res = self._serve_static(req.path, req=req, misses=False)
-        if static_res is None and not self._has_own_route(method, req.path, alt):
-            static_res = self._serve_static(req.path, req=req)
-        if static_res is not None:
-            req.scope["cheema.route"] = req.path
-            return static_res
+        if self._static_mounts:
+            # Files win over routes; the fallback page and "no such file" don't.
+            static_res = self._serve_static(req.path, req=req, misses=False)
+            if static_res is None and not self._has_own_route(method, req.path, alt):
+                static_res = self._serve_static(req.path, req=req)
+            if static_res is not None:
+                req.scope["cheema.route"] = req.path
+                return static_res
         if self.redirect_slashes and req.path != "/":
             if alt:
                 keys = self._route_keys()

@@ -154,7 +154,7 @@ Fixes for things that went wrong without an error, and the features behind many 
 
 **Data**
 
-- `response_model=list[User]`, `User | None` and other shapes around a model now send only the declared fields, as do pydantic subclass instances. DataFrames and database cursors lose the other columns.
+- `response_model=list[User]`, `User | None` and other shapes around a model now send only the declared fields, as do pydantic subclass instances and server-sent events. DataFrames and database cursors lose the other columns.
 - A model that inherits from another keeps the parent's fields in replies.
 
 **Fixed**
@@ -162,8 +162,9 @@ Fixes for things that went wrong without an error, and the features behind many 
 - Static files no longer hide routes, and `/users/me/posts` is found beside `/users/{user_id}/posts`.
 - Server-sent event `id` and `event` values can't add fields to the stream.
 - `cheema.outbound.fetch()` no longer sends `Authorization` or cookies on when a redirect changes the port, or goes from `https` to `http`.
-- `204` replies have no `null` body, `bytes` are sent as bytes, and generators are streamed as JSON Lines.
+- `204` and `304` replies never send a body, `bytes` are sent as bytes, and generators are streamed as JSON Lines, each item as it is made.
 - The docs pages escape their title and work behind a proxy path.
+- A WebSocket dependency that refuses closes with 1008 instead of failing with a 500 ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)), and a client closing a WebSocket is no longer recorded as 1011 ([#27](https://github.com/pareshpanat/py-cheema-api/issues/27)).
 - A badly formed JSON body is a `422` that says where, and a body nested too deeply to parse is a `422` instead of a `500`.
 - Production warnings show even when logging isn't set up, and `cheema run --production` help says what it does.
 
@@ -189,7 +190,7 @@ No API was removed. These replies differ from before:
 - `HEAD` runs the `GET` handler instead of answering `404`. A check of your own that looks only for `GET` should include `HEAD`.
 - A route now answers before the SPA fallback page or a static `404`.
 - A `422` may list more than one error, and a JSON syntax error has a `detail` with the line and column.
-- A required `dict`, list of models or union of models on `POST`, `PUT`, `PATCH` or `DELETE` is read from the body.
+- A required `dict`, list of models or union of models on `POST`, `PUT`, `PATCH` or `DELETE` is read from the body, in handlers and dependencies. A request that sends it in the query string still has it read from there.
 - Server-sent events send pydantic and dataclass data as JSON.
 
 ### v1.2.2
@@ -467,34 +468,6 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
 - Current status: v1.3.0
-
-## Known issues
-These affect v1.3.0 and earlier. Each has a workaround you can use now.
-
-- **WebSocket dependency errors are not turned into a close** ([#26](https://github.com/pareshpanat/py-cheema-api/issues/26)). When a dependency on a WebSocket route raises an HTTP error, such as `websocket_jwt_auth` or `websocket_token_auth` rejecting a missing or bad token, the error escapes the app. The server logs a traceback and answers the handshake with HTTP 500 instead of closing with 1008. Workaround: wrap the check in your own dependency that returns `None` on failure, then close with 1008 in the handler:
-
-  ```python
-  from cheema import Depends, HTTPError, WebSocket, status, websocket_jwt_auth
-
-  jwt_auth = websocket_jwt_auth(SECRET)
-
-  async def claims_or_none(socket: WebSocket):
-      try:
-          return await jwt_auth(socket)
-      except HTTPError:
-          return None
-
-  @app.websocket("/live")
-  async def live(socket: WebSocket, claims=Depends(claims_or_none)):
-      if claims is None:
-          await socket.close(status.WS_1008_POLICY_VIOLATION)
-          return
-      await socket.accept()
-  ```
-
-  For `websocket_token_auth`, pass `auto_error=False` and close with 1008 when the token is `None`.
-
-- **A client-closed WebSocket is recorded as 1011** ([#27](https://github.com/pareshpanat/py-cheema-api/issues/27)). `StructuredLoggingMiddleware`, `MetricsMiddleware` and `TracingMiddleware` report close code 1011 for a WebSocket that the client closed normally, so logs, metrics and traces show it as a server error. The access log from `log_format` only covers HTTP and is not affected. Workaround: when reading these records, treat a WebSocket 1011 with no error attached as a normal disconnect.
 
 ## Install
 
