@@ -53,6 +53,7 @@ from .deps import (
     format_dependency_graph,
     iter_dependency_markers,
     prepare_annotations,
+    query_value,
     resolve_dependencies,
     run_cleanups,
     warn_unresolved,
@@ -895,16 +896,28 @@ class Cheema:
                         body_model = request_body_type
 
                 body_param_names = {x[0] for x in compiled_body}
+                # Before 1.3.0 these were read from the query string; a request that still sends one there gets that.
+                query_compatible = {p.name for p in body_candidates if p.name in complex_body and not _is_body_candidate(p)}
                 async def _vb(req:Request, receive):
                     primary_media = None
                     if len(compiled_body) == 1 and compiled_body[0][6]:
                         primary_media = compiled_body[0][6]
+                    out = {}
+                    in_body = compiled_body
+                    if query_compatible:
+                        query = req.query_params_multi
+                        for name in query_compatible:
+                            if name in query:
+                                ann = next(entry[2] for entry in compiled_body if entry[0] == name)
+                                out[name] = query_value(query[name], ann)
+                        in_body = [entry for entry in compiled_body if entry[0] not in out]
+                        if not in_body:
+                            return out
                     await check_content_type(req, receive, primary_media)
                     raw = await req.parse_payload(receive, media_type=primary_media)
-                    out = {}
-                    multi = len(compiled_body) > 1
+                    multi = len(in_body) > 1
                     errors: list = []
-                    for name, alias, ann, validator, required, embed, _media_type in compiled_body:
+                    for name, alias, ann, validator, required, embed, _media_type in in_body:
                         key = alias or name
                         use_embed = embed if embed is not None else multi
                         if use_embed:
@@ -913,8 +926,8 @@ class Cheema:
                             if key not in raw:
                                 if required:
                                     errors.append({"loc": ["body", key], "msg": "Field required", "type": "value_error.missing"})
-                                continue
-                                out[name] = None
+                                else:
+                                    out[name] = None
                                 continue
                             value = raw.get(key)
                             loc_prefix = ("body", key)

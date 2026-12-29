@@ -405,6 +405,10 @@ def _cast(values: list[str], ann: Any, typed: bool, *, last: bool = False) -> An
         return convert_values(values, ann, last=last)
     return cast_scalar(values if _is_list_annotation(ann) else values[-1 if last else 0], ann)
 
+def query_value(values: list[str], ann: Any) -> Any:
+    """A query value as it was passed before 1.3.0 read this parameter from the body."""
+    return cast_scalar(values if _is_list_annotation(ann) else values[0], ann)
+
 def _validate_body_value(ann: Any, value: Any) -> Any:
     base = strip_type(ann)
     if (base is dict or get_origin(base) is dict) and not isinstance(value, dict):
@@ -443,7 +447,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
         fallback_default = None if default is inspect._empty else default
     app = req.scope.get("app")
     typed = bool(getattr(app, "typed_params", False))
-    if source in ("query", "header", "cookie", "form"):
+    # Only with a marker such as ``Query()``: an unmarked model keeps its meaning from before 1.3.0.
+    if spec.kind == "param" and source in ("query", "header", "cookie", "form"):
         model = strip_type(ann)
         if is_model_type(model):
             if source == "query":
@@ -747,6 +752,7 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             model_body = (
                 spec.kind == "auto" and spec.default is inspect._empty and name not in path_param_names
                 and req.scope.get("method") in _BODY_METHODS and is_body_type(spec.annotation)
+                and name not in query_multi
             )
             if model_body:
                 await check_content_type(req, receive)

@@ -52,6 +52,15 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             return {"$ref": f"#/components/schemas/{name}"}
         return _schema_for_param(m, components, seen)
 
+    def body_schema(tp: Any) -> dict[str, Any]:
+        """The schema of a body parameter. A bare ``dict`` or ``list`` is an object or an array, not a string."""
+        bare = strip_type(tp)
+        if bare is dict:
+            return {"type": "object"}
+        if bare is list:
+            return {"type": "array", "items": {}}
+        return model_ref_any(tp)
+
     def wrapped_schema(tp: Any) -> dict[str, Any]:
         """The schema of a ``response_model`` such as ``list[Out]`` or ``Out | None``."""
         while get_origin(tp) is Annotated:
@@ -177,7 +186,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                     form_required.append(param_name)
                 continue
             if kind == "body":
-                schema = model_ref_any(ann)
+                schema = body_schema(ann)
                 if p.kind == "param" and p.param is not None and p.param.schema:
                     schema = dict(p.param.schema)
                 if p.kind == "param" and p.param is not None:
@@ -243,7 +252,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": model_ref_any(route.request_body_model)}}}
         elif route.request_body_type is not None:
             request_media_type = "application/json"
-            operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": _schema_for_param(route.request_body_type, components, seen)}}}
+            operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": body_schema(route.request_body_type)}}}
 
         if "requestBody" in operation:
             if body_description:

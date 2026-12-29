@@ -57,18 +57,29 @@ _PARAM = re.compile(r"\{[^{}]*\}")
 def _segment_parts(seg: str) -> list:
     """Split one path segment into literal strings and ``(name, converter)`` pairs.
 
-    ``"{name}.{ext}"`` gives ``[("name", "str"), ".", ("ext", "str")]``.
+    ``"{name}.{ext}"`` gives ``[("name", "str"), ".", ("ext", "str")]``. A segment whose
+    braces don't form such a pattern is read as before 1.3.0: one parameter when it starts
+    and ends with a brace, plain text otherwise.
     """
     parts: list = []
     pos = 0
-    for found in _PARAM.finditer(seg):
-        if found.start() > pos:
-            parts.append(seg[pos:found.start()])
-        parts.append(_parse_param_segment(found.group()))
-        pos = found.end()
-    if pos < len(seg):
-        parts.append(seg[pos:])
-    return parts
+    try:
+        for found in _PARAM.finditer(seg):
+            if found.start() > pos:
+                parts.append(seg[pos:found.start()])
+            parts.append(_parse_param_segment(found.group()))
+            pos = found.end()
+        if pos < len(seg):
+            parts.append(seg[pos:])
+    except ValueError:
+        parts = []
+    adjacent = any(not isinstance(a, str) and not isinstance(b, str) for a, b in zip(parts, parts[1:]))
+    path_in_mixed = len(parts) > 1 and any(not isinstance(p, str) and p[1] == "path" for p in parts)
+    if parts and not adjacent and not path_in_mixed:
+        return parts
+    if seg.startswith("{") and seg.endswith("}"):
+        return [_parse_param_segment(seg)]
+    return [seg]
 
 
 def _segment_params(seg: str) -> list[tuple[str, str]]:
@@ -116,24 +127,20 @@ class Router:
                 node=node.static.setdefault(seg, _Node())
                 continue
             converters = tuple(converter for _name, converter in found)
-            if "path" in converters and (idx != len(segments) - 1 or len(parts) != 1):
+            if "path" in converters and idx != len(segments) - 1:
                 raise ValueError("path converter must be the final segment")
-            names.extend(name for name, _converter in found)
+            names.extend(name or "param" for name, _converter in found)
             key = tuple(p if isinstance(p, str) else ("{}", p[1]) for p in parts)
             child = next((p for p in node.params if p.key == key), None)
             if child is None:
                 if len(parts) == 1:
                     child = _Param(key, converters, None, _ORDER[converters[0]])
                 else:
-                    if any(not isinstance(a, str) and not isinstance(b, str) for a, b in zip(parts, parts[1:])):
-                        raise ValueError(f"path parameters in one segment need text between them: {seg}")
                     pattern = re.compile("".join(re.escape(p) if isinstance(p, str) else "(.+?)" for p in parts))
                     child = _Param(key, converters, pattern, 0)
                 node.params.append(child)
                 node.params.sort(key=lambda p: p.rank)
             node=child.node
-        if len(set(names)) != len(names):
-            raise ValueError(f"a path parameter name is used twice: {path}")
         if node.handler is not None:
             raise ValueError(f"duplicate route: {method} {path}")
         node.handler=handler
