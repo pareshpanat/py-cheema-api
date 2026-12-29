@@ -38,6 +38,7 @@ class Local:
                 pass
 
             def do_GET(self):
+                Local.seen.append(dict(self.headers))  # before replying, so the client can't get ahead of it
                 status, headers, body = routes.get(self.path, (404, {}, b"nope"))
                 self.send_response(status)
                 for k, v in headers.items():
@@ -45,7 +46,6 @@ class Local:
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                Local.seen.append(dict(self.headers))
 
         Local.seen = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -120,6 +120,27 @@ def test_redirects_are_checked_and_drop_credentials(monkeypatch):
             fetch(f"http://127.0.0.1:{big.port}/", max_bytes=10)
         assert asyncio.run(afetch(f"http://127.0.0.1:{big.port}/")).text() == "x" * 100
         big.close()
+    finally:
+        start.close()
+        target.close()
+
+
+def test_a_redirect_from_https_to_http_drops_credentials(monkeypatch):
+    import cheema.outbound as outbound
+
+    target = Local({"/final": (200, {}, b"done")})
+    start = Local({"/": (302, {"location": f"http://127.0.0.1:{target.port}/final"}, b"")})
+    # There is no certificate here, so the "https" hop is a plain connection underneath.
+    monkeypatch.setattr(outbound, "_PinnedHTTPSConnection", lambda host, ips, port, timeout, ctx: outbound._PinnedHTTPConnection(host, ips, port, timeout))
+    sent = {"Authorization": "Bearer t", "Cookie": "s=1", "X-Keep": "1"}
+    try:
+        fetch(f"https://127.0.0.1:{start.port}/", headers=sent, allow_private=True)
+        first, last = Local.seen[-2:]
+        assert first["Authorization"] == "Bearer t" and first["Cookie"] == "s=1"
+        assert "Authorization" not in last and "Cookie" not in last and last["X-Keep"] == "1"
+        # Plain http to plain http on the same host is as before.
+        fetch(f"http://127.0.0.1:{start.port}/", headers=sent, allow_private=True)
+        assert Local.seen[-1]["Authorization"] == "Bearer t" and Local.seen[-1]["Cookie"] == "s=1"
     finally:
         start.close()
         target.close()

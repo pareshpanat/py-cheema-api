@@ -9,7 +9,7 @@ make your server reach places they can't. ``fetch()`` stops that server-side req
 - private, loopback, link-local (cloud metadata), multicast and reserved addresses are refused,
   in IPv4, IPv6 and IPv4-mapped forms;
 - each redirect is checked the same way before it is followed, and ``Authorization`` and cookies
-  aren't sent on to another host;
+  aren't sent on to another host, or from ``https`` to ``http``;
 - user names in the URL are refused, and the reply is cut at ``max_bytes``.
 
 Standard library only. ``afetch()`` runs it in a worker thread for async code.
@@ -165,6 +165,7 @@ def fetch(
     current = url
     redirects: list[str] = []
     first_host: Optional[str] = None
+    used_tls = False
     verb = method.upper()
     payload = body
     for _ in range(max_redirects + 1):
@@ -186,8 +187,9 @@ def fetch(
         ips = _resolve(host, port, allow_private)
         if first_host is None:
             first_host = host
-        elif host != first_host:
+        if host != first_host or (used_tls and scheme == "http"):
             send_headers = {k: v for k, v in send_headers.items() if k.lower() not in _SENSITIVE}
+        used_tls = used_tls or scheme == "https"
         conn: http.client.HTTPConnection
         if scheme == "https":
             conn = _PinnedHTTPSConnection(host, ips, port, timeout, ctx)

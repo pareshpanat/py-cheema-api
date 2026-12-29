@@ -161,6 +161,7 @@ Fixes for things that went wrong without an error, and the features behind many 
 
 - Static files no longer hide routes, and `/users/me/posts` is found beside `/users/{user_id}/posts`.
 - Server-sent event `id` and `event` values can't add fields to the stream.
+- `cheema.outbound.fetch()` no longer sends `Authorization` or cookies on when a redirect goes from `https` to `http`.
 - `204` replies have no `null` body, `bytes` are sent as bytes, and generators are streamed as JSON Lines.
 - The docs pages escape their title and work behind a proxy path.
 - A badly formed JSON body is a `422` that says where, and a body nested too deeply to parse is a `422` instead of a `500`.
