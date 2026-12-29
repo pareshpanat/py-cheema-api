@@ -179,7 +179,7 @@ Fixes for things that went wrong without an error, and the features behind many 
 
 **Off until you switch them on**
 
-`typed_params`, `dependency_cleanup`, `validate_dependency_bodies`, `reject_unknown_results`, `strict_json`, `method_not_allowed`, `require_content_type`, `response_model_from_annotation` and `openapi_version="3.1.0"`. See [the API reference](docs/api-reference.md#stricter-options).
+`typed_params`, `dependency_cleanup`, `validate_dependency_bodies`, `reject_unknown_results`, `strict_json`, `method_not_allowed`, `require_content_type`, `response_model_from_annotation`, `utf8_filenames` (non-English upload file names) and `openapi_version="3.1.0"`. See [the API reference](docs/api-reference.md#stricter-options).
 
 #### Upgrading from 1.2.2
 

@@ -267,3 +267,17 @@ def test_a_single_arrow_record_batch_is_filtered_like_a_table():
         return Batch()
 
     assert TestClient(app).get("/x").json() == [{"a": 1}]
+
+
+def test_upload_names_are_read_as_utf8_when_asked():
+    from cheema import File, UploadFile
+
+    for utf8, expected in ((False, "caf\u00c3\u00a9.txt"), (True, "caf\u00e9.txt")):
+        app = Cheema(utf8_filenames=utf8)
+
+        @app.post("/up")
+        def up(f: UploadFile = File()):
+            return f.filename
+
+        client = TestClient(app)
+        assert client.request("POST", "/up", files={"f": ("caf\u00e9.txt", b"x")}).text == expected

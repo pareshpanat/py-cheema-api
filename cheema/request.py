@@ -753,11 +753,18 @@ class Request:
                 buffer += nxt
             raw_headers, buffer = buffer.split(b"\r\n\r\n", 1)
             headers: dict[str, str] = {}
+            # Browsers send file names as UTF-8. Reading them that way is opt-in, since an app may
+            # already decode the Latin-1 text it gets itself.
+            utf8 = bool(getattr(self.scope.get("app"), "utf8_filenames", False))
             for line in raw_headers.split(b"\r\n"):
                 if b":" not in line:
                     continue
                 k, v = line.split(b":", 1)
-                headers[k.decode("latin1").lower().strip()] = v.decode("latin1").strip()
+                key = k.decode("latin1").lower().strip()
+                try:
+                    headers[key] = v.decode("utf-8" if utf8 and key == "content-disposition" else "latin1").strip()
+                except UnicodeDecodeError:
+                    headers[key] = v.decode("latin1").strip()
             disp, disp_params = _parse_disposition(headers.get("content-disposition", ""))
             if disp != "form-data":
                 return

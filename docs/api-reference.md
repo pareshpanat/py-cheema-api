@@ -117,6 +117,7 @@ Cheema(
     require_content_type=False,
     openapi_version="3.0.3",
     default_response_class=None,
+    utf8_filenames=False,
 )
 ```
 
@@ -349,6 +350,7 @@ Each of these can change how a working app answers, so each is off until you swi
 | `strict_json=True` | `NaN` and `Infinity` are refused in JSON requests and written as `null` in replies. |
 | `method_not_allowed=True` | A wrong method gets `405` with `Allow`, not `404`. |
 | `require_content_type=True` | A body without the Content-Type the route reads (JSON by default) gets `415`. This stops a plain HTML form from posting to a JSON route. Routes that read raw bytes (`application/octet-stream`) take any type. |
+| `utf8_filenames=True` | Upload file names (and form field names) are read as UTF-8, as browsers send them. Without it, `é` arrives as `Ã©`. |
 | `openapi_version="3.1.0"` | The schema is written as OpenAPI 3.1. |
 
 ### Paths
