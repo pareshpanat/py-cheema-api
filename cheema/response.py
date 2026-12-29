@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable, Optional, Tuple, Union
 from uuid import UUID
 
 from .pydantic_compat import dump_pydantic_model, is_pydantic_model_instance
+from .utils import call_callable
 
 Headers = Iterable[Tuple[bytes, bytes]]
 Body = Union[bytes, bytearray, memoryview]
@@ -567,6 +568,19 @@ class FileResponse(Response):
         if end < start:
             await send({"type":"http.response.body","body":b""})
         await self._run_background()
+
+class BackgroundTasks:
+    """Work to run after the response is sent. Declare a parameter with this type to get one."""
+
+    def __init__(self):
+        self.tasks: list[BackgroundTask] = []
+
+    def add_task(self, fn: Callable[..., Any], *args, **kwargs) -> None:
+        self.tasks.append(BackgroundTask(fn, *args, **kwargs))
+
+    async def __call__(self) -> None:
+        for task in self.tasks:
+            await call_callable(task.fn, *task.args, **task.kwargs)
 
 class BackgroundTask:
     def __init__(self, fn: Callable[..., Any], *args, **kwargs):

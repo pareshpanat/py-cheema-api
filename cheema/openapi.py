@@ -13,7 +13,7 @@ from .models import Model, _model_fields, model_to_json_schema, type_to_schema
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
 from .request import UploadFile
 from .response_filter import wraps_model
-from .routing import _parse_param_segment
+from .routing import _segment_params, _segment_parts
 
 # Shapes around a model that get their own schema (generic classes such as Page[Out] don't).
 _WRAPPERS = (Annotated, Union, types.UnionType, list, tuple, set, frozenset, dict, abc.Sequence, abc.Iterable, abc.Collection, abc.Mapping, abc.MutableMapping)
@@ -493,20 +493,12 @@ def _openapi_path(path: str) -> str:
         return path
     out = []
     for seg in path.split("/"):
-        if seg.startswith("{") and seg.endswith("}"):
-            name, _converter = _parse_param_segment(seg)
-            seg = "{" + name + "}"
-        out.append(seg)
+        out.append("".join(part if isinstance(part, str) else "{" + part[0] + "}" for part in _segment_parts(seg)))
     return "/".join(out)
 
 
 def _path_converters(path: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for seg in path.split("/"):
-        if seg.startswith("{") and seg.endswith("}"):
-            name, converter = _parse_param_segment(seg)
-            out[name] = converter
-    return out
+    return {name: converter for seg in path.split("/") for name, converter in _segment_params(seg)}
 
 
 def _documented_param_specs(route) -> list[ParamSpec]:
