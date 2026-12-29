@@ -2,11 +2,14 @@
 
 import dataclasses
 import datetime as dt
+import sys
 import uuid
 from contextlib import contextmanager
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Literal, Optional
+
+import pytest
 
 from cheema import (
     Body,
@@ -265,3 +268,23 @@ def test_request_subclass():
         return {"agent": request.agent}
 
     assert TestClient(app).get("/x", headers={"user-agent": "me"}).json() == {"agent": "me"}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="the type statement needs Python 3.12")
+def test_type_statement_aliases():
+    namespace: dict = {}
+    exec(
+        "from typing import Annotated\n"
+        "from cheema import Cheema, Depends\n"
+        "def who(): return 'me'\n"
+        "type Who = Annotated[str, Depends(who)]\n"
+        "app = Cheema()\n"
+        "@app.get('/a')\n"
+        "def a(u: Who): return {'u': u}\n"
+        "@app.get('/b')\n"
+        "def b(u: Annotated[Who, 'meta']): return {'u': u}\n",
+        namespace,
+    )
+    client = TestClient(namespace["app"])
+    assert client.get("/a").json() == {"u": "me"}
+    assert client.get("/b").json() == {"u": "me"}

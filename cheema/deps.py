@@ -174,8 +174,14 @@ def normalize_parameter(annotation: Any, default: Any) -> tuple[Any, Any]:
     rest of the planner only has to handle the older ``x: int = Query(...)`` style. Done
     once per route at registration (and cached for dependencies), never per request.
     """
-    while type(annotation).__name__ == "TypeAliasType":  # ``type X = Annotated[...]``
-        annotation = annotation.__value__
+    while True:  # ``type X = Annotated[...]``, also inside another Annotated
+        if type(annotation).__name__ == "TypeAliasType":
+            annotation = annotation.__value__
+        elif get_origin(annotation) is Annotated and type(get_args(annotation)[0]).__name__ == "TypeAliasType":
+            base, *meta = get_args(annotation)
+            annotation = Annotated[(base.__value__, *meta)]
+        else:
+            break
     if get_origin(annotation) is Annotated:
         args = get_args(annotation)
         base, meta = args[0], args[1:]
