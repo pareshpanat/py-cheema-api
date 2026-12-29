@@ -310,7 +310,9 @@ def test_four_workers_share_a_sqlite_lock_and_run_each_slot_once(tmp_path):
         began = time.time()
         for s in schedulers:
             await s.start()
-        await asyncio.sleep(0.55)
+        # A slow machine skips slots, so wait for the runs rather than for a fixed time.
+        while (len(hits) < 4 or time.time() - began < 0.55) and time.time() - began < 30:
+            await asyncio.sleep(0.01)
         for s in schedulers:
             await s.close()
         return hits, schedulers, time.time() - began
