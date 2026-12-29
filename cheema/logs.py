@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, TextIO
 from urllib.parse import unquote_plus
 
 from .observability import _header_map, _request_id_ctx, get_request_id
+from .utils import watch_disconnect
 
 __all__ = [
     "LOG_FORMATS",
@@ -714,6 +715,11 @@ class LoggingMiddleware:
             trace_token = _trace_ctx.set(ctx)
             log_access = self.access_log and scope_type == "http" and scope.get("path", "") not in self.skip_paths
             status_code = 500 if scope_type == "http" else 1011
+
+            def client_closed(code):
+                nonlocal status_code
+                status_code = code
+
             size = 0
             started = time.perf_counter()
 
@@ -730,7 +736,7 @@ class LoggingMiddleware:
 
             error: Optional[BaseException] = None
             try:
-                await app(scope, receive, send_wrapper)
+                await app(scope, watch_disconnect(receive, client_closed), send_wrapper)
             except Exception as exc:
                 error = exc
                 raise

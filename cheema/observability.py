@@ -10,6 +10,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol
 
+from .utils import watch_disconnect
+
 ASGIApp = Callable[[dict, Callable, Callable], Any]
 
 _request_id_ctx: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("cheema_request_id", default=None)
@@ -105,6 +107,11 @@ class StructuredLoggingMiddleware:
             method = scope.get("method", "WS" if scope_type == "websocket" else "")
             path = scope.get("path", "")
             status_code = 500 if scope_type == "http" else 1011
+
+            def client_closed(code):
+                nonlocal status_code
+                status_code = code
+
             error: Optional[str] = None
             started = time.perf_counter()
 
@@ -117,7 +124,7 @@ class StructuredLoggingMiddleware:
                 await send(msg)
 
             try:
-                await app(scope, receive, send_wrapper)
+                await app(scope, watch_disconnect(receive, client_closed), send_wrapper)
             except Exception as exc:
                 error = type(exc).__name__
                 raise
@@ -170,6 +177,11 @@ class MetricsMiddleware:
             method = scope.get("method", "WS" if scope_type == "websocket" else "")
             path = scope.get("path", "")
             status_code = 500 if scope_type == "http" else 1011
+
+            def client_closed(code):
+                nonlocal status_code
+                status_code = code
+
             started = time.perf_counter()
 
             async def send_wrapper(msg):
@@ -181,7 +193,7 @@ class MetricsMiddleware:
                 await send(msg)
 
             try:
-                await app(scope, receive, send_wrapper)
+                await app(scope, watch_disconnect(receive, client_closed), send_wrapper)
             finally:
                 event = MetricEvent(
                     scope_type=scope_type,
@@ -487,6 +499,11 @@ class TracingMiddleware:
             }
             ctx = self.hook.on_request_start(scope, attrs)
             status_code = 500 if scope_type == "http" else 1011
+
+            def client_closed(code):
+                nonlocal status_code
+                status_code = code
+
             error: Optional[BaseException] = None
 
             async def send_wrapper(msg):
@@ -498,7 +515,7 @@ class TracingMiddleware:
                 await send(msg)
 
             try:
-                await app(scope, receive, send_wrapper)
+                await app(scope, watch_disconnect(receive, client_closed), send_wrapper)
             except Exception as exc:
                 error = exc
                 raise

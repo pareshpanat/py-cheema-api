@@ -89,7 +89,14 @@ from .pydantic_compat import (
     validate_pydantic_model,
 )
 from .request import Request, State, WebSocket
-from .response import FileResponse, HTMLResponse, JSONResponse, Response, TextResponse
+from .response import (
+    EventSourceResponse,
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    TextResponse,
+)
 from .response_filter import compile_response_filter, wraps_model
 from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
 from .utils import call_callable, run_sync, timeout
@@ -235,8 +242,11 @@ def _filter_response(shape: Callable[[Any], Any], result: Any, response_class: O
     streams_rows = response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
     if is_table(result):
         return result if response_class is not None and not streams_rows else shape(result)
+    if response_class is not None and issubclass(response_class, EventSourceResponse) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
+        return shape.events(result)
     if (streams_rows or response_class is None) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
-        return shape.rows(result)
+        # A plain generator reply runs in a thread, so a slow one doesn't stop the server.
+        return shape.rows(_off_loop(result) if response_class is None and inspect.isgenerator(result) else result)
     filtered = shape(result)
     if filtered is result:
         return result
@@ -350,7 +360,7 @@ def _head_only(response: Response) -> Response:
     if isinstance(response, FileResponse):
         return response
     headers = list(response.headers or [])
-    if type(response).send is Response.send and not any(k.lower() == b"content-length" for k, _ in headers):
+    if type(response).send is Response.send and response.status not in (204, 304) and not any(k.lower() == b"content-length" for k, _ in headers):
         headers.append((b"content-length", str(len(bytes(response.body))).encode("ascii")))
     return Response(status=response.status, headers=headers, body=b"", background=response.background)
 
@@ -2349,6 +2359,15 @@ class Cheema:
             self._route_keys_size = len(self._routes)
         return self._route_keys_cache
 
+    def _has_own_route(self, method: str, path: str, alt: Optional[str]) -> bool:
+        """Whether the app declares a route here. The built-in docs pages don't count, so a
+        static mount that covered them before 1.3.0 still does, and the schema stays unpublished."""
+        for candidate in (path, alt):
+            match = self.router.match(method, candidate) if candidate is not None else None
+            if match is not None and not match.handler.internal:
+                return True
+        return False
+
     async def _handle(self, req:Request, receive, send)->Response:
         method = req.method
         alt = _alternate_slash_path(req.path) if self.redirect_slashes else None
@@ -2357,7 +2376,7 @@ class Cheema:
             method = "GET"
         # Files win over routes; the fallback page and "no such file" don't.
         static_res = self._serve_static(req.path, req=req, misses=False)
-        if static_res is None and self.router.match(method, req.path) is None and (alt is None or self.router.match(method, alt) is None):
+        if static_res is None and not self._has_own_route(method, req.path, alt):
             static_res = self._serve_static(req.path, req=req)
         if static_res is not None:
             req.scope["cheema.route"] = req.path
@@ -2497,10 +2516,10 @@ class Cheema:
                 resp.status = int(sub.status)
             if sub.headers:
                 resp.headers = [*list(resp.headers or []), *list(sub.headers)]
-        if res is None and resp.status in (204, 304):
-            # These statuses have no body, so don't send "null".
-            resp.body = b""
-            resp.headers = [(k, v) for k, v in resp.headers or [] if k.lower() != b"content-type"]
+        if resp.status in (204, 304) and (res is None or resp.body or type(resp).send is not Response.send):
+            # These statuses have no body: sending one is a protocol error that the server refuses.
+            headers = [(k, v) for k, v in resp.headers or [] if k.lower() not in (b"content-type", b"content-length")]
+            return Response(status=resp.status, headers=headers, body=b"", background=resp.background)
         return resp
 
     def _warn_upload_limit(self, req: Request, limit: int) -> None:
@@ -2672,7 +2691,7 @@ class Cheema:
             if isinstance(result, (bytes, bytearray, memoryview)):
                 return Response(status=status, headers=[(b"content-type", b"application/octet-stream")], body=bytes(result))
             if inspect.isgenerator(result) or inspect.isasyncgen(result):
-                return NDJSONResponse(_off_loop(result), status=status, encoders=self._json_encoders)
+                return NDJSONResponse(_off_loop(result), status=status, encoders=self._json_encoders, batch_size=1)  # send each as it is made
         if response_class_override is not None:
             if response_class_override is JSONResponse:
                 return JSONResponse(result, status=status, encoders=self._json_encoders)
@@ -2843,7 +2862,12 @@ class Cheema:
                 await ws.close(1000)
             return
         dep_cache = {}
-        kwargs, cleanups = await resolve_dependencies(route.param_specs, req=ws, receive=receive, path_param_names=route.path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, dep_cache=dep_cache, dependency_overrides=self.dependency_overrides)
+        try:
+            kwargs, cleanups = await resolve_dependencies(route.param_specs, req=ws, receive=receive, path_param_names=route.path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, dep_cache=dep_cache, dependency_overrides=self.dependency_overrides)
+        except HTTPError as exc:  # refused before the handshake, as when the handler raises it
+            ws.scope["cheema.handler_error"] = exc
+            await ws.close(1008)
+            return
         try:
             call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
             await call_callable(route.handler, **call_kwargs)

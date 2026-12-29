@@ -25,7 +25,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from dataclasses import fields as dataclass_fields
-from dataclasses import is_dataclass
+from dataclasses import is_dataclass, replace
 from typing import (
     Annotated,
     Any,
@@ -43,7 +43,7 @@ from .annotations import class_annotations, inherited_annotations, is_unresolved
 from .data import is_table, iter_rows, table_columns
 from .models import FieldInfo, Model, _discriminator_tags_for_arg, _model_config
 from .pydantic_compat import is_pydantic_model_class, is_pydantic_model_instance
-from .response import _find_encoder
+from .response import SSEEvent, _find_encoder
 
 logger = logging.getLogger("cheema")
 
@@ -382,6 +382,28 @@ class _Shape:
         fields, keep_unknown = item.fields(tuple(item.classes))
         kept = columns if keep_unknown else [c for c in columns if c in fields]
         return _FilteredTable(table, columns, kept, item)
+
+    def events(self, source: Any) -> Any:
+        """Filter the data of a generator that a server-sent event response streams."""
+        item = self.items
+        if item is None or not (inspect.isgenerator(source) or inspect.isasyncgen(source)):
+            return source
+
+        def one(value: Any) -> Any:
+            if isinstance(value, SSEEvent):  # a dataclass too, so this comes first
+                return replace(value, data=one(value.data))
+            if isinstance(value, Mapping) or is_pydantic_model_instance(value) or (is_dataclass(value) and not isinstance(value, type)):
+                return item(value)
+            return value  # text and the like carry no fields
+
+        if inspect.isgenerator(source):
+            return (one(value) for value in source)
+
+        async def filtered():
+            async for value in source:
+                yield one(value)
+
+        return filtered()
 
     def rows(self, source: Any) -> Any:
         """Filter the rows of a generator that a CSV, NDJSON or JSON response streams."""
