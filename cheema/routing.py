@@ -111,7 +111,9 @@ class _Node:
         self.names: tuple[str, ...]=()
 
 class Router:
-    def __init__(self): self._trees={}
+    def __init__(self):
+        self._trees={}
+        self._static={}  # (method, path) of routes without parameters, matched without walking the tree
     def add(self, method:str, path:str, handler:Callable):
         method=method.upper()
         if not path.startswith("/"):
@@ -145,9 +147,16 @@ class Router:
             raise ValueError(f"duplicate route: {method} {path}")
         node.handler=handler
         node.names=tuple(names)
+        if not names:
+            self._static[method, "/" + "/".join(segments)] = handler
 
     def match(self, method:str, path:str)->Optional[Match]:
-        root=self._trees.get(method.upper())
+        method=method.upper()
+        # A literal route always wins over one with parameters, so it needs no search.
+        handler=self._static.get((method, path))
+        if handler is not None:
+            return Match(handler=handler, params={})
+        root=self._trees.get(method)
         if root is None:
             return None
         segments=[s for s in path.split("/") if s]
@@ -171,6 +180,16 @@ class Router:
                 if static is None:
                     return None
                 node = static
+                i += 1
+                continue
+            elif static is None and len(node.params) == 1 and node.params[0].pattern is None and node.params[0].converters[0] != "path":
+                # One parameter and nothing else to try: no need to be able to come back here.
+                param = node.params[0]
+                converter = param.converters[0]
+                if converter != "str" and not _is_valid_converter_value(converter, seg):
+                    return None
+                values += (seg,)
+                node = param.node
                 i += 1
                 continue
             if static is not None:

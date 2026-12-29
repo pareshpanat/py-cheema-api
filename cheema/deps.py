@@ -479,7 +479,9 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 _param_error("query", alias, "Field required", "value_error.missing")
             return fallback_default
         try:
-            return _cast(vals, ann, typed)
+            if typed:
+                return convert_values(vals, ann)
+            return cast_scalar(vals if _is_list_annotation(ann) else vals[0], ann)
         except ValueError:
             _param_error("query", alias, "Invalid parameter type", "type_error.query", {"expected": str(ann)}, input_value=vals if _is_list_annotation(ann) else vals[0])
     if source == "header":
@@ -686,7 +688,8 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
                 out[s.name] = _as_request(req, s.annotation)
                 continue
             if s.kind=="dep":
-                _raise_collected(errors)  # no dependency runs for a request already known to be bad
+                if errors:  # no dependency runs for a request already known to be bad
+                    _raise_collected(errors)
                 out[s.name] = await resolve_dep_call(s.dep)
                 continue
             if s.kind=="response":
@@ -707,7 +710,8 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
                 _collect(errors, exc)
                 continue
             out[s.name] = value
-        _raise_collected(errors)
+        if errors:
+            _raise_collected(errors)
     except BaseException as exc:
         if getattr(req.scope.get("app"), "dependency_cleanup", False):
             await run_cleanups(cleanups, exc)

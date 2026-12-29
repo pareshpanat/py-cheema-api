@@ -358,7 +358,7 @@ class _Shape:
         return self._plain(value)
 
     def _plain(self, value: Any) -> Any:
-        if isinstance(value, Mapping):
+        if type(value) is dict or isinstance(value, Mapping):
             if self.classes and (self.values is None or not value or any(str(k) in self.fields(tuple(self.classes))[0] for k in value)):
                 return self.project(value)
             if self.values is not None:
