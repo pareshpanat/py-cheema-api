@@ -226,14 +226,19 @@ class TestClient:
             "headers": scope_headers,
         }
         events = [{"type": "http.request", "body": body, "more_body": False}]
+        ended = asyncio.Event()
 
         async def receive():
             if events:
                 return events.pop(0)
+            if scope.get("cheema.wait_for_disconnect"):
+                await ended.wait()  # as a server does: the client is still reading
             return {"type": "http.disconnect"}
 
         async def send(msg):
             sent.append(msg)
+            if msg["type"] == "http.response.body" and not msg.get("more_body"):
+                ended.set()
 
         await self.app(scope, receive, send)
         start = next(x for x in sent if x["type"] == "http.response.start")
@@ -518,14 +523,19 @@ class AsyncTestClient:
             "headers": scope_headers,
         }
         events = [{"type": "http.request", "body": body, "more_body": False}]
+        ended = asyncio.Event()
 
         async def receive():
             if events:
                 return events.pop(0)
+            if scope.get("cheema.wait_for_disconnect"):
+                await ended.wait()  # as a server does: the client is still reading
             return {"type": "http.disconnect"}
 
         async def send(msg):
             sent.append(msg)
+            if msg["type"] == "http.response.body" and not msg.get("more_body"):
+                ended.set()
 
         await self.app(scope, receive, send)
         start = next(x for x in sent if x["type"] == "http.response.start")

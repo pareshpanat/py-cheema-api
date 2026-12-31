@@ -1156,11 +1156,17 @@ class MCPServer:
         if first[0] == "done":
             return first[1]
         receive = req.scope.get("cheema.receive")
+        # an in-process client has to hold back "disconnect" until the stream has ended
+        req.scope["cheema.wait_for_disconnect"] = True
 
         async def events():
             gone = asyncio.ensure_future(_until_disconnect(receive)) if receive is not None else None
             get: Optional["asyncio.Task[Any]"] = None
             item = first
+
+            def left() -> bool:
+                return gone is not None and gone.done() and gone.exception() is None
+
             try:
                 while True:
                     kind, value, body = item
@@ -1172,23 +1178,26 @@ class MCPServer:
                         return
                     yield _sse(value)
                     get = loop.create_task(queue.get())
-                    while True:
+                    # the client may also have left while the last event was being sent, so
+                    # that is checked before waiting and before taking the next message
+                    while not left():
                         watch = {get} if gone is None or gone.done() else {get, gone}
                         done, _ = await asyncio.wait(watch, timeout=_KEEPALIVE_SECONDS, return_when=asyncio.FIRST_COMPLETED)
                         if get in done:
-                            item = get.result()
                             break
-                        if gone is not None and gone in done:
-                            if not modern:
-                                # the older protocol doesn't treat this as a cancel: let the
-                                # call finish, but don't wait for answers that can't come
-                                future = next((self._waiting[w] for w in waiting if w in self._waiting), None)
-                                waiting.insert(0, "gone")
-                                if future is not None and not future[0].done():
-                                    future[0].set_result(None)
-                                await asyncio.shield(task)
-                            return
-                        yield b": ping\n\n"
+                        if not done:
+                            yield b": ping\n\n"
+                    if left():
+                        if not modern:
+                            # the older protocol doesn't treat this as a cancel: let the
+                            # call finish, but don't wait for answers that can't come
+                            future = next((self._waiting[w] for w in waiting if w in self._waiting), None)
+                            waiting.insert(0, "gone")
+                            if future is not None and not future[0].done():
+                                future[0].set_result(None)
+                            await asyncio.shield(task)
+                        return
+                    item = get.result()
             finally:
                 for extra in (get, gone):
                     if extra is not None and not extra.done():

@@ -138,8 +138,13 @@ class Call:
                 await self.chunks.put(msg.get("body", b""))
                 if not msg.get("more_body"):
                     await self.chunks.put(None)
+                elif msg.get("body"):
+                    await self.on_send()
 
         self.task = asyncio.ensure_future(app(scope, receive, send))
+
+    async def on_send(self):
+        """Called while a piece of a streamed reply is being sent."""
 
     async def chunk(self):
         return await asyncio.wait_for(self.chunks.get(), 5)
@@ -827,4 +832,32 @@ def test_stdio_loop_answers_questions_cancels_calls_and_ends_at_end_of_input():
     assert answers == [1, 2, 4, 5]  # the cancelled call got no reply
     assert done == [1] and stopped == ["report"]
     assert "left before answering" in out[-1]["result"]["content"][0]["text"]
+    nothing_left(app, mcp)
+
+
+def test_a_client_that_leaves_while_an_event_is_being_sent_still_stops_the_tool():
+    app, mcp, done, stopped = make_app()
+
+    class LeavesMidSend(Call):
+        async def on_send(self):
+            # gone before the send returns, as on a busy server
+            self.leave.set()
+            await asyncio.sleep(0.05)
+
+    async def run():
+        call = LeavesMidSend(app, *modern("report", {"steps": 50, "pause": 0.01}, {"progressToken": "p"}))
+        await asyncio.wait_for(call.task, 10)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert stopped == ["report"] and done == []
+    nothing_left(app, mcp)
+
+
+def test_the_test_client_gets_the_result_of_a_slow_call_with_progress():
+    app, mcp, done, stopped = make_app()
+    body, headers = modern("report", {"steps": 3, "pause": 0.02}, {"progressToken": "p"})
+    reply = TestClient(app).post("/mcp", json=body, headers=headers)
+    assert '"structuredContent":{"rows":3}' in reply.text
+    assert done == ["report"] and stopped == []
     nothing_left(app, mcp)
