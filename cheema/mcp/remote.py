@@ -273,7 +273,7 @@ class RemoteServer:
     def _too_large(self) -> RemoteError:
         return RemoteError(f"the {self.name} MCP server sent a reply over {MAX_REPLY_BYTES // (1024 * 1024)} MB")
 
-    def _post_sync(self, body: bytes, headers: dict[str, str], request_id: Any, timeout: float) -> tuple[int, dict[str, str], Optional[dict[str, Any]]]:
+    def _post_sync(self, body: bytes, headers: dict[str, str], request_id: Any, timeout: float, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> tuple[int, dict[str, str], Optional[dict[str, Any]]]:
         request = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
         try:
             resp = _OPENER.open(request, timeout=timeout)  # noqa: S310 (the URL is checked to be http(s))
@@ -290,7 +290,7 @@ class RemoteServer:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             try:
                 if "text/event-stream" in resp_headers.get("content-type", ""):
-                    answer = _read_event_stream(resp, request_id)
+                    answer = _read_event_stream(resp, request_id, on_progress)
                 else:
                     raw = resp.read(MAX_REPLY_BYTES + 1)
                     if len(raw) > MAX_REPLY_BYTES:
@@ -302,11 +302,11 @@ class RemoteServer:
                 raise RemoteError(f"the {self.name} MCP server stopped answering: {exc}") from None
             return resp.status, resp_headers, answer
 
-    async def _send(self, session: _Session, token: Optional[str], message: dict[str, Any], timeout: float) -> Optional[dict[str, Any]]:
+    async def _send(self, session: _Session, token: Optional[str], message: dict[str, Any], timeout: float, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> Optional[dict[str, Any]]:
         headers = self._headers(session, token)
         body = json.dumps(message).encode("utf-8")
         loop = asyncio.get_running_loop()
-        status, resp_headers, answer = await loop.run_in_executor(_pool(), self._post_sync, body, headers, message.get("id"), timeout)
+        status, resp_headers, answer = await loop.run_in_executor(_pool(), self._post_sync, body, headers, message.get("id"), timeout, on_progress)
         if resp_headers.get("mcp-session-id"):
             session.session_id = resp_headers["mcp-session-id"]
         if "id" not in message:
@@ -343,13 +343,15 @@ class RemoteServer:
         self._next_id += 1
         return self._next_id
 
-    async def request(self, method: str, params: dict[str, Any], token: Optional[str] = None, *, timeout: Optional[float] = None) -> dict[str, Any]:
+    async def request(self, method: str, params: dict[str, Any], token: Optional[str] = None, *, timeout: Optional[float] = None, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> dict[str, Any]:
         """Send one request, starting a session first and once more if the server dropped it."""
         session = self._session(token)
         for attempt in (1, 2):
             await self._ensure_session(session, token)
             try:
-                answer = await self._send(session, token, {"jsonrpc": "2.0", "id": self._new_id(), "method": method, "params": params}, timeout or self.timeout)
+                request_id = self._new_id()
+                sent = params if on_progress is None else {**params, "_meta": {"progressToken": request_id}}
+                answer = await self._send(session, token, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": sent}, timeout or self.timeout, on_progress)
                 return _result(answer, self.name)
             except _SessionExpired:
                 session.protocol = None
@@ -387,8 +389,10 @@ class RemoteServer:
         session.failed_at = 0.0
         return tools
 
-    async def call_tool(self, name: str, arguments: dict[str, Any], token: Optional[str] = None) -> dict[str, Any]:
-        return await self.request("tools/call", {"name": name, "arguments": arguments}, token)
+    async def call_tool(self, name: str, arguments: dict[str, Any], token: Optional[str] = None, *, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> dict[str, Any]:
+        """Call a tool. ``on_progress`` gets the params of each progress notification the server
+        sends before its reply, from the thread that reads it."""
+        return await self.request("tools/call", {"name": name, "arguments": arguments}, token, on_progress=on_progress)
 
 
 def fingerprint(definition: dict[str, Any]) -> str:
@@ -432,7 +436,7 @@ def _is_reply(message: Optional[dict[str, Any]], request_id: Any) -> bool:
     return message is not None and message.get("id") == request_id and ("result" in message or "error" in message)
 
 
-def _read_event_stream(resp: Any, request_id: Any) -> Optional[dict[str, Any]]:
+def _read_event_stream(resp: Any, request_id: Any, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> Optional[dict[str, Any]]:
     """Read server-sent events until the reply to ``request_id`` arrives or the stream ends."""
     total = 0
     data_lines: list[str] = []
@@ -449,6 +453,10 @@ def _read_event_stream(resp: Any, request_id: Any) -> Optional[dict[str, Any]]:
             data_lines = []
             if _is_reply(message, request_id):
                 return message
+            if on_progress is not None and message is not None and message.get("method") == "notifications/progress":
+                params = message.get("params")
+                if isinstance(params, dict) and params.get("progressToken") == request_id:
+                    on_progress(params)
             continue
         if line.startswith("data:"):
             value = line[5:]

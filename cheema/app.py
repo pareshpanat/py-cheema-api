@@ -497,6 +497,7 @@ class Cheema:
         self._path_timeouts: dict[str, float] = {}
         self.max_body_bytes=max_body_bytes
         self._sem=asyncio.Semaphore(max_concurrency)
+        self._max_concurrency = int(max_concurrency)
         self._routes=[]
         self._route_keys_cache: set[tuple[str, str]] = set()
         self._route_keys_size = 0
@@ -1738,6 +1739,9 @@ class Cheema:
         audience: Any = None,
         allow_writes: bool = False,
         forward_headers: Any = (),
+        oauth: Any = None,
+        elicitation_timeout: float = 300.0,
+        state_secret: Optional[str] = None,
     ):
         """Serve chosen routes as Model Context Protocol tools at ``path``.
 
@@ -1755,7 +1759,10 @@ class Cheema:
         challenges and checks a JWT's audience against ``resource_url`` (or ``audience``;
         ``False`` skips it). ``allow_writes=True`` lets routes marked ``@mcp.expose()`` be POST,
         PUT, PATCH or DELETE tools. ``forward_headers`` names extra request headers sent on to
-        the route. Returns the ``MCPServer``. See ``docs/mcp.md``.
+        the route. ``oauth=OAuthSignIn(...)`` adds a sign-in server so agents' users sign in with
+        the app's own accounts. A tool that asks its user something waits
+        ``elicitation_timeout`` seconds for the answer; give every worker the same
+        ``state_secret``. Returns the ``MCPServer``. See ``docs/mcp.md``.
         """
         from .mcp import MCPServer
 
@@ -1779,6 +1786,9 @@ class Cheema:
             audience=audience,
             allow_writes=allow_writes,
             forward_headers=forward_headers,
+            oauth=oauth,
+            elicitation_timeout=elicitation_timeout,
+            state_secret=state_secret,
         )
         server.install()
         self._mcp_servers.append(server)
@@ -2839,10 +2849,27 @@ class Cheema:
                     longer = self._path_timeouts.get(path)
                     if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
                         limit = max(limit, longer)
+                agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
+                if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
+                    limit = max(limit, agent_call["timeout"])
                 async with timeout(limit):
                     resp=await self._http_handler(req, receive, send)
             except Exception as exc:
                 resp=await self._handle_exception(req, exc)
+            except BaseException:
+                # An agent's tool call stopped to ask its user something; the MCP endpoint
+                # reads the question and ignores this reply.
+                call = scope.get("cheema.mcp_call")
+                state = call.get("state") if isinstance(call, dict) else None
+                if state is not None and state.stopped:
+                    resp = Response(status=409, headers=[(b"content-length", b"0")], body=b"")
+                else:
+                    # A cancelled request (a tool call that timed out or was abandoned) is no
+                    # longer in flight; shutdown must not wait for it.
+                    self._inflight_http -= 1
+                    if self._inflight_http <= 0:
+                        self._drain_event.set()
+                    raise
             failed: Optional[BaseException] = None
             try:
                 if req.scope.get("cheema.head_only"):

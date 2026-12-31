@@ -11,9 +11,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import fnmatch
+import functools
+import hashlib
+import hmac
 import inspect
 import json
 import re
+import secrets
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, urlencode, urlsplit
@@ -21,9 +26,9 @@ from urllib.parse import quote, urlencode, urlsplit
 from ..deps import Body, Depends
 from ..errors import HTTPError
 from ..logs import log_event
-from ..production import _mark_gate
+from ..production import _mark_gate, _route_calls
 from ..request import Request
-from ..response import JSONResponse, Response
+from ..response import JSONResponse, Response, StreamingResponse
 from ..routing import _segment_parts
 from . import protocol as p
 from .components import (
@@ -35,6 +40,14 @@ from .components import (
     prompt_arguments,
     template_variables,
 )
+from .interact import (
+    SCOPE_KEY,
+    CallState,
+    mcp_elicit,
+    mcp_progress,
+    open_state,
+    seal_state,
+)
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _READ_METHODS = {"GET", "HEAD"}
@@ -45,6 +58,9 @@ _FIXED_TOKEN = "__cheema_mcp_fixed_token__"
 _HEADER_NAME = re.compile(r"^[a-z0-9!#$%&'*+.^_`|~-]+$")
 _NEVER_FORWARD = {"authorization", "host", "cookie", "content-length", "content-type", "transfer-encoding", "connection", "te", "upgrade", "trailer", "keep-alive", "proxy-authorization"}
 _LIST_TTL_MS = 300_000
+_ELICIT_SESSION = "cheema-elicit-"
+_KEEPALIVE_SECONDS = 15.0
+_MAX_WAITING = 100
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,7 @@ class MCPTool:
     remote: Any = None
     remote_name: Optional[str] = None
     upstream: Optional[dict[str, Any]] = None
+    reports: bool = False  # takes Depends(mcp_progress), so it is expected to run long
 
     def definition(self) -> dict[str, Any]:
         if self.upstream is not None:
@@ -128,6 +145,12 @@ class MCPServer:
     checks that a JWT's audience is ``resource_url`` (or ``audience``). Write routes become tools
     only with ``allow_writes=True`` and ``@mcp.expose()`` on the route. ``forward_headers``
     names request headers sent on to the route besides ``Authorization``.
+
+    A tool can report progress and ask the user a question (``Depends(mcp_progress)``,
+    ``Depends(mcp_elicit)``). A question waits ``elicitation_timeout`` seconds for its answer;
+    ``state_secret`` signs what the client carries between asking and answering, and every
+    worker needs the same one. ``oauth=OAuthSignIn(...)`` adds a sign-in server of the app's
+    own and sets ``auth``, ``resource_url`` and ``authorization_servers`` from it.
     """
 
     def __init__(
@@ -152,7 +175,23 @@ class MCPServer:
         audience: Any = None,
         allow_writes: bool = False,
         forward_headers: Iterable[str] = (),
+        oauth: Any = None,
+        elicitation_timeout: float = 300.0,
+        state_secret: Optional[str] = None,
     ):
+        if oauth is not None:
+            if auth is not None and auth is not oauth.auth:
+                raise ValueError("pass auth= or oauth=, not both")
+            if resource_url is not None and resource_url.rstrip("/") != oauth.resource_url:
+                raise ValueError("resource_url must be the one OAuthSignIn was given (or leave it out)")
+            auth = oauth.auth
+            resource_url = oauth.resource_url
+            authorization_servers = tuple(authorization_servers) or (oauth.issuer,)
+            scopes = tuple(scopes) or tuple(oauth.scopes)
+        if elicitation_timeout <= 0:
+            raise ValueError("elicitation_timeout must be greater than 0")
+        if state_secret is not None and len(state_secret) < 32:
+            raise ValueError("state_secret needs at least 32 characters")
         if not path.startswith("/"):
             raise ValueError("the MCP path must start with '/'")
         if max_result < 1024:
@@ -204,6 +243,20 @@ class MCPServer:
         self._remote_skips_logged: set[str] = set()
         self._tools: Optional[dict[str, MCPTool]] = None
         self._resources: Optional[list[MCPResource]] = None
+        self.oauth = oauth
+        self.elicitation_timeout = float(elicitation_timeout)
+        # Signs requestState. Without a shared secret each process makes its own, so with
+        # several workers an answer that reaches another worker is refused.
+        if state_secret is not None:
+            self._state_key = hashlib.sha256(b"cheema.mcp.state:" + state_secret.encode("utf-8")).digest()
+        elif oauth is not None:
+            self._state_key = oauth.derived_key("mcp.state")
+        else:
+            self._state_key = secrets.token_bytes(32)
+        # Questions put to clients of the older protocol, waiting for their reply.
+        self._waiting: dict[str, tuple["asyncio.Future[Any]", str]] = {}
+        self._asking = 0  # calls that have been admitted to put questions that way
+        self._answered: dict[str, float] = {}  # requestState already used, until it expires
 
     # -- choosing routes -----------------------------------------------------------------
     def expose(self, fn: Optional[Callable[..., Any]] = None, *, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None):
@@ -561,14 +614,21 @@ class MCPServer:
                 )
         return found
 
-    async def _call_remote(self, tool: MCPTool, arguments: dict[str, Any], req: Request, principal: Any) -> dict[str, Any]:
+    async def _call_remote(self, tool: MCPTool, arguments: dict[str, Any], req: Request, principal: Any, state: CallState) -> dict[str, Any]:
         from .remote import RemoteError
 
         remote = tool.remote
         log_event("mcp.tool_call", tool=tool.name, route=tool.route_name)
         try:
             token = await remote.resolve_token(req)
-            result = await asyncio.wait_for(remote.call_tool(tool.remote_name, arguments, token), timeout=remote.timeout)
+            forward = None
+            if state.emit is not None and state.progress_token is not None:
+                loop = asyncio.get_running_loop()
+
+                def forward(params: dict[str, Any]) -> None:  # runs in the thread reading the reply
+                    loop.call_soon_threadsafe(_relay_progress, state, params)
+
+            result = await asyncio.wait_for(remote.call_tool(tool.remote_name, arguments, token, on_progress=forward), timeout=remote.timeout)
         except asyncio.TimeoutError:
             self._audit(req, principal, tool, arguments, status=504, outcome="failure")
             return _tool_error(f"The {remote.name} server took longer than {remote.timeout:g} seconds, so the call was stopped.")
@@ -674,7 +734,8 @@ class MCPServer:
 
     def _public_routes(self) -> list[Any]:
         hidden = self._hidden_prefix
-        return [r for r in self.app._routes if not r.internal and r.method.upper() != "WS" and r.path != self.path and not r.path.startswith(hidden)]
+        sign_in = f"{self.path.rstrip('/')}/oauth/" if self.oauth is not None else hidden
+        return [r for r in self.app._routes if not r.internal and r.method.upper() != "WS" and r.path != self.path and not r.path.startswith((hidden, sign_in))]
 
     def _custom_tool(self, func: Callable[..., Any], options: _ExposeOptions, hidden: str, *, read_only: bool, destructive: bool) -> MCPTool:
         from ..app import Cheema
@@ -804,6 +865,7 @@ class MCPServer:
             query_params=tuple(query_params),
             body_key=body_key,
             scopes=tuple(route_scopes),
+            reports=any(call is mcp_progress for call in _route_calls(route)),
         )
 
     # -- the endpoint ----------------------------------------------------------------------
@@ -850,6 +912,8 @@ class MCPServer:
             _ = self.resources
 
         self.app.startup(_check_tools)
+        if self.oauth is not None:
+            self.oauth.install(self)
 
     async def handle(self, req: Request, raw: bytes) -> Response:
         headers = {k.lower(): v for k, v in req.headers.items()}
@@ -871,6 +935,8 @@ class MCPServer:
             return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: send one JSON-RPC 2.0 object"), status=400)
         method = message.get("method")
         request_id = message.get("id")
+        if method is None and ("result" in message or "error" in message) and self._accept_answer(req, principal, message):
+            return Response(status=202)
         if not isinstance(method, str):
             return JSONResponse(p.error_body(request_id, p.INVALID_REQUEST, "Invalid request: no method"), status=400)
         if "id" not in message:
@@ -894,20 +960,259 @@ class MCPServer:
                         f"Unsupported protocol version: {header_version}",
                         data={"requested": header_version, "supported": list(p.SUPPORTED_VERSIONS)},
                     )
-            result = await self._dispatch(method, params, req, modern=modern, principal=principal)
-        except _AuthChallenge as challenge:
-            return self._challenge_response(challenge)
+            state = self._call_state(params, req, headers, modern=modern, principal=principal) if method == "tools/call" else None
         except p.ProtocolError as exc:
             return JSONResponse(p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status)
-        except _MethodNotFound:
-            return JSONResponse(p.error_body(request_id, p.METHOD_NOT_FOUND, f"Method not found: {method}"), status=404 if modern else 200)
         except _InvalidParams as exc:
             return JSONResponse(p.error_body(request_id, p.INVALID_PARAMS, str(exc)), status=200)
+
+        work = functools.partial(self._dispatch, method, params, req, modern=modern, principal=principal, state=state)
+        if state is not None and "text/event-stream" in headers.get("accept", "") and (state.progress_token is not None or (state.can_ask and not modern)):
+            return await self._stream_call(request_id, work, state, req, principal, modern=modern)
+        response, _ = await self._answer(request_id, method, work, modern=modern)
+        if method == "initialize" and self._client_can_answer(params.get("capabilities")) and self._asks():
+            # The older protocol says what a client can do only here; the session id carries it.
+            response.headers = [*list(response.headers or []), (b"mcp-session-id", (_ELICIT_SESSION + secrets.token_urlsafe(18)).encode("ascii"))]
+        return response
+
+    async def _answer(self, request_id: Any, method: str, work: Callable[[], Any], *, modern: bool) -> tuple[Response, dict[str, Any]]:
+        """Run one request and give its HTTP response and the JSON-RPC message inside it."""
+        try:
+            result = await work()
+        except _AuthChallenge as challenge:
+            return self._challenge_response(challenge), p.error_body(request_id, p.INVALID_REQUEST, challenge.message)
+        except p.ProtocolError as exc:
+            body = p.error_body(request_id, exc.code, exc.message, exc.data)
+            return JSONResponse(body, status=exc.status), body
+        except _MethodNotFound:
+            body = p.error_body(request_id, p.METHOD_NOT_FOUND, f"Method not found: {method}")
+            return JSONResponse(body, status=404 if modern else 200), body
+        except _InvalidParams as exc:
+            body = p.error_body(request_id, p.INVALID_PARAMS, str(exc))
+            return JSONResponse(body, status=200), body
         if modern or method == "server/discover":
             result.setdefault("resultType", "complete")
             meta = result.setdefault("_meta", {})
             meta[p.META_SERVER_INFO] = self._server_info()
-        return JSONResponse(p.result_body(request_id, result))
+        body = p.result_body(request_id, result)
+        return JSONResponse(body), body
+
+    # -- progress and questions -------------------------------------------------------------
+    @staticmethod
+    def _client_can_answer(capabilities: Any) -> bool:
+        """True when a client's capabilities include form elicitation."""
+        if not isinstance(capabilities, dict):
+            return False
+        elicitation = capabilities.get("elicitation")
+        return isinstance(elicitation, dict) and (not elicitation or "form" in elicitation)
+
+    def _asks(self) -> bool:
+        """True when some route takes ``Depends(mcp_elicit)``."""
+        return any(call is mcp_elicit for route in self.app._routes for call in _route_calls(route))
+
+    def _caller(self, req: Request, principal: Any) -> str:
+        """Who is calling, to tie a question and its answer to the same user."""
+        headers = {k.lower(): v for k, v in req.headers.items()}
+        if isinstance(principal, dict) and principal.get("sub") is not None:
+            who: list[Any] = [principal.get("iss"), principal.get("sub")]
+        else:
+            who = [headers.get("authorization")]
+        who.extend(headers.get(name) for name in self.forward_headers)
+        return hashlib.sha256(json.dumps(who, default=str).encode("utf-8")).hexdigest()
+
+    def _call_state(self, params: dict[str, Any], req: Request, headers: dict[str, str], *, modern: bool, principal: Any) -> CallState:
+        meta = params.get("_meta")
+        meta = meta if isinstance(meta, dict) else {}
+        token = meta.get("progressToken")
+        if not isinstance(token, (str, int)) or isinstance(token, bool):
+            token = None
+        if not modern:
+            can_ask = headers.get("mcp-session-id", "").startswith(_ELICIT_SESSION) and "text/event-stream" in headers.get("accept", "")
+            return CallState(progress_token=token, can_ask=can_ask)
+        can_ask = self._client_can_answer(meta.get("io.modelcontextprotocol/clientCapabilities"))
+        sealed = params.get("requestState")
+        if sealed is None:
+            return CallState(progress_token=token, can_ask=can_ask)
+        data = open_state(self._state_key, sealed)
+        if data is None or data.get("t") != params.get("name") or data.get("a") != _arguments_digest(params) or not hmac.compare_digest(str(data.get("w")), self._caller(req, principal)):
+            raise _InvalidParams("requestState is not valid for this call (it may have expired); call the tool again")
+        responses = params.get("inputResponses")
+        if isinstance(responses, dict) and responses:
+            self._use_once(str(sealed))
+        return CallState(progress_token=token, can_ask=can_ask, answers=data.get("n"), asked=data.get("q"), responses=responses if isinstance(responses, dict) else None)
+
+    def _use_once(self, sealed: str) -> None:
+        """One answer runs one call: a repeat of the same requestState is refused (by this
+        process; each worker keeps its own list)."""
+        now = time.time()
+        # Kept in the order they were added, which is the order they expire in.
+        while self._answered and next(iter(self._answered.values())) <= now:
+            del self._answered[next(iter(self._answered))]
+        key = hashlib.sha256(sealed.encode("utf-8")).hexdigest()
+        if key in self._answered:
+            raise _InvalidParams("this answer was already used; call the tool again")
+        self._answered[key] = now + self.elicitation_timeout
+
+    def _input_required(self, state: CallState, params: dict[str, Any], req: Request, principal: Any) -> dict[str, Any]:
+        assert state.pending is not None
+        key, digest, question = state.pending
+        sealed = seal_state(
+            self._state_key,
+            {"t": params.get("name"), "a": _arguments_digest(params), "w": self._caller(req, principal), "n": state.answers, "q": {key: digest}},
+            ttl=self.elicitation_timeout,
+        )
+        return {"resultType": "input_required", "inputRequests": {key: {"method": "elicitation/create", "params": question}}, "requestState": sealed}
+
+    def _accept_answer(self, req: Request, principal: Any, message: dict[str, Any]) -> bool:
+        """Hand a client's reply to the call that is waiting for it (older protocol)."""
+        request_id = message.get("id")
+        waiting = self._waiting.get(request_id) if isinstance(request_id, str) else None
+        if waiting is None:
+            return False
+        future, caller = waiting
+        if not hmac.compare_digest(caller, self._caller(req, principal)):
+            return False
+        if not future.done():
+            future.set_result(message)
+        return True
+
+    def abandon_questions(self) -> None:
+        """Stop waiting for answers, such as when the client has gone."""
+        for future, _ in list(self._waiting.values()):
+            if not future.done():
+                future.set_result(None)
+
+    async def _ask_over_stream(self, state: CallState, req: Request, principal: Any, waiting: list[str]) -> Optional[str]:
+        """Put the pending question to an older-protocol client and keep its answer. Returns why
+        it couldn't, or ``None`` when the route can run again."""
+        assert state.pending is not None and state.emit is not None
+        key, digest, question = state.pending
+        if "gone" in waiting:
+            return "The client disconnected before it could be asked."
+        if "admitted" not in waiting:
+            # Each waiting call holds a request slot, and its answer needs a free one to arrive.
+            # A call is let in at its first question, so a user's answer is never wasted on
+            # a refusal at the second.
+            limit = min(_MAX_WAITING, max(1, getattr(self.app, "_max_concurrency", _MAX_WAITING * 4) // 4))
+            if self._asking >= limit:
+                return "Too many questions are waiting for an answer; try again shortly."
+            self._asking += 1
+            waiting.append("admitted")
+        request_id = "cheema-ask-" + secrets.token_urlsafe(18)
+        future: "asyncio.Future[Any]" = asyncio.get_running_loop().create_future()
+        self._waiting[request_id] = (future, self._caller(req, principal))
+        waiting.append(request_id)
+        try:
+            state.emit({"jsonrpc": "2.0", "id": request_id, "method": "elicitation/create", "params": question})
+            reply = await asyncio.wait_for(future, timeout=self.elicitation_timeout)
+        except asyncio.TimeoutError:
+            return f"No answer arrived within {self.elicitation_timeout:g} seconds, so nothing was done."
+        finally:
+            self._waiting.pop(request_id, None)
+            waiting.remove(request_id)
+        if reply is None:
+            return "The client left before answering, so nothing was done."
+        if "error" in reply or not state.answer(key, digest, reply.get("result")):
+            return "The client couldn't get an answer from the user, so nothing was done."
+        return None
+
+    async def _stream_call(self, request_id: Any, work: Callable[[], Any], state: CallState, req: Request, principal: Any, *, modern: bool) -> Response:
+        """Run a tool call that may send messages before its result. The reply is plain JSON,
+        exactly as usual, unless the tool reports progress or asks something first; then it is a
+        stream of server-sent events that ends with the result."""
+        loop = asyncio.get_running_loop()
+        queue: "asyncio.Queue[tuple[str, Any, Any]]" = asyncio.Queue()
+        waiting: list[str] = []
+
+        def put(item: tuple[str, Any, Any]) -> None:
+            # through the loop, from any thread, so messages and the result keep their order
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+
+        state.emit = lambda message: put(("message", message, None))
+        state.queued = queue.qsize
+
+        async def rounds() -> dict[str, Any]:
+            while True:
+                result = await work()
+                if modern or result.get("resultType") != "input_required":
+                    return result
+                refusal = await self._ask_over_stream(state, req, principal, waiting)
+                if refusal is not None:
+                    return _tool_error(refusal)
+
+        async def run() -> None:
+            try:
+                response, body = await self._answer(request_id, "tools/call", rounds, modern=modern)
+            except Exception as exc:  # the reply may already be streaming, so answer in it
+                log_event("mcp.tool_call_failed", level=40, error_kind=type(exc).__name__, error_message=str(exc))
+                body = p.error_body(request_id, p.INTERNAL_ERROR, "Internal error")
+                response = JSONResponse(body, status=500)
+            finally:
+                if "admitted" in waiting:
+                    waiting.remove("admitted")
+                    self._asking -= 1
+            state.emit = None
+            put(("done", response, body))
+
+        task = loop.create_task(run())
+        try:
+            first = await queue.get()
+        except BaseException:
+            task.cancel()
+            raise
+        if first[0] == "done":
+            return first[1]
+        receive = req.scope.get("cheema.receive")
+        # an in-process client has to hold back "disconnect" until the stream has ended
+        req.scope["cheema.wait_for_disconnect"] = True
+
+        async def events():
+            gone = asyncio.ensure_future(_until_disconnect(receive)) if receive is not None else None
+            get: Optional["asyncio.Task[Any]"] = None
+            item = first
+
+            def left() -> bool:
+                return gone is not None and gone.done() and gone.exception() is None
+
+            try:
+                while True:
+                    kind, value, body = item
+                    if kind == "done":
+                        if "error" in body and value.status in (401, 403):
+                            # too late for an HTTP challenge: say it as the tool's error
+                            body = p.result_body(request_id, _tool_error(body["error"]["message"]))
+                        yield _sse(body)
+                        return
+                    yield _sse(value)
+                    get = loop.create_task(queue.get())
+                    # the client may also have left while the last event was being sent, so
+                    # that is checked before waiting and before taking the next message
+                    while not left():
+                        watch = {get} if gone is None or gone.done() else {get, gone}
+                        done, _ = await asyncio.wait(watch, timeout=_KEEPALIVE_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                        if get in done:
+                            break
+                        if not done:
+                            yield b": ping\n\n"
+                    if left():
+                        if not modern:
+                            # the older protocol doesn't treat this as a cancel: let the
+                            # call finish, but don't wait for answers that can't come
+                            future = next((self._waiting[w] for w in waiting if w in self._waiting), None)
+                            waiting.insert(0, "gone")
+                            if future is not None and not future[0].done():
+                                future[0].set_result(None)
+                            await asyncio.shield(task)
+                        return
+                    item = get.result()
+            finally:
+                for extra in (get, gone):
+                    if extra is not None and not extra.done():
+                        extra.cancel()
+                if not task.done():
+                    task.cancel()  # the client closed the stream: stop the tool
+
+        return _EventStream(events(), headers=[(b"cache-control", b"no-cache, no-transform"), (b"x-accel-buffering", b"no")], media_type="text/event-stream")
 
     def _server_info(self) -> dict[str, Any]:
         return {"name": self.name, "version": str(self.version)}
@@ -920,7 +1225,7 @@ class MCPServer:
             caps["prompts"] = {"listChanged": False}
         return caps
 
-    async def _dispatch(self, method: str, params: dict[str, Any], req: Request, *, modern: bool, principal: Any = None) -> dict[str, Any]:
+    async def _dispatch(self, method: str, params: dict[str, Any], req: Request, *, modern: bool, principal: Any = None, state: Optional[CallState] = None) -> dict[str, Any]:
         if method == "server/discover":
             result: dict[str, Any] = {
                 "supportedVersions": list(p.SUPPORTED_VERSIONS),
@@ -955,7 +1260,7 @@ class MCPServer:
             remote_tools = None
             if self._remotes and isinstance(name, str) and name not in self.tools:
                 remote_tools = await self._remote_tools_for(req)
-            return await self.call_tool(params, req, principal=principal, remote_tools=remote_tools)
+            return await self.call_tool(params, req, principal=principal, remote_tools=remote_tools, state=state)
         if method in ("resources/list", "resources/templates/list") and self.resources:
             templates = method == "resources/templates/list"
             key = "resourceTemplates" if templates else "resources"
@@ -1018,10 +1323,13 @@ class MCPServer:
             query_params=resource.variables if resource.via_query else (),
             body_key=None,
         )
+        state = CallState()
         try:
-            status, headers, body, truncated = await asyncio.wait_for(self._send(target, values, req), timeout=self.timeout)
+            status, headers, body, truncated = await asyncio.wait_for(self._send(target, values, req, state), timeout=self.timeout)
         except asyncio.TimeoutError:
             raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} took longer than {self.timeout:g} seconds", status=200) from None
+        if state.stopped:
+            raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} needs an answer from the user, which only a tool call can ask for", status=200)
         audit = getattr(self.app, "_audit", None)
         if audit is not None:
             outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
@@ -1098,7 +1406,7 @@ class MCPServer:
         return JSONResponse(body, status=challenge.status, headers=[(b"www-authenticate", header.encode("latin-1", "replace"))])
 
     # -- tool calls ------------------------------------------------------------------------
-    async def call_tool(self, params: dict[str, Any], req: Request, *, principal: Any = None, remote_tools: Optional[dict[str, MCPTool]] = None) -> dict[str, Any]:
+    async def call_tool(self, params: dict[str, Any], req: Request, *, principal: Any = None, remote_tools: Optional[dict[str, MCPTool]] = None, state: Optional[CallState] = None) -> dict[str, Any]:
         name = params.get("name")
         tool = (self.tools.get(name) or (remote_tools or {}).get(name)) if isinstance(name, str) else None
         if tool is None:
@@ -1108,8 +1416,11 @@ class MCPServer:
             arguments = {}
         if not isinstance(arguments, dict):
             raise _InvalidParams("arguments must be an object")
+        if state is None:
+            state = CallState()
+        state.start_run()
         if tool.remote is not None:
-            return await self._call_remote(tool, arguments, req, principal)
+            return await self._call_remote(tool, arguments, req, principal, state)
         allowed = set(tool.path_params) | set(tool.query_params) | ({tool.body_key} if tool.body_key else set())
         if tool.arguments_as_body:
             allowed = set(tool.input_schema.get("properties", {}))
@@ -1127,13 +1438,21 @@ class MCPServer:
 
         log_event("mcp.tool_call", tool=tool.name, route=tool.route_name)
         try:
-            status, resp_headers, body, truncated = await asyncio.wait_for(self._send(tool, arguments, req), timeout=self.timeout)
+            status, resp_headers, body, truncated = await asyncio.wait_for(self._send(tool, arguments, req, state), timeout=self.timeout)
         except asyncio.TimeoutError:
             log_event("mcp.tool_timeout", level=30, tool=tool.name, timeout=self.timeout)
-            self._audit(req, principal, tool, arguments, status=504, outcome="failure")
+            self._audit(req, principal, tool, arguments, status=504, outcome="failure", state=state)
             return _tool_error(f"The tool took longer than {self.timeout:g} seconds and was stopped.")
+        if state.refused is not None:
+            self._audit(req, principal, tool, arguments, status=409, outcome="denied", state=state)
+            return _tool_error(state.refused)
+        if state.pending is not None:
+            audit = getattr(self.app, "_audit", None)
+            if audit is not None:  # the call itself is recorded once it has run
+                audit.record_nowait("mcp.question", actor=principal, target=tool.name, outcome="success", request=req, details={"question": state.pending[2]["message"]})
+            return self._input_required(state, params, req, principal)
         outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
-        self._audit(req, principal, tool, arguments, status=status, outcome=outcome)
+        self._audit(req, principal, tool, arguments, status=status, outcome=outcome, state=state)
         if tool.own_auth and status in (401, 403):
             # the route checks a credential of its own (such as the actuator's token), not the MCP token
             body = body + b"\n[The route needs its own credential; send it with forward_headers on add_mcp().]"
@@ -1143,17 +1462,20 @@ class MCPServer:
             raise _AuthChallenge(403, tool.scopes, "insufficient_scope", f"The {tool.name} tool needs these scopes: {' '.join(tool.scopes)}")
         return self._result(status, resp_headers, body, truncated)
 
-    def _audit(self, req: Request, principal: Any, tool: MCPTool, arguments: dict[str, Any], *, status: int, outcome: str) -> None:
+    def _audit(self, req: Request, principal: Any, tool: MCPTool, arguments: dict[str, Any], *, status: int, outcome: str, state: Optional[CallState] = None) -> None:
         audit = getattr(self.app, "_audit", None)
         if audit is None:
             return
+        details: dict[str, Any] = {"route": tool.route_name, "method": tool.method, "status": status, "arguments": dict(arguments)}
+        if state is not None and state.answers:
+            details["answers"] = [state.answers[key]["a"] for key in sorted(state.answers)]
         audit.record_nowait(
             "mcp.tool_call",
             actor=principal,
             target=tool.name,
             outcome=outcome,
             request=req,
-            details={"route": tool.route_name, "method": tool.method, "status": status, "arguments": dict(arguments)},
+            details=details,
         )
 
     def _build_path(self, tool: MCPTool, arguments: dict[str, Any]) -> str:
@@ -1169,7 +1491,7 @@ class MCPServer:
             out.append(built)
         return "/".join(out)
 
-    async def _send(self, tool: MCPTool, arguments: dict[str, Any], req: Request) -> tuple[int, dict[str, str], bytes, bool]:
+    async def _send(self, tool: MCPTool, arguments: dict[str, Any], req: Request, state: CallState) -> tuple[int, dict[str, str], bytes, bool]:
         path = self._build_path(tool, arguments)
         query: list[tuple[str, str]] = []
         for qname in tool.query_params:
@@ -1206,7 +1528,8 @@ class MCPServer:
             "client": outer.get("client"),
             "server": outer.get("server"),
             "extensions": {},
-            "cheema.mcp_call": {"tool": tool.name},
+            # a tool that reports progress gets the endpoint's timeout, not the app's shorter one
+            SCOPE_KEY: {"tool": tool.name, "state": state, "timeout": self.timeout if tool.reports else None},
         }
         if "state" in outer:
             scope["state"] = copy.copy(outer["state"])
@@ -1278,6 +1601,40 @@ class MCPServer:
         if isinstance(data, dict):
             result["structuredContent"] = data
         return result
+
+
+class _EventStream(StreamingResponse):
+    """A stream whose generator is always closed, so a client that leaves stops the tool."""
+
+    async def send(self, send):
+        try:
+            await super().send(send)
+        finally:
+            await self.content.aclose()
+
+
+def _sse(message: dict[str, Any]) -> bytes:
+    return b"event: message\ndata: " + json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n\n"
+
+
+async def _until_disconnect(receive: Callable[[], Any]) -> None:
+    while True:
+        message = await receive()
+        if message.get("type") == "http.disconnect":
+            return
+        await asyncio.sleep(0.1)
+
+
+def _arguments_digest(params: dict[str, Any]) -> str:
+    text = json.dumps(params.get("arguments") or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _relay_progress(state: CallState, params: dict[str, Any]) -> None:
+    try:
+        state.report(params.get("progress"), params.get("total"), params.get("message"))  # type: ignore[arg-type]
+    except ValueError:
+        pass  # another server's notification with no usable number
 
 
 class _MethodNotFound(Exception):
