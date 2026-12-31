@@ -170,6 +170,22 @@ Documentation: https://pycheemaapi.devconsole.org/
   default) ended after the ping. It now stays open. A `TimeoutError` raised by the generator is
   now an error, not a ping.
 - A stream whose content never waits no longer holds up other requests once its client has left.
+- A request body class defined after its route is read and validated. It was taken for a query
+  parameter, so every request got a `422`.
+- `response_model="User"`, `list["User"]` and models that name a class defined later now filter and
+  validate replies. They sent every key, or left that field unchecked.
+- Built-in MCP sign-in: a failed `load_user` call no longer ends the user's sign-in, a full memory
+  store keeps its revocations, very deeply nested JSON is a `400` instead of a `500`, and a
+  client's name can't reorder the text on the sign-in page. These came from an internal review.
+
+**Upgrading from 1.4.0**
+
+- Replies of routes with a `response_model` given as a name are now filtered and validated as with
+  the class, so a reply that doesn't fit is a `500`. Keys the model doesn't declare are no longer
+  sent. `Cheema(resolve_later_response_models=False)` leaves replies as they were.
+- A parameter whose class is defined later is now validated and converted like any other. Values
+  that don't fit are a `422`.
+- The "cannot resolve" warning comes when the app is first used, not at the decorator.
 
 ### v1.4.0
 

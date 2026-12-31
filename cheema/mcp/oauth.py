@@ -76,7 +76,11 @@ class MemoryOAuthStore:
         if len(self._data) >= self.max_entries:
             for old in [k for k, (expires, _) in self._data.items() if expires <= now]:
                 del self._data[old]
-            for old in list(self._data)[: max(1, len(self._data) - self.max_entries + 1)]:
+            # Oldest first, but a revocation goes last: dropping one would let a token that
+            # was ended be used again.
+            spare = max(0, len(self._data) - self.max_entries + 1)
+            oldest = sorted(self._data, key=lambda k: k.startswith("revoked:"))  # keeps the order within each
+            for old in oldest[:spare]:
                 del self._data[old]
         self._data[key] = (now + ttl, value)
 
@@ -334,7 +338,7 @@ class OAuthSignIn:
         was registered, so nothing is stored and a flood of registrations costs no memory."""
         try:
             data = json.loads(raw.decode("utf-8")) if len(raw) <= 20_000 else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             data = None
         if not isinstance(data, dict):
             return _oauth_error("invalid_client_metadata", "send the client's metadata as a JSON object")
@@ -451,7 +455,7 @@ class OAuthSignIn:
         permissions = f"<p>It asks to:</p><ul>{permissions}</ul>" if permissions else "<p>It will act with your account's permissions.</p>"
         warning = f'<p class="problem" role="alert">{e(problem)}</p>' if problem else ""
         body = f"""<h1>Sign in to {e(app_name)}</h1>
-<p><strong>{e(client['name'] or 'An app that gave no name')}</strong> wants to use {e(app_name)} for you.</p>
+<p><strong><bdi>{e(client['name'] or 'An app that gave no name')}</bdi></strong> wants to use {e(app_name)} for you.</p>
 <p>After you sign in you go back to <strong>{e(where)}</strong>. Only continue if you started this.</p>
 {permissions}
 {warning}
@@ -595,7 +599,14 @@ class OAuthSignIn:
         if grant["client"] != client_id:
             raise _TokenError("invalid_grant", "the refresh token was issued to another client")
         assert self._load_user is not None
-        claims = await _call(self._load_user, grant["sub"])
+        try:
+            claims = await _call(self._load_user, grant["sub"])
+        except BaseException:
+            # The account couldn't be looked up, which says nothing about the token: put it
+            # back, or the client's next try would look like a stolen copy and end the sign-in.
+            await self.store.put(f"refresh:{digest}", grant, max(1.0, grant["expires"] - time.time()))
+            await self.store.pop(f"rotated:{digest}")
+            raise
         if not claims:
             raise _TokenError("invalid_grant", "this account can no longer sign in")
         subject, extra, held = self._claims(claims, grant["sub"])

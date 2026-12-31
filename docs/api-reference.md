@@ -111,6 +111,7 @@ Cheema(
     typed_params=False,
     dependency_cleanup=False,
     stop_streams_on_disconnect=False,
+    resolve_later_response_models=True,
     validate_dependency_bodies=False,
     reject_unknown_results=False,
     strict_json=False,
@@ -722,6 +723,16 @@ def me():
 Request bodies and the OpenAPI schema use only the model's own fields unless you set `model_config = {"inherit_fields": True}` on the model or a parent. Parent fields are then validated, required when they have no default, and listed in the schema. With `False`, parent fields are ignored in replies too.
 
 Without `True`, parent fields are copied into a `response_model=User` reply as returned: they are not validated, and field validators don't run on them.
+
+### Classes named before they are defined
+
+With `from __future__ import annotations` or a quoted annotation, a route can name a class that
+comes later in the module. The route is finished when the app is first used (startup, a request or
+`app.openapi()`), for request bodies, parameters and `response_model`, including
+`response_model="User"` and `list["User"]`. The class has to be defined at module level: one that
+appears only later inside a function, or only under `TYPE_CHECKING`, can't be looked up, and the app
+warns that it isn't validated or filtered. `Cheema(resolve_later_response_models=False)` leaves
+replies for such routes as they were before 1.4.1.
 
 ### What `response_model` sends
 

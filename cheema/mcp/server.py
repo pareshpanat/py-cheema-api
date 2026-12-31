@@ -929,7 +929,7 @@ class MCPServer:
                 return self._challenge_response(challenge)
         try:
             message = json.loads(raw.decode("utf-8")) if raw else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             return JSONResponse(p.error_body(None, p.PARSE_ERROR, "Parse error: the body isn't JSON"), status=400)
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: send one JSON-RPC 2.0 object"), status=400)
