@@ -26,7 +26,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from ..deps import Body, Depends
 from ..errors import HTTPError
 from ..logs import log_event
-from ..production import _mark_gate
+from ..production import _mark_gate, _route_calls
 from ..request import Request
 from ..response import JSONResponse, Response, StreamingResponse
 from ..routing import _segment_parts
@@ -40,7 +40,14 @@ from .components import (
     prompt_arguments,
     template_variables,
 )
-from .interact import SCOPE_KEY, CallState, mcp_elicit, open_state, seal_state
+from .interact import (
+    SCOPE_KEY,
+    CallState,
+    mcp_elicit,
+    mcp_progress,
+    open_state,
+    seal_state,
+)
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _READ_METHODS = {"GET", "HEAD"}
@@ -95,6 +102,7 @@ class MCPTool:
     remote: Any = None
     remote_name: Optional[str] = None
     upstream: Optional[dict[str, Any]] = None
+    reports: bool = False  # takes Depends(mcp_progress), so it is expected to run long
 
     def definition(self) -> dict[str, Any]:
         if self.upstream is not None:
@@ -857,6 +865,7 @@ class MCPServer:
             query_params=tuple(query_params),
             body_key=body_key,
             scopes=tuple(route_scopes),
+            reports=any(call is mcp_progress for call in _route_calls(route)),
         )
 
     # -- the endpoint ----------------------------------------------------------------------
@@ -999,8 +1008,6 @@ class MCPServer:
 
     def _asks(self) -> bool:
         """True when some route takes ``Depends(mcp_elicit)``."""
-        from ..production import _route_calls
-
         return any(call is mcp_elicit for route in self.app._routes for call in _route_calls(route))
 
     def _caller(self, req: Request, principal: Any) -> str:
@@ -1521,7 +1528,8 @@ class MCPServer:
             "client": outer.get("client"),
             "server": outer.get("server"),
             "extensions": {},
-            SCOPE_KEY: {"tool": tool.name, "state": state},
+            # a tool that reports progress gets the endpoint's timeout, not the app's shorter one
+            SCOPE_KEY: {"tool": tool.name, "state": state, "timeout": self.timeout if tool.reports else None},
         }
         if "state" in outer:
             scope["state"] = copy.copy(outer["state"])

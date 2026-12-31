@@ -861,3 +861,40 @@ def test_the_test_client_gets_the_result_of_a_slow_call_with_progress():
     assert '"structuredContent":{"rows":3}' in reply.text
     assert done == ["report"] and stopped == []
     nothing_left(app, mcp)
+
+
+def test_a_tool_that_reports_progress_may_run_past_the_apps_request_timeout():
+    app = Cheema(title="slow", request_timeout=0.1)
+    mcp = app.add_mcp("/mcp", timeout=5)
+
+    async def work(progress: Progress):
+        for step in range(3):
+            await asyncio.sleep(0.1)
+            progress(step + 1, 3)
+        return {"ok": True}
+
+    @mcp.expose()
+    @app.get("/reporting")
+    async def reporting(progress: Progress = Depends(mcp_progress)):
+        """Reports."""
+        return await work(progress)
+
+    @mcp.tool()
+    async def as_a_function(progress: Progress = Depends(mcp_progress)):
+        """Reports too."""
+        return await work(progress)
+
+    @mcp.expose()
+    @app.get("/silent")
+    async def silent():
+        """Says nothing."""
+        await asyncio.sleep(0.3)
+        return {"ok": True}
+
+    agent = MCPTestClient(app)
+    for name in ("reporting", "as_a_function"):
+        assert agent.call_tool(name, progress=[].append)["structuredContent"] == {"ok": True}
+        assert agent.call_tool(name)["structuredContent"] == {"ok": True}
+    # other tools, and the same route over plain HTTP, keep the app's limit
+    assert "408" in agent.call_tool("silent")["content"][0]["text"]
+    assert TestClient(app).get("/reporting").status_code == 408

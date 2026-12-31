@@ -214,7 +214,9 @@ async def yearly_report(year: int, progress: Progress = Depends(mcp_progress)):
 - It does nothing over plain HTTP, or when the client didn't ask for progress.
 - The reply is plain JSON as before unless the tool reports something. Then it is a stream of
   server-sent events that ends with the result, with a keep-alive comment every 15 seconds.
-- `timeout` still applies: raise it on `add_mcp()` for calls longer than 30 seconds.
+- A tool that takes `Depends(mcp_progress)` may run for `timeout` (30 seconds by default, raise
+  it on `add_mcp()`), even when the app's `request_timeout` (10 seconds by default) is shorter.
+  Other tools, and the same route over plain HTTP, keep the app's limit.
 - A client that closes the stream stops the tool on 2026-07-28. On older protocol versions the
   call runs to the end, as that protocol asks.
 - Progress from tools on other servers (`add_remote()`, Genie, Cortex) is passed on.

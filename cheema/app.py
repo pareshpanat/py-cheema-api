@@ -2849,6 +2849,9 @@ class Cheema:
                     longer = self._path_timeouts.get(path)
                     if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
                         limit = max(limit, longer)
+                agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
+                if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
+                    limit = max(limit, agent_call["timeout"])
                 async with timeout(limit):
                     resp=await self._http_handler(req, receive, send)
             except Exception as exc:
