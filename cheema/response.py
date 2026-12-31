@@ -16,6 +16,7 @@ from time import time as time_module
 from typing import Any, Callable, Iterable, Optional, Tuple, Union
 from uuid import UUID
 
+from .models import _ValidatedModel
 from .pydantic_compat import dump_pydantic_model, is_pydantic_model_instance
 from .utils import call_callable
 
@@ -64,8 +65,48 @@ def to_jsonable(value: Any, *, encoders: Optional[dict[type, Encoder]] = None):
         return to_jsonable(value.value, encoders=encoders)
     return str(value)
 
+# Sent as they are. Exact classes only: a subclass may be an enum or print itself its own way.
+_PLAIN = frozenset((str, int, float, bool, type(None)))
+
+def _json_ready(value: Any) -> Any:
+    """What ``to_jsonable`` would give when no custom encoders exist, without copying what is
+    already JSON. A reply made of dicts, lists, strings and numbers is only looked through, so
+    the C encoder does the work; anything else goes through ``to_jsonable``."""
+    cls = value.__class__
+    changed: Any = None
+    if cls is dict or cls is _ValidatedModel:
+        for key, item in value.items():
+            if key.__class__ is not str:  # ``True``, ``None`` or an enum: to_jsonable uses str(key)
+                return to_jsonable(value)
+            if item.__class__ in _PLAIN:
+                continue
+            ready = _json_ready(item)
+            if ready is not item:
+                if changed is None:
+                    changed = dict(value)
+                changed[key] = ready
+    elif cls is list:
+        for index, item in enumerate(value):
+            if item.__class__ in _PLAIN:
+                continue
+            ready = _json_ready(item)
+            if ready is not item:
+                if changed is None:
+                    changed = list(value)
+                changed[index] = ready
+    elif cls in _PLAIN:
+        return value
+    else:
+        return to_jsonable(value)
+    return value if changed is None else changed
+
+# Built once: ``json.dumps`` with these options makes a new encoder on every call.
+_encode_json = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
+
 def dumps_json(data: Any, *, encoders: Optional[dict[type, Encoder]] = None):
-    return json.dumps(to_jsonable(data, encoders=encoders), separators=(",", ":"), ensure_ascii=False)
+    if encoders or _JSON_ENCODERS:  # a custom encoder can claim any value, strings included
+        return _encode_json(to_jsonable(data, encoders=encoders))
+    return _encode_json(_json_ready(data))
 
 class MutableHeaders(list):
     """A list of ``(name, value)`` byte pairs that can also be used like a dict of strings.

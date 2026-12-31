@@ -99,7 +99,7 @@ from .response import (
 )
 from .response_filter import compile_response_filter, wraps_model
 from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
-from .utils import call_callable, is_async_callable, run_sync, timeout
+from .utils import call_callable, is_async_callable, run_sync
 
 if TYPE_CHECKING:
     from typing import Unpack
@@ -2852,8 +2852,11 @@ class Cheema:
                 agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
                 if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
                     limit = max(limit, agent_call["timeout"])
-                async with timeout(limit):
+                if limit is None or limit <= 0:
                     resp=await self._http_handler(req, receive, send)
+                else:
+                    async with asyncio.timeout(limit):  # without the cost of a wrapping context manager
+                        resp=await self._http_handler(req, receive, send)
             except Exception as exc:
                 resp=await self._handle_exception(req, exc)
             except BaseException:
@@ -2955,7 +2958,7 @@ class Cheema:
         return False, None
 
     def _select_mounted_app(self, scope):
-        host = _scope_host(scope)
+        host = _scope_host(scope) if self._host_mounts else ""
         for pattern, app in self._host_mounts:
             if _host_matches(pattern, host):
                 child_scope = dict(scope)

@@ -311,40 +311,69 @@ def _build_fast_model(model_cls: type[Model]):
     reply_only = _reply_only_fields(model_cls)
     reply_filters: dict[str, Any] = {}
 
-    def fast(raw: Any):
-        if not isinstance(raw, dict):
-            raise _Slow
-        out = _ValidatedModel()
-        for name, alias, node, optional, default in steps:
-            if alias:
-                if alias in raw:
-                    key = alias
-                elif populate_by_name and name in raw:
-                    key = name
-                else:
-                    key = None
-            elif name in raw:
-                key = name
-            else:
-                key = None
-            if key is None:
-                if default is not _MISSING:
-                    out[name] = default
-                elif optional:
-                    out[name] = None
-                else:
-                    raise _Slow
-                continue
-            value = raw[key]
-            if value is None and optional:
-                out[name] = None
-            else:
-                out[name] = node(value)
-        if reply_only and _REPLY.get():
-            _add_reply_only_fields(model_cls, reply_only, reply_filters, raw, out)
-        return out
+    return _generate_fast_model(model_cls, steps, populate_by_name, reply_only, reply_filters)
 
-    return fast
+
+# For an exact value of the field's type the generated code needs no call; anything else
+# (a subclass, an int for a float, bad input) goes to the field's own validator.
+_INLINE_CHECKS = {
+    "str": "{v}.__class__ is not str",
+    "int": "{v}.__class__ is not int",
+    "float": "{v}.__class__ is not float",
+    "bool": "{v} is not True and {v} is not False",
+}
+
+
+def _generate_fast_model(model_cls: type[Model], steps: tuple, populate_by_name: bool, reply_only: Any, reply_filters: dict[str, Any]):
+    """Write out ``steps`` as one Python function, built once per model.
+
+    A loop over the fields with a call for each one costs more than the checks themselves.
+    Field names, defaults and validators are passed in as variables: no text from the model
+    is put into the source.
+    """
+    namespace: dict[str, Any] = {
+        "_Slow": _Slow, "_Model": _ValidatedModel, "_REPLY": _REPLY, "_add": _add_reply_only_fields,
+        "_cls": model_cls, "_only": reply_only, "_filters": reply_filters,
+    }
+    lines = ["def fast(raw):", "    if not isinstance(raw, dict):", "        raise _Slow", "    out = _Model()"]
+    for i, (name, alias, node, optional, default) in enumerate(steps):
+        namespace[f"name{i}"] = name
+        namespace[f"node{i}"] = node
+        namespace[f"default{i}"] = default
+        if alias:
+            namespace[f"alias{i}"] = alias
+        keys = [f"name{i}"] if not alias else [f"alias{i}", f"name{i}"] if populate_by_name else [f"alias{i}"]
+        for position, key in enumerate(keys):
+            lines.append(f"    {'elif' if position else 'if'} {key} in raw:")
+            lines.append(f"        v = raw[{key}]")
+            lines += _field_lines(i, node, optional)
+        lines.append("    else:")
+        if default is not _MISSING:
+            lines.append(f"        out[name{i}] = default{i}")
+        elif optional:
+            lines.append(f"        out[name{i}] = None")
+        else:
+            lines.append("        raise _Slow")
+    if reply_only:
+        lines += ["    if _REPLY.get():", "        _add(_cls, _only, _filters, raw, out)"]
+    lines.append("    return out")
+    exec(compile("\n".join(lines), f"<cheema validator for {model_cls.__qualname__}>", "exec"), namespace)
+    return namespace["fast"]
+
+
+def _field_lines(i: int, node: Any, optional: bool) -> list[str]:
+    """The lines that check ``v`` and store it as field number ``i``."""
+    kind = getattr(node, "_inline", None)
+    if kind == "any":
+        return [f"        out[name{i}] = v"]
+    check = _INLINE_CHECKS.get(kind) if kind else None
+    if check is None:
+        value = f"None if v is None else node{i}(v)" if optional else f"node{i}(v)"
+        return [f"        out[name{i}] = {value}"]
+    condition = check.format(v="v")
+    if optional:
+        condition = f"v is not None and ({condition})"
+    return [f"        if {condition}:", f"            v = node{i}(v)", f"        out[name{i}] = v"]
 
 
 def _fast_node(tp: Any, fi: Optional[FieldInfo]):
@@ -354,7 +383,11 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
     Mirrors validate_value() semantics for the covered types.
     """
     if tp is Any:
-        return lambda v: v
+        def anything(v):
+            return v
+
+        anything._inline = "any"
+        return anything
     if not isinstance(tp, type) and get_origin(tp) not in (list, dict, Literal):
         return None
     if isinstance(tp, type) and tp in _TYPE_VALIDATORS:
@@ -382,12 +415,20 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
             return None
         lo = fi.min_items if fi else None
         hi = fi.max_items if fi else None
+        # Items of exactly this class pass unchanged, so a list of them is just copied.
+        exact = {"str": str, "int": int, "float": float, "bool": bool}.get(getattr(inner, "_inline", None))
 
         def lst(v):
             if not isinstance(v, list):
                 raise _Slow
             if (lo is not None and len(v) < lo) or (hi is not None and len(v) > hi):
                 raise _Slow
+            if exact is not None and v.__class__ is list:
+                for x in v:
+                    if x.__class__ is not exact:
+                        break
+                else:
+                    return v[:]
             return [inner(x) for x in v]
 
         return lst
@@ -421,6 +462,8 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
                 if v.__class__ is str or isinstance(v, str):
                     return v
                 raise _Slow
+
+            s._inline = "str"
         else:
             def s(v):
                 if not isinstance(v, str):
@@ -454,6 +497,8 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
                     raise _Slow
             return v
 
+        if not constrained:
+            num._inline = "int" if is_int else "float"
         return num
     if tp is bool:
         def b(v):
@@ -461,6 +506,7 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
                 return v
             raise _Slow
 
+        b._inline = "bool"
         return b
     if tp is bytes:
         def by(v):
