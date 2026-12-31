@@ -305,6 +305,11 @@ class CORSMiddleware:
         return wrapped
 
 
+def _is_event_stream(start: Any) -> bool:
+    """True for the start message of a server-sent event stream."""
+    return any(k.lower() == b"content-type" and v.lower().startswith(b"text/event-stream") for k, v in start.get("headers", []))
+
+
 class GZipMiddleware:
     def __init__(self, minimum_size: int = 500):
         self.minimum_size = int(minimum_size)
@@ -325,13 +330,22 @@ class GZipMiddleware:
             body_chunks: list[bytes] = []
             stream_more = False
 
+            passthrough = False
+
             async def capture_send(msg):
-                nonlocal start_msg, stream_more
+                nonlocal start_msg, stream_more, passthrough
                 msg_type = msg.get("type")
                 if msg_type == "http.response.start":
+                    if _is_event_stream(msg):  # events must go out as they happen
+                        passthrough = True
+                        await send(msg)
+                        return
                     start_msg = dict(msg)
                     return
                 if msg_type == "http.response.body":
+                    if passthrough:
+                        await send(msg)
+                        return
                     body_chunks.append(bytes(msg.get("body", b"")))
                     if msg.get("more_body"):
                         stream_more = True
@@ -412,13 +426,22 @@ class CompressionMiddleware:
             body_chunks: list[bytes] = []
             stream_more = False
 
+            passthrough = False
+
             async def capture_send(msg):
-                nonlocal start_msg, stream_more
+                nonlocal start_msg, stream_more, passthrough
                 msg_type = msg.get("type")
                 if msg_type == "http.response.start":
+                    if _is_event_stream(msg):  # events must go out as they happen
+                        passthrough = True
+                        await send(msg)
+                        return
                     start_msg = dict(msg)
                     return
                 if msg_type == "http.response.body":
+                    if passthrough:
+                        await send(msg)
+                        return
                     body_chunks.append(bytes(msg.get("body", b"")))
                     if msg.get("more_body"):
                         stream_more = True

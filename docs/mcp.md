@@ -188,6 +188,98 @@ The function's parameters are the prompt's arguments (those without a default ar
 required). It returns a string, or a list of strings, `("user" | "assistant", text)` pairs or
 `{"role": ..., "content": ...}` dicts.
 
+## Progress on long calls
+
+A tool that takes a while can say how far it has got, so the agent's user doesn't think it is
+stuck. Take a `Progress` with `Depends(mcp_progress)` and call it:
+
+```python
+from cheema.mcp import Progress, mcp_progress
+
+
+@mcp.expose()
+@app.get("/reports/{year:int}")
+async def yearly_report(year: int, progress: Progress = Depends(mcp_progress)):
+    """Totals for one year, month by month."""
+    rows = []
+    for month in range(1, 13):
+        rows.append(await month_totals(year, month))
+        progress(month, 12, f"month {month} done")
+    return {"months": rows}
+```
+
+- `progress(value, total=None, message=None)` doesn't block and works in `def` and `async def`
+  routes. In an `async def` route the report goes out at the next `await`.
+- Each value must be larger than the last; one that isn't is dropped.
+- It does nothing over plain HTTP, or when the client didn't ask for progress.
+- The reply is plain JSON as before unless the tool reports something. Then it is a stream of
+  server-sent events that ends with the result, with a keep-alive comment every 15 seconds.
+- `timeout` still applies: raise it on `add_mcp()` for calls longer than 30 seconds.
+- A client that closes the stream stops the tool on 2026-07-28. On older protocol versions the
+  call runs to the end, as that protocol asks.
+- Progress from tools on other servers (`add_remote()`, Genie, Cortex) is passed on.
+
+A proxy in front of the app must not buffer the stream. The reply sends
+`X-Accel-Buffering: no` for nginx, and `GZipMiddleware` and `CompressionMiddleware` leave
+event streams alone.
+
+## Asking the user
+
+A tool can ask the person behind the agent before it acts (MCP elicitation). Take an `Elicit`
+with `Depends(mcp_elicit)`:
+
+```python
+from cheema.mcp import Elicit, mcp_elicit
+
+
+class Reason(Model):
+    reason: str
+
+
+@mcp.expose()
+@app.delete("/orders/{order_id:int}")
+def cancel_order(order_id: int, ask: Elicit = Depends(mcp_elicit), user=Depends(writer)):
+    """Cancel an order."""
+    if not ask.confirm(f"Cancel order {order_id}?"):
+        return {"cancelled": False}
+    why = ask.form("Why is it being cancelled?", Reason) if ask.from_agent else None
+    cancel(order_id, user, why.reason if why else None)
+    return {"cancelled": True}
+```
+
+- `ask.confirm(message)` is `True` when the user accepts, `False` when they decline or close it.
+- `ask.form(message, Model)` returns a model instance, or `None` when they decline. Fields are
+  text, numbers, booleans and choices. Never ask for passwords, keys or card numbers.
+- Neither is awaited. The first time a question is put, the route stops there; when the answer
+  arrives, **the route runs again from the start** and the question returns it. So do nothing
+  that can't be repeated, and report no progress, before the last question. Dependencies run
+  again too, so permissions are checked again after the answer, and rate limits count each run.
+- A client that can't ask gets a tool error and nothing after the question runs. Check
+  `ask.supported` to offer something else instead.
+- Plain HTTP requests aren't asked: `confirm()` returns `True` and `form()` returns `None`,
+  because the caller made the request themselves.
+- Don't wrap a question in a bare `except:`; `except Exception:` is safe.
+- A tool call may ask up to 10 questions. An answer counts only for the exact question that was
+  put, so a message that changes (say, a new row count) is asked again.
+
+A question is a safety step for agents, not access control. The answer comes from the client,
+so it is only as trustworthy as the client; what a user may do is still decided by the
+route's `auth`, scopes and roles.
+
+### Workers and protocol versions
+
+On 2026-07-28 nothing is held on the server: the client carries a signed `requestState` and
+sends it back with the answer. It is bound to the tool, the arguments, the caller and
+`elicitation_timeout` (300 seconds), and one answer runs one call. With several workers, give
+them the same `state_secret=` (32 characters or more) on `add_mcp()`; with `oauth=` this is
+done for you. The list of used answers is kept by each worker.
+
+On 2025-06-18 and 2025-11-25 the question is sent down the call's own stream and the answer
+comes back as a second request, which must reach **the same worker**: use one worker or sticky
+sessions for those clients. `initialize` gives a client that can answer an `Mcp-Session-Id`,
+and only when some route takes `Depends(mcp_elicit)`. A quarter of `max_concurrency` (at
+most 100) calls may wait for an answer at once.
+
 ## Ops, jobs and commands
 
 Three calls turn what the app already runs into tools, so an agent can answer "is the orders
@@ -385,6 +477,79 @@ mcp = app.add_mcp(
 request. The caller's `Authorization` header still goes to each route, which runs its own
 checks as usual.
 
+### Built-in sign-in
+
+An app that keeps its own users can be the sign-in server too, so an agent needs only the
+endpoint's address: it finds the sign-in page, registers itself, sends its user there and gets
+a token carrying that user's scopes and roles (OAuth 2.1 authorization code with PKCE).
+
+```python
+from cheema import averify_password, require_scopes
+from cheema.mcp import OAuthSignIn
+
+
+async def check_login(username: str, password: str):
+    user = await users.get(username)
+    if not await averify_password(password, user and user.password_hash):
+        return None
+    return {"sub": user.name, "scope": user.scopes, "roles": user.roles}
+
+
+async def load_user(sub: str):
+    user = await users.get(sub)
+    if user is None or user.disabled:
+        return None
+    return {"sub": user.name, "scope": user.scopes, "roles": user.roles}
+
+
+sign_in = OAuthSignIn(
+    resource_url="https://api.example.com/mcp",
+    secret=os.environ["JWT_SECRET"],
+    authenticate=check_login,
+    load_user=load_user,
+    scopes={"orders:read": "Read your orders", "orders:write": "Change your orders"},
+)
+mcp = app.add_mcp("/mcp", oauth=sign_in, allow_writes=True)
+
+writer = require_scopes("orders:write", user=sign_in.auth)
+```
+
+**Which routes accept the tokens.** Routes that depend on `sign_in.auth` do. A route behind
+your own `jwt_auth(secret=...)` does when `secret=` here is that same secret (add its audience
+with `audiences=[...]` if it checks one). A token is then good for the whole HTTP API as that
+user, within its scopes; use a different secret to keep agent tokens to the routes that take
+`sign_in.auth`. A route that signs users in another way, such as a session cookie, needs
+`sign_in.auth` as well.
+
+**What a token carries.** The scopes the client asked for that the user has and that `scopes=`
+lists, plus every other claim `authenticate` returned, roles included. The client can read the
+token, so return only what belongs in it; keys that look like passwords or secrets are
+refused.
+
+**Refresh.** Access tokens last an hour (`access_ttl`). Refresh tokens are issued only when
+`load_user` is given: each refresh looks the user up again, so a removed permission or a
+disabled account takes effect. A refresh token or code used twice ends that sign-in.
+
+**Where a sign-in may return to.** Loopback addresses, which agents on the user's computer
+use, always work. A hosted client needs its host named, `redirect_hosts=["claude.ai"]`, and an
+app address its scheme, `redirect_schemes=["cursor"]`. None are allowed by default: anyone can
+register a client, so an open list would let a link to your own sign-in page send a user's
+code to a stranger.
+
+**Workers.** Codes and refresh tokens are kept in memory by default. With several workers or
+to keep sign-ins across restarts, pass `store=SQLiteOAuthStore("oauth.db")`, or your own
+object with `async` `put`, `get` and `pop`.
+
+**Also worth knowing**
+
+- Failed sign-ins lock out with a `LoginGuard` (pass `guard=` to set limits or share one).
+  Behind a proxy, use `ProxyHeadersMiddleware` so it sees the caller's address.
+- App-wide `dependencies=` don't run on the sign-in routes. `CSRFMiddleware` is told to let
+  them through at startup.
+- A browser-based client also needs `CORSMiddleware` for the token and registration calls.
+- Not included: client ID metadata documents, a token revocation endpoint, and signing in
+  through another provider (use `auth=` with your identity provider for that).
+
 For tests and local work, `fixed_token_auth(token)` from `cheema.mcp` accepts one fixed
 bearer token of 16 characters or more. The app logs `mcp.fixed_token_auth` as a warning at
 startup when it is used.
@@ -456,14 +621,17 @@ def test_get_order_tool():
 
 It has `list_tools()`, `tool_names()`, `call_tool()`, `list_resources()`,
 `list_resource_templates()`, `read_resource()`, `list_prompts()`, `get_prompt()` and
-`request(method, params)` for anything else. A protocol error, such as a refused token or an
+`request(method, params)` for anything else. `call_tool()` also takes `progress=`, a function
+called with each notification's params, and `answer=`, which plays the user: it gets each
+question's params and returns `True`, `False`, `None` (closed) or a dict of form values. A protocol error, such as a refused token or an
 unknown method, raises `MCPError` with `code`, `message`, `data` and the HTTP `status`. A route
 that answers 4xx or 5xx comes back as a tool result with `isError` set, as it does for an agent.
 
 ## Protocol details
 
 The endpoint takes POST only (GET and DELETE answer 405) and speaks MCP over Streamable
-HTTP, answering with plain JSON:
+HTTP, answering with plain JSON, or with server-sent events when a tool reports progress or asks
+a question:
 
 - **2026-07-28:** the stateless revision. Each request carries its version in `_meta`; the
   `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers must match the body or the
@@ -473,12 +641,14 @@ HTTP, answering with plain JSON:
 
 Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list`,
 `tools/call`, and, when the server has them, `resources/list`, `resources/templates/list`,
-`resources/read`, `prompts/list` and `prompts/get`. Tools and prompts are listed in name
+`resources/read`, `prompts/list` and `prompts/get`. Tool calls can send
+`notifications/progress` and ask with `elicitation/create` (as an `input_required` result on
+2026-07-28). Tools and prompts are listed in name
 order and resources in URI order.
 
 ## Reference
 
-- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0, auth=None, resource_url=None, authorization_servers=(), scopes=(), audience=None, allow_writes=False, forward_headers=())`:
+- `app.add_mcp(path="/mcp", *, name=None, version=None, instructions=None, include=(), include_tags=(), include_paths=(), exclude=(), allowed_origins=(), max_result=256000, timeout=30.0, auth=None, resource_url=None, authorization_servers=(), scopes=(), audience=None, allow_writes=False, forward_headers=(), oauth=None, elicitation_timeout=300.0, state_secret=None)`:
   adds the endpoint and returns the `MCPServer`. `name` and `version` default to the app's
   title and version; `instructions` is sent to clients as guidance for the agent.
 - `mcp.expose(fn=None, *, name=None, title=None, description=None)`: marks a route as a tool.
@@ -492,6 +662,9 @@ order and resources in URI order.
 - `mcp.resources` and `mcp.prompts`: what the server offers.
 - `mcp.tools`: the tools by name, each an `MCPTool` with its `definition()` and the `scopes` its route declares.
 - `mcp.protected_resource_metadata()`: the metadata document served for discovery.
+- `cheema.mcp.mcp_progress` and `Progress`: `progress(value, total=None, message=None)`, `progress.enabled`.
+- `cheema.mcp.mcp_elicit` and `Elicit`: `confirm(message)`, `form(message, model)`, `from_agent`, `supported`.
+- `cheema.mcp.OAuthSignIn(*, resource_url, secret, authenticate, load_user=None, scopes=(), audiences=(), redirect_hosts=(), redirect_schemes=(), access_ttl=3600, refresh_ttl=2592000, code_ttl=60, title=None, guard=None, store=None)`, with `sign_in.auth` and `sign_in.metadata()`; `MemoryOAuthStore` and `SQLiteOAuthStore(path)`.
 - `cheema.mcp.fixed_token_auth(token, *, subject="fixed-token", scopes=())`: a fixed-token `auth` for tests and local work.
 - `mcp.add_remote(url, *, name=None, prefix="", token=None, headers=None, include="*", exclude=(), read_only=None, timeout=120.0, pin=True, pins=None)`: tools from another MCP server; returns the `RemoteServer`, with `pins()` and `approve(*names)`.
 - `mcp.add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", timeout=120.0, pin=True, pins=None)`: a Databricks Genie space's tools.

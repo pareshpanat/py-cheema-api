@@ -77,7 +77,8 @@ class Upstream:
                     result = {"content": [{"type": "text", "text": f"answer to {args.get('question')}"}], "structuredContent": {"status": "completed", "rows": 3}, "isError": False}
                     reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
                     if upstream.stream_calls:
-                        progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}
+                        token = (body["params"].get("_meta") or {}).get("progressToken")
+                        progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1, "message": "reading"}}
                         text = f"event: message\ndata: {json.dumps(progress)}\n\nevent: message\ndata: {json.dumps(reply)}\n\n"
                         if upstream.hold_stream:
                             # send the reply, then keep the stream open without closing it
@@ -410,3 +411,18 @@ def test_remote_pins_from_a_file(upstream, tmp_path):
         assert "up_ask" in client.tool_names()
     with pytest.raises(KeyError):
         RemoteServer(upstream.url, name="x").approve("nope")
+
+
+def test_progress_from_the_other_server_reaches_the_agent(upstream):
+    app = Cheema()
+    mcp = app.add_mcp("/mcp")
+    mcp.add_remote(upstream.url, token=UPSTREAM_TOKEN)
+    seen: list = []
+    with MCPTestClient(app) as client:
+        result = client.call_tool("ask", {"question": "rows?"}, progress=seen.append)
+        assert result["content"][0]["text"] == "answer to rows?"
+        assert [(p["progress"], p["message"]) for p in seen] == [(1, "reading")]
+        upstream.requests.clear()
+        client.call_tool("ask", {"question": "again"})
+    # nobody listening: the other server isn't asked for progress
+    assert all("_meta" not in body.get("params", {}) for body, _ in upstream.requests)

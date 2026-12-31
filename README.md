@@ -127,6 +127,8 @@ Documentation: https://pycheemaapi.devconsole.org/
 - Each call runs through the app with the caller's `Authorization` header, so the route's auth, scopes, roles, validation, middleware and rate limits apply
 - Speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25), with Origin checks, reply size caps and call timeouts
 - Sign-in for the endpoint itself with `auth=jwt_auth(...)`: OAuth protected resource metadata for discovery, 401 and 403 `WWW-Authenticate` challenges, token audience checks, and `fixed_token_auth()` for tests
+- Sign-in for agents' users with the app's own accounts, `add_mcp(oauth=OAuthSignIn(...))`: OAuth 2.1 with PKCE and client registration, so a client needs only the endpoint's address and each token carries that user's scopes and roles
+- Progress on long calls with `Depends(mcp_progress)`, and questions to the user before an action with `Depends(mcp_elicit)`: `ask.confirm("Cancel order 4?")` or a short form; a client that can't ask doesn't get the action done
 - Write routes as tools only with `allow_writes=True` and `@mcp.expose()`; tool calls are recorded as `mcp.tool_call` audit events and `forward_headers` sends chosen headers on to the route
 - Tools that aren't routes with `@mcp.tool()`, read-only resources from functions or GET routes with `@mcp.resource("orders://recent")` and `@mcp.expose_resource()` (row caps, CSV), and ready-made prompts with `@mcp.prompt()`
 - Ops tools from the actuator with `mcp.add_ops(actuator)` (health, info, metrics, circuit breakers and more, read-only, under the actuator's own auth), scheduled job and job queue tools with `mcp.add_jobs()` (running a job only with `allow_run=True`), and app commands as tools with `mcp.add_commands([...])`
@@ -147,6 +149,25 @@ Documentation: https://pycheemaapi.devconsole.org/
 - CI release gates: Python matrix tests/lint + package build and `twine check`, with trusted publishing workflow
 
 ## What's New
+
+### v1.4.0
+
+Agent tools: your API's permissions apply to agents automatically, and long or risky calls no
+longer run in silence. See [Agent tools (MCP)](docs/mcp.md).
+
+**Added**
+
+- **Progress:** `Depends(mcp_progress)` streams how far a tool has got to the agent. Progress from other MCP servers (`add_remote()`, Genie, Cortex) is passed on.
+- **Questions:** `Depends(mcp_elicit)` asks the agent's user to confirm an action or fill in a short form (MCP elicitation), on both current and older protocol versions, over HTTP and stdio.
+- **Sign-in:** `add_mcp(oauth=OAuthSignIn(...))` lets an app with its own users be the OAuth server for its MCP endpoint.
+- `MCPTestClient.call_tool()` takes `progress=` and `answer=`.
+
+**Fixed**
+
+- `GZipMiddleware` and `CompressionMiddleware` held server-sent events back until the stream ended.
+- A tool call stopped by its timeout stayed counted as in flight, so shutdown waited for it.
+
+Nothing changes for a tool that doesn't report, ask or use the new sign-in. No API was removed.
 
 ### v1.3.0
 
@@ -468,7 +489,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.3.0
+- Current status: v1.4.0
 
 ## Install
 

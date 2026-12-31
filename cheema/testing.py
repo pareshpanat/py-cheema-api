@@ -621,6 +621,10 @@ class MCPTestClient:
     manager to run the app's startup and shutdown. ``token`` is sent as a bearer token and
     ``headers`` with every request. A JSON-RPC error raises ``MCPError``; a tool's own error
     comes back as a result with ``isError`` set, as it does for an agent.
+
+    ``call_tool`` takes ``progress=``, called with each progress notification's params, and
+    ``answer=``, which plays the user when a tool asks something: it gets the question's params
+    and returns True (accept), False (decline), None (close) or a dict of form values.
     """
 
     __test__ = False
@@ -644,6 +648,15 @@ class MCPTestClient:
 
     def request(self, method: str, params: dict | None = None) -> dict:
         """Send one request and return its ``result``."""
+        message, headers = self._message(method, params)
+        resp = self.client.post(self.path, json=message, headers=headers)
+        try:
+            body = resp.json()
+        except ValueError:
+            raise MCPError(-32603, f"HTTP {resp.status_code} without JSON", status=resp.status_code) from None
+        return self._result(body, resp.status_code)
+
+    def _message(self, method: str, params: dict | None) -> tuple[dict, dict]:
         from .mcp.protocol import META_PROTOCOL_VERSION, request_headers
 
         self._next_id += 1
@@ -652,18 +665,34 @@ class MCPTestClient:
         meta.setdefault(META_PROTOCOL_VERSION, self.PROTOCOL_VERSION)
         params["_meta"] = meta
         message = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
-        headers = {**request_headers(message), **self.headers}
-        resp = self.client.post(self.path, json=message, headers=headers)
-        try:
-            body = resp.json()
-        except ValueError:
-            raise MCPError(-32603, f"HTTP {resp.status_code} without JSON", status=resp.status_code) from None
+        return message, {**request_headers(message), **self.headers}
+
+    @staticmethod
+    def _result(body, status: int) -> dict:
         if not isinstance(body, dict) or "jsonrpc" not in body:
-            raise MCPError(-32603, f"HTTP {resp.status_code}: {body}", status=resp.status_code)
+            raise MCPError(-32603, f"HTTP {status}: {body}", status=status)
         if "error" in body:
             err = body["error"]
-            raise MCPError(err.get("code", -32603), err.get("message", ""), err.get("data"), status=resp.status_code)
+            raise MCPError(err.get("code", -32603), err.get("message", ""), err.get("data"), status=status)
         return body["result"]
+
+    def _request_streaming(self, method: str, params: dict, progress) -> dict:
+        from .mcp.stdio import post
+
+        message, headers = self._message(method, params)
+        headers = {"accept": "application/json, text/event-stream", **headers}
+
+        def on_message(out: dict) -> None:
+            if out.get("method") == "notifications/progress" and progress is not None:
+                progress(out["params"])
+
+        lowered = {k.lower(): v for k, v in headers.items() if k.lower() not in ("accept", "host", "content-type", "content-length")}
+        status, raw = self.client._run(post(self.app, self.path, json.dumps(message).encode("utf-8"), lowered, on_message=on_message))
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise MCPError(-32603, f"HTTP {status} without JSON", status=status) from None
+        return self._result(body, status)
 
     def list_tools(self) -> list[dict]:
         return self.request("tools/list")["tools"]
@@ -671,9 +700,32 @@ class MCPTestClient:
     def tool_names(self) -> list[str]:
         return [t["name"] for t in self.list_tools()]
 
-    def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+    def call_tool(self, name: str, arguments: dict | None = None, *, progress=None, answer=None) -> dict:
         """The tool's result: ``content``, ``isError`` and, for JSON replies, ``structuredContent``."""
-        return self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        params: dict = {"name": name, "arguments": arguments or {}}
+        if progress is None and answer is None:
+            return self.request("tools/call", params)
+        meta: dict = {}
+        if progress is not None:
+            meta["progressToken"] = f"test-{self._next_id + 1}"
+        if answer is not None:
+            meta["io.modelcontextprotocol/clientCapabilities"] = {"elicitation": {}}
+        sent = dict(params, _meta=meta)
+        for _ in range(20):
+            result = self._request_streaming("tools/call", sent, progress)
+            if result.get("resultType") != "input_required":
+                return result
+            responses = {}
+            for key, question in (result.get("inputRequests") or {}).items():
+                reply = answer(question["params"])
+                if reply is None:
+                    responses[key] = {"action": "cancel"}
+                elif reply is False:
+                    responses[key] = {"action": "decline"}
+                else:
+                    responses[key] = {"action": "accept", "content": {} if reply is True else dict(reply)}
+            sent = dict(params, _meta=meta, inputResponses=responses, requestState=result.get("requestState"))
+        raise MCPError(-32603, "the tool kept asking for input")
 
     def list_resources(self) -> list[dict]:
         return self.request("resources/list")["resources"]
