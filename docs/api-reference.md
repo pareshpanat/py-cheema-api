@@ -110,6 +110,7 @@ Cheema(
     response_model_from_annotation=False,
     typed_params=False,
     dependency_cleanup=False,
+    stop_streams_on_disconnect=False,
     validate_dependency_bodies=False,
     reject_unknown_results=False,
     strict_json=False,
@@ -499,6 +500,14 @@ Property:
 - `EventSourceResponse(events, status=200, headers=None, ping_interval=15.0, ping_message="ping", background=None)`
 - `FileResponse(path, status=200, headers=None, filename=None, chunk_size=65536, background=None)`
 - `NegotiatedResponse(accept_header, variants, status=200, headers=None, default_media_type=None, background=None)`
+
+A streaming reply (`StreamingResponse`, `EventSourceResponse`, the row responses below and a handler
+that uses `yield`) runs to its end even after its client has left. An endless one then runs for good
+and holds one of the `max_concurrency` slots. `Cheema(stop_streams_on_disconnect=True)` stops it: the
+generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the last chunk
+doesn't run for a stopped stream; background tasks and dependency cleanup do. Set
+`response.stop_on_disconnect` to `True` or `False` to choose for one reply. A request body that
+nothing has read is left for the generator, and such a stream isn't stopped.
 
 ### Rows and tables
 

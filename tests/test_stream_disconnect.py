@@ -1,0 +1,322 @@
+"""Streaming replies when the client leaves, and event stream pings."""
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+
+import pytest
+
+from cheema import (
+    AsyncTestClient,
+    BackgroundTask,
+    Cheema,
+    Depends,
+    EventSourceResponse,
+    GZipMiddleware,
+    Model,
+    NDJSONResponse,
+    Request,
+    ResponseCacheMiddleware,
+    StreamingResponse,
+    TestClient,
+)
+
+
+async def _call(app, path, *, leave_after=None, method="GET", headers=(), body=b""):
+    """Call ``app`` as a server does; the client leaves ``leave_after`` seconds after the request."""
+    sent: list = []
+    left = asyncio.Event()
+    events = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if events:
+            return events.pop(0)
+        await left.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)  # like uvicorn: no error, and no pause, once the client has left
+
+    scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": list(headers)}
+    if leave_after is not None:
+        asyncio.get_running_loop().call_later(leave_after, left.set)
+    await asyncio.wait_for(app(scope, receive, send), 5)
+    return b"".join(m.get("body", b"") for m in sent)
+
+
+def _endless(log):
+    async def gen():
+        try:
+            while True:
+                yield "x"
+                await asyncio.sleep(0.01)
+        finally:
+            log.append("closed")
+
+    return gen()
+
+
+@pytest.mark.parametrize("kind", ["plain", "events", "rows", "returned"])
+def test_an_endless_stream_stops_when_the_client_leaves(kind):
+    log: list = []
+    app = Cheema(stop_streams_on_disconnect=True)
+
+    async def resource():
+        try:
+            yield "r"
+        finally:
+            log.append("released")
+
+    @app.get("/s")
+    async def stream(r: str = Depends(resource)):
+        done = BackgroundTask(lambda: log.append("background"))
+        if kind == "plain":
+            return StreamingResponse(_endless(log), background=done)
+        if kind == "events":
+            return EventSourceResponse(_endless(log), background=done)
+        if kind == "rows":
+            return NDJSONResponse(_endless(log), batch_size=1, background=done)
+        return _endless(log)
+
+    async def main():
+        body = await _call(app, "/s", leave_after=0.1)
+        await asyncio.sleep(0.05)  # a generator inside another one is closed on the next turn
+        return body
+
+    assert asyncio.run(main())
+    assert "closed" in log and "released" in log
+    assert ("background" in log) is (kind != "returned")
+    assert app._inflight_http == 0 and app._sem._value == 200
+
+
+def test_a_generator_running_in_a_thread_is_closed_once_its_step_ends(caplog):
+    closed = threading.Event()
+    app = Cheema(stop_streams_on_disconnect=True)
+
+    @app.get("/s")
+    def stream():
+        def gen():
+            try:
+                while True:
+                    time.sleep(0.05)
+                    yield {"n": 1}
+            finally:
+                closed.set()
+
+        return gen()
+
+    async def main():
+        await _call(app, "/s", leave_after=0.12)
+        await asyncio.sleep(0.15)
+
+    asyncio.run(main())
+    assert closed.is_set()
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_without_the_setting_a_stream_runs_to_its_end():
+    seen: list = []
+    app = Cheema()
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            for n in range(5):
+                await asyncio.sleep(0.02)
+                yield str(n)
+            seen.append("finished")  # work after the last chunk still happens
+
+        return StreamingResponse(gen())
+
+    assert asyncio.run(_call(app, "/s", leave_after=0.01)) == b"01234"
+    assert seen == ["finished"]
+
+
+@pytest.mark.parametrize("app_setting, own, stops", [(False, True, True), (True, False, False)])
+def test_one_reply_can_choose_for_itself(app_setting, own, stops):
+    log: list = []
+    app = Cheema(stop_streams_on_disconnect=app_setting)
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+                yield "x"
+            log.append("finished")
+
+        response = StreamingResponse(gen())
+        response.stop_on_disconnect = own
+        return response
+
+    body = asyncio.run(_call(app, "/s", leave_after=0.05))
+    assert (log == []) is stops and (len(body) < 20) is stops
+
+
+def test_content_that_never_waits_does_not_hold_up_the_server():
+    app = Cheema()
+    produced = []
+
+    @app.get("/s")
+    async def stream():
+        def gen():
+            while len(produced) < 2000:
+                produced.append(1)
+                yield "x"
+
+        return StreamingResponse(gen())
+
+    @app.get("/count")
+    async def count():
+        return len(produced)
+
+    async def main():
+        streaming = asyncio.create_task(_call(app, "/s"))
+        await asyncio.sleep(0)
+        seen = int(await _call(app, "/count"))
+        await streaming
+        return seen
+
+    assert asyncio.run(main()) < 2000
+
+
+def test_an_error_in_the_content_is_still_raised():
+    app = Cheema(stop_streams_on_disconnect=True)
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            yield "x"
+            raise ValueError("boom")
+
+        return StreamingResponse(gen())
+
+    with pytest.raises(ValueError, match="boom"):
+        asyncio.run(_call(app, "/s"))
+    assert app._inflight_http == 0
+
+
+class Ask(Model):
+    words: int
+
+
+def test_a_body_that_was_read_does_not_stop_the_watching():
+    log: list = []
+    app = Cheema(stop_streams_on_disconnect=True)
+
+    @app.post("/s")
+    async def stream(body: Ask):
+        return StreamingResponse(_endless(log))
+
+    headers = [(b"content-type", b"application/json"), (b"content-length", b"11")]
+    asyncio.run(_call(app, "/s", method="POST", headers=headers, body=b'{"words":1}', leave_after=0.05))
+    assert log == ["closed"]
+
+
+def test_a_body_left_for_the_content_to_read_stays_there():
+    app = Cheema(stop_streams_on_disconnect=True)
+
+    @app.post("/echo")
+    async def echo(request: Request):
+        async def gen():
+            await asyncio.sleep(0.02)
+            yield await request.body(request.scope["cheema.receive"])
+
+        return StreamingResponse(gen())
+
+    assert TestClient(app).post("/echo", content=b"hello").content == b"hello"
+
+
+@pytest.mark.parametrize("gzip", [False, True])
+def test_the_test_clients_get_the_whole_stream(gzip):
+    app = Cheema(stop_streams_on_disconnect=True)
+    if gzip:
+        app.use_asgi(GZipMiddleware(minimum_size=1))
+
+    async def gen():
+        for n in range(3):
+            await asyncio.sleep(0.01)
+            yield str(n)
+
+    @app.get("/s")
+    async def stream():
+        return StreamingResponse(gen(), media_type="text/plain")
+
+    assert TestClient(app).get("/s").text == "012"
+
+    async def main():
+        return (await AsyncTestClient(app).get("/s")).text
+
+    assert asyncio.run(main()) == "012"
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_quiet_event_stream_outlives_its_pings(stops):
+    app = Cheema(stop_streams_on_disconnect=stops)
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            yield "first"
+            await asyncio.sleep(0.2)
+            yield "second"
+
+        return EventSourceResponse(gen(), ping_interval=0.05)
+
+    text = TestClient(app).get("/s").text
+    assert text.index("data: first") < text.index("event: ping") < text.index("data: second")
+
+
+def test_a_timeout_raised_by_the_content_is_not_taken_for_a_ping():
+    async def gen():
+        yield "first"
+        raise TimeoutError("upstream")
+
+    async def send(message):
+        pass
+
+    with pytest.raises(TimeoutError, match="upstream"):
+        asyncio.run(EventSourceResponse(gen(), ping_interval=5).send(send))
+
+
+def test_a_stream_stopped_before_its_first_chunk_is_not_cached():
+    app = Cheema(stop_streams_on_disconnect=True)
+    app.use_asgi(ResponseCacheMiddleware(ttl_seconds=60))
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            await asyncio.sleep(0.1)
+            yield "whole"
+
+        return StreamingResponse(gen(), media_type="text/plain")
+
+    async def main():
+        await _call(app, "/s", leave_after=0.02)
+        return await _call(app, "/s")
+
+    assert asyncio.run(main()) == b"whole"
+
+
+def test_an_http2_body_of_unknown_length_is_not_read_to_watch():
+    app = Cheema(stop_streams_on_disconnect=True)
+    reads = []
+
+    @app.post("/s")
+    async def stream():
+        return StreamingResponse(iter(["done"]))
+
+    async def main():
+        async def receive():
+            reads.append(1)
+            return {"type": "http.request", "body": b"x" * 10, "more_body": True}
+
+        async def send(message):
+            pass
+
+        scope = {"type": "http", "method": "POST", "path": "/s", "query_string": b"", "headers": [], "http_version": "2"}
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    asyncio.run(main())
+    assert reads == []
