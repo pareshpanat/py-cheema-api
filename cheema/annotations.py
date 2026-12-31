@@ -64,6 +64,34 @@ def is_unresolved(ann: Any) -> bool:
     return any(is_unresolved(a) for a in args)
 
 
+def has_later_names(ann: Any, _seen: Optional[set[int]] = None) -> bool:
+    """True if `ann`, or a field of a class it is made of, names something not defined yet."""
+    if is_unresolved(ann):
+        return True
+    seen = _seen if _seen is not None else set()
+    if isinstance(ann, type):
+        if id(ann) in seen or ann.__module__ in ("builtins", "typing") or hasattr(ann, "model_validate"):  # pydantic does its own
+            return False
+        seen.add(id(ann))
+        return any(has_later_names(a, seen) for a in inherited_annotations(ann).values())
+    origin = get_origin(ann)
+    if origin is Literal:
+        return False
+    args = get_args(ann)
+    if origin is Annotated:
+        args = args[:1]
+    return any(has_later_names(a, seen) for a in args)
+
+
+def resolve_name(ann: Any, fn: Any, localns: Optional[Mapping[str, Any]] = None) -> Any:
+    """`ann` with its names looked up where `fn` was written; unchanged if they aren't there."""
+    return _evaluate(ann, _globals_for(fn), localns)
+
+
+def namespace_size(fn: Any) -> int:
+    return len(_globals_for(fn))
+
+
 def _evaluate(ann: Any, globalns: Mapping[str, Any], localns: Optional[Mapping[str, Any]]) -> Any:
     """Resolve one annotation, returning it unchanged if that is not possible.
 
