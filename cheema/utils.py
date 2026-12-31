@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 from contextlib import asynccontextmanager
+from types import FunctionType
 
 
 @asynccontextmanager
@@ -12,6 +13,9 @@ async def timeout(seconds: float):
         yield
 
 def is_async_callable(fn):
+    # An ``async def`` says so on its code object, which is far cheaper to read than ``inspect``.
+    if fn.__class__ is FunctionType and fn.__code__.co_flags & inspect.CO_COROUTINE:
+        return True
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
 
 async def run_sync(func, *args, **kwargs):

@@ -147,7 +147,12 @@ def unwrap_optional(tp):
         return args[0] if args else tp
     return tp
 
+# The annotations most parameters have; asking ``typing`` about them on every request costs time.
+_SCALARS = (str, int, float, bool)
+
 def _is_list_annotation(ann: Any):
+    if ann in _SCALARS:
+        return False
     return get_origin(unwrap_optional(ann)) is list
 
 def _list_inner_type(ann: Any):
@@ -447,6 +452,10 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
         alias = name
         required = default is inspect._empty
         fallback_default = None if default is inspect._empty else default
+    if headers_multi is None and source in ("header", "host"):
+        headers_multi = req.headers_multi
+    elif cookies is None and source == "cookie":
+        cookies = req.cookies
     app = req.scope.get("app")
     typed = bool(getattr(app, "typed_params", False))
     # Only with a marker such as ``Query()``: an unmarked model keeps its meaning from before 1.3.0.
@@ -661,9 +670,13 @@ async def run_cleanups(cleanups: list, exc: Optional[BaseException] = None) -> N
 
 async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], dep_cache:Dict[Callable,Any], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     out={}
-    query_multi=req.query_params_multi
-    headers_multi=req.headers_multi
-    cookies=req.cookies
+    query_multi=req.query_params_multi  # even with no parameters: too many query fields is a 413
+    if not specs:
+        return out, []
+    # Headers and cookies are read when a parameter asks for them; dependencies get them up front.
+    needs_all = any(s.kind == "dep" for s in specs)
+    headers_multi = req.headers_multi if needs_all else None
+    cookies = req.cookies if needs_all else None
     path=req.path_params or {}
     body_cache_ref = {"value": None}
     cleanups: list[Callable[[], Any]] = []
