@@ -6,7 +6,6 @@ import warnings
 from datetime import date
 
 import pytest
-from pydantic import BaseModel
 
 from cheema import (
     APIRouter,
@@ -17,6 +16,11 @@ from cheema import (
     TestClient,
     WebSocket,
 )
+
+try:
+    from pydantic import BaseModel
+except ImportError:  # optional: the pydantic case is skipped, the rest still runs
+    BaseModel = None
 
 
 class Early(Model):
@@ -84,7 +88,8 @@ APP = _app()  # built here, before the classes below exist
 
 
 @pytest.mark.parametrize("path, sent", [
-    ("/pydantic", {"a": 1}), ("/model", {"a": 1}), ("/depends", {"a": 1}), ("/v1/model", {"a": 1}),
+    pytest.param("/pydantic", {"a": 1}, marks=pytest.mark.skipif(BaseModel is None, reason="no pydantic")),
+    ("/model", {"a": 1}), ("/depends", {"a": 1}), ("/v1/model", {"a": 1}),
     ("/nested", {"inner": {"a": 1}}),
 ])
 def test_a_body_class_defined_later_is_read_and_checked(path, sent):
@@ -184,7 +189,7 @@ class LaterModel(Model):
     a: int
 
 
-class LaterPydantic(BaseModel):
+class LaterPydantic(BaseModel or Model):
     a: int
 
 
