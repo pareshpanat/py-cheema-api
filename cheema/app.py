@@ -30,7 +30,14 @@ from typing import (
 )
 from urllib.parse import quote
 
-from .annotations import is_unresolved, resolved_return, signature
+from .annotations import (
+    has_later_names,
+    is_unresolved,
+    namespace_size,
+    resolve_name,
+    resolved_return,
+    signature,
+)
 from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
 from .coerce import is_body_type, strip_type
 from .data import (
@@ -57,7 +64,6 @@ from .deps import (
     query_value,
     resolve_dependencies,
     run_cleanups,
-    warn_unresolved,
 )
 from .errors import HTTPError, NoMatchFound, error_headers
 from .events.bus import Event, EventBus
@@ -214,6 +220,22 @@ class Route:
     stream_item: Any = None
     async_handler: Optional[Handler] = None  # ``handler`` if it is async, so requests don't inspect it again
 
+
+# The parts of a Route worked out from types, which change once a later name can be looked up.
+_RESPONSE_ROUTE_FIELDS = ("response_model", "validate_response_fn", "response_filter_fn", "response_model_derived", "stream_item")
+_TYPED_ROUTE_FIELDS = (
+    "param_specs", "sig", "request_body_model", "request_body_type", "request_body_param_name",
+    "request_body_param_names", "validate_body_fn", *_RESPONSE_ROUTE_FIELDS,
+)
+
+@dataclass(slots=True)
+class _Unsettled:
+    """A route that named something not defined yet when it was declared."""
+    route: Route
+    build: Callable[[Any, Any], tuple[Route, list[str]]]
+    fn: Handler
+    localns: Any
+    seen: Optional[int] = None  # how many names its module had at the last failed look
 
 @dataclass(slots=True)
 class StateResourceDef:
@@ -487,7 +509,7 @@ def _sri_attrs(url: str) -> str:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: bool = False, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: bool = False, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
         self.router=Router()
         # list[Out], Out | None and other shapes around a model send only the model's fields.
         self.filter_response_containers = bool(filter_response_containers)
@@ -496,6 +518,9 @@ class Cheema:
         # Stricter behaviour that could change how a working app answers, so each is opt-in.
         self.typed_params = bool(typed_params)
         self.dependency_cleanup = bool(dependency_cleanup)
+        #: ``response_model`` given as a name, or naming a class defined later, filters replies too.
+        self.resolve_later_response_models = bool(resolve_later_response_models)
+        self._unsettled: list[_Unsettled] = []
         #: A streaming reply stops when its client leaves, instead of running on.
         self.stop_streams_on_disconnect = bool(stop_streams_on_disconnect)
         self.validate_dependency_bodies = bool(validate_dependency_bodies)
@@ -750,6 +775,43 @@ class Cheema:
                 return str(self._operation_id_generator(method, path, fn))
         return self._default_operation_id(method, path, getattr(fn, "__name__", "operation"))
 
+    def _settle_routes(self) -> None:
+        """Finish the routes that named something defined further down.
+
+        Runs before the app first answers or describes itself, when the module has been read.
+        """
+        waiting: list[_Unsettled] = []
+        pending, self._unsettled = self._unsettled, []
+        for item in pending:
+            size = namespace_size(item.fn)
+            if size == item.seen:  # nothing has been defined since the last look
+                waiting.append(item)
+                continue
+            try:
+                built, later = item.build(item.fn, item.localns)
+            except Exception:
+                error_logger.exception("Route %s %s could not be finished; it works as it was declared", item.route.method, item.route.path)
+                continue
+            for name in _TYPED_ROUTE_FIELDS:
+                if name in _RESPONSE_ROUTE_FIELDS and not self.resolve_later_response_models:
+                    continue
+                setattr(item.route, name, getattr(built, name))
+            self._openapi_cache = None
+            if later:
+                if item.seen is None:
+                    self._warn_later(item, later)
+                item.seen = size
+                waiting.append(item)
+        self._unsettled = waiting + self._unsettled
+
+    def _warn_later(self, item: "_Unsettled", later: list[str]) -> None:
+        warnings.warn(
+            f"{getattr(item.fn, '__qualname__', item.fn)}: cannot resolve the {', '.join(later)}; "
+            "it will not be validated or filtered. Import the type at runtime (not only under TYPE_CHECKING), "
+            "and define it at module level.",
+            stacklevel=2,
+        )
+
     def openapi(self) -> dict[str, Any]:
         """The OpenAPI document served at ``openapi_url``, built once and cached.
 
@@ -758,6 +820,8 @@ class Cheema:
         """
         if self.openapi_schema is not None:
             return self.openapi_schema
+        if self._unsettled:
+            self._settle_routes()
         if self._openapi_cache is None:
             self._openapi_cache = self._build_openapi_document()
         return self._openapi_cache
@@ -869,23 +933,25 @@ class Cheema:
         route_cache = RouteCache.coerce(cache)
         if route_cache is not None and method not in ("GET", "HEAD"):
             raise ValueError(f"cache= works on GET and HEAD routes, not {method}")
-        def deco(fn:Handler):
+        def build(fn: Handler, localns: Any) -> tuple[Route, list[str]]:
+            """The route for ``fn``, and what it names that isn't defined yet."""
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
-            localns = sys._getframe(1).f_locals
             model, derived = response_model, False
+            later: list[str] = []
             if model is None and self.response_model_from_annotation:
                 returns = resolved_return(fn, localns)
-                if is_unresolved(returns):
-                    warnings.warn(
-                        f"{getattr(fn, '__qualname__', fn)}: cannot resolve the return annotation {returns!r}; "
-                        "the reply will not be filtered. Import the type at runtime (not only under TYPE_CHECKING).",
-                        stacklevel=2,
-                    )
-                elif wraps_model(returns):
+                if has_later_names(returns):
+                    later.append(f"return annotation {returns!r}")
+                if not is_unresolved(returns) and wraps_model(returns):
                     model, derived = returns, True
+            elif model is not None and self.resolve_later_response_models:
+                if is_unresolved(model):
+                    model = resolve_name(model, fn, localns)
+                if has_later_names(model):
+                    later.append(f"response_model {model!r}")
             prepare_annotations(localns, calls=[fn, *(d.call for d in explicit_dependencies)], types_=[model])
             specs,sig=compile_route_plan(fn, request_type=Request)
-            warn_unresolved(fn, specs)
+            later.extend(f"parameter {p.name!r} ({p.annotation!r})" for p in specs if p.kind in ("auto", "param") and has_later_names(p.annotation))
             if explicit_dependencies:
                 specs = [*_dependency_specs(explicit_dependencies), *specs]
             path_params=_path_param_names(path)
@@ -1062,13 +1128,21 @@ class Cheema:
                 stream_item=stream_item,
                 async_handler=fn if is_async_callable(fn) else None,
             )
+            return r, later
+
+        def deco(fn:Handler):
+            localns = sys._getframe(1).f_locals
+            r, later = build(fn, localns)
             self.router.add(method, path, r)
             self._routes.append(r)
             self._route_by_handler[fn] = r
             self._route_name_index = None
             self._openapi_cache = None
+            if later:
+                self._unsettled.append(_Unsettled(r, build, fn, localns))
             return fn
         return deco
+
 
     def get(self, path:str, **kwargs: Unpack[RouteOptions]):
         return self.route("GET", path, **kwargs)
@@ -1099,11 +1173,17 @@ class Cheema:
     def websocket(self, path: str, *, name: Optional[str]=None, operation_id: Optional[str] = None, include_in_schema: bool = True, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, deprecated: bool = False, examples: Optional[dict[str, Any]] = None, openapi_extra: Optional[dict[str, Any]] = None, subprotocols: Optional[list[str]] = None, dependencies: Optional[list[Any]] = None):
         def deco(fn: Handler):
             explicit_dependencies = [*self._dependencies, *_normalize_dependencies(dependencies)]
-            prepare_annotations(sys._getframe(1).f_locals, calls=[fn, *(d.call for d in explicit_dependencies)])
-            specs,sig=compile_route_plan(fn, request_type=WebSocket)
-            warn_unresolved(fn, specs)
-            if explicit_dependencies:
-                specs = [*_dependency_specs(explicit_dependencies), *specs]
+            localns = sys._getframe(1).f_locals
+
+            def plan(fn: Handler, localns: Any):
+                prepare_annotations(localns, calls=[fn, *(d.call for d in explicit_dependencies)])
+                specs, sig = compile_route_plan(fn, request_type=WebSocket)
+                later = [f"parameter {p.name!r} ({p.annotation!r})" for p in specs if p.kind in ("auto", "param") and has_later_names(p.annotation)]
+                if explicit_dependencies:
+                    specs = [*_dependency_specs(explicit_dependencies), *specs]
+                return specs, sig, later
+
+            specs, sig, later = plan(fn, localns)
             path_params=_path_param_names(path)
             inferred_security, security_schemes = _extract_security(specs)
             r = Route(
@@ -1145,6 +1225,12 @@ class Cheema:
             self._route_by_handler[fn] = r
             self._route_name_index = None
             self._openapi_cache = None
+            if later:
+                def build(fn: Handler, localns: Any) -> tuple[Route, list[str]]:
+                    specs, sig, still = plan(fn, localns)
+                    return replace(r, param_specs=specs, sig=sig), still
+
+                self._unsettled.append(_Unsettled(r, build, fn, localns))
             return fn
         return deco
 
@@ -2755,6 +2841,8 @@ class Cheema:
         return table_response(req, table, format=fmt, status=status, encoders=self._json_encoders)
 
     async def __call__(self, scope, receive, send):
+        if self._unsettled:
+            self._settle_routes()
         scope["cheema.problem_details"] = self._problem_details
         if not self._security_checked and scope.get("type") in ("http", "websocket"):
             if self.production:
@@ -2796,6 +2884,8 @@ class Cheema:
 
     def security_report(self, policy: Optional[SecurityPolicy] = None) -> list[SecurityFinding]:
         """What production mode would refuse (``level="error"``) or warn about for this app, whatever mode it runs in."""
+        if self._unsettled:
+            self._settle_routes()
         return security_findings(self, policy or self._security_policy)
 
     async def _drain_inflight_requests(self):

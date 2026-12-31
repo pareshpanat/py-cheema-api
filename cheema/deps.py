@@ -6,7 +6,6 @@ import inspect
 import math
 import re
 import types
-import warnings
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any, Callable, Dict, Optional, Union, get_args, get_origin
@@ -339,16 +338,6 @@ def prepare_annotations(localns, *, calls=(), types_=()):
         walk_call(fn)
     for tp in types_:
         walk_type(tp)
-
-def warn_unresolved(handler: Callable, specs):
-    for s in specs:
-        if s.kind in ("auto", "param") and is_unresolved(s.annotation):
-            warnings.warn(
-                f"{getattr(handler, '__qualname__', handler)}: cannot resolve the annotation "
-                f"{s.annotation!r} of parameter {s.name!r}; it will not be validated. "
-                "Import the type at runtime (not only under TYPE_CHECKING).",
-                stacklevel=3,
-            )
 
 def compile_route_plan(handler: Callable, *, request_type):
     sig = resolved_signature(handler)

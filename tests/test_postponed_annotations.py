@@ -192,13 +192,13 @@ def test_websocket_parameters_are_converted():
 def test_type_checking_only_annotation_warns_and_keeps_the_others():
     app = Cheema()
 
+    @app.get("/hint")
+    def hint(n: int, context: Context = None) -> Context:
+        return {"n": n}
+
+    # Warned when the app is first used: until then the class could still be defined further down.
     with pytest.warns(UserWarning, match="'context'"):
-
-        @app.get("/hint")
-        def hint(n: int, context: Context = None) -> Context:
-            return {"n": n}
-
-    assert TestClient(app).get("/hint?n=2").json() == {"n": 2}
+        assert TestClient(app).get("/hint?n=2").json() == {"n": 2}
 
 
 @pytest.mark.skipif(sys.version_info < (3, 14), reason="deferred annotations are Python 3.14+")

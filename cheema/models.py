@@ -268,6 +268,8 @@ def _fast_model(model_cls: type[Model]):
         pass
     if model_cls in _FAST_BUILDING:  # self-referential model: use the slow path
         return None
+    if any(is_unresolved(a) for a in _model_fields(model_cls).values()):
+        return None  # ask again once the class it names exists
     _FAST_BUILDING.add(model_cls)
     try:
         try:
@@ -545,6 +547,8 @@ def compile_model_validator(model_cls: type[Model]):
         return _VALIDATOR_CACHE[model_cls]
 
     annotations = _model_fields(model_cls)
+    # A field that names a class defined later is not kept, or it would go unchecked for good.
+    complete = not any(is_unresolved(a) for a in annotations.values())
     reply_only = _reply_only_fields(model_cls)
     reply_filters: dict[str, Any] = {}
     populate_by_name = _get_populate_by_name(model_cls)
@@ -669,7 +673,8 @@ def compile_model_validator(model_cls: type[Model]):
                 _validation_error(list(loc_prefix) or ["body"], str(exc), "value_error.model_validator")
         return result
 
-    _VALIDATOR_CACHE[model_cls] = validate
+    if complete:
+        _VALIDATOR_CACHE[model_cls] = validate
     return validate
 
 
