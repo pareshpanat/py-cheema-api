@@ -531,10 +531,20 @@ refused.
 disabled account takes effect. A refresh token or code used twice ends that sign-in.
 
 **Where a sign-in may return to.** Loopback addresses, which agents on the user's computer
-use, always work. A hosted client needs its host named, `redirect_hosts=["claude.ai"]`, and an
-app address its scheme, `redirect_schemes=["cursor"]`. None are allowed by default: anyone can
-register a client, so an open list would let a link to your own sign-in page send a user's
-code to a stranger.
+use, always work. A hosted client needs its host named, and an app address its scheme. None
+are allowed by default: anyone can register a client, so an open list would let a link to your
+own sign-in page send a user's code to a stranger. A client that registers several addresses
+gets the allowed ones, and the log names the others (`mcp.oauth_redirect_refused`).
+
+| Client | What to set |
+| --- | --- |
+| Claude Code, MCP Inspector, agents on the user's computer | nothing |
+| Claude on the web, desktop and phone (custom connector) | `redirect_hosts=["claude.ai"]` |
+| Cursor on the user's computer | nothing (older versions: `redirect_schemes=["cursor"]`) |
+| Cursor on the web | `redirect_hosts=["www.cursor.com"]` |
+
+A hosted client also needs the endpoint at a public `https` address. These are the addresses
+the clients published at the end of 2026; the log line shows what yours sends.
 
 **Workers.** Codes and refresh tokens are kept in memory by default. With several workers or
 to keep sign-ins across restarts, pass `store=SQLiteOAuthStore("oauth.db")`, or your own

@@ -465,3 +465,22 @@ def test_questions_and_sign_in_together_share_no_extra_setting():
     token = Agent(apps[0]).sign_in()["access_token"]
     with MCPTestClient(apps[0], token=token) as agent:
         assert agent.call_tool("drop", answer=lambda q: True)["structuredContent"] == {"dropped": True}
+
+
+# The addresses Cursor registers in one request: its app address, its web one and a loopback one.
+CURSOR = ["cursor://anysphere.cursor-mcp/oauth/callback", "https://www.cursor.com/agents/mcp/oauth/callback", "http://localhost:8787/callback"]
+
+
+def test_a_client_with_several_addresses_registers_the_allowed_ones():
+    app, _, _ = make()
+    agent = Agent(app, redirect="http://localhost:8787/callback")
+    resp = agent.register(redirect_uris=CURSOR)
+    assert resp.status_code == 201 and resp.json()["redirect_uris"] == ["http://localhost:8787/callback"]
+    assert agent.exchange(agent.code()["code"]).status_code == 200
+    for dropped in CURSOR[:2]:  # not registered, so never a place to send anyone
+        refused = agent.authorize(redirect_uri=dropped)
+        assert refused.status_code == 400 and "location" not in refused.headers
+    hosted, _, _ = make(redirect_hosts=["www.cursor.com"], redirect_schemes=["cursor"])
+    assert Agent(hosted).register(redirect_uris=CURSOR).json()["redirect_uris"] == CURSOR
+    mixed = Agent(app).register(redirect_uris=["https://evil.example.com/cb", 7, "http://127.0.0.1/cb"])
+    assert mixed.status_code == 201 and mixed.json()["redirect_uris"] == ["http://127.0.0.1/cb"]

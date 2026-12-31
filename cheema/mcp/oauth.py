@@ -338,9 +338,14 @@ class OAuthSignIn:
             data = None
         if not isinstance(data, dict):
             return _oauth_error("invalid_client_metadata", "send the client's metadata as a JSON object")
-        uris = data.get("redirect_uris")
-        if not isinstance(uris, list) or not 1 <= len(uris) <= 10 or not all(self._redirect_allowed(u) for u in uris):
-            log_event("mcp.oauth_redirect_refused", level=30, redirect_uris=[str(u)[:200] for u in uris[:10]] if isinstance(uris, list) else None, message="add the host to OAuthSignIn(redirect_hosts=[...]) if you trust it")
+        asked = data.get("redirect_uris")
+        asked = asked if isinstance(asked, list) and len(asked) <= 10 else []
+        # Some clients register every address they might use (Cursor sends three). The ones
+        # this server allows are registered, as RFC 7591 lets it, and the rest are dropped.
+        uris = [u for u in asked if self._redirect_allowed(u)]
+        if len(uris) < len(asked):
+            log_event("mcp.oauth_redirect_refused", level=30, redirect_uris=[str(u)[:200] for u in asked if not self._redirect_allowed(u)], message="add the host to OAuthSignIn(redirect_hosts=[...]) or the scheme to redirect_schemes=[...] if you trust it")
+        if not uris:
             return _oauth_error("invalid_redirect_uri", "redirect_uris must be loopback http, https on a host this server allows, or an allowed app scheme")
         name = data.get("client_name")
         name = name.strip()[:100] if isinstance(name, str) else ""
@@ -399,6 +404,8 @@ class OAuthSignIn:
         redirect_uri = query.get("redirect_uri", "")
         if client is None or not self._registered_redirect(client, redirect_uri):
             # nowhere safe to send the browser, so the problem is shown here
+            if client is not None:
+                log_event("mcp.oauth_redirect_refused", level=30, redirect_uris=[redirect_uri[:200]], message="not registered: if you trust it, add the host to OAuthSignIn(redirect_hosts=[...]) or the scheme to redirect_schemes=[...]")
             return _error_page("This sign-in request doesn't come from a registered app. Start again from your agent.")
         state = query.get("state")
 
