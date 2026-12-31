@@ -635,9 +635,10 @@ class ResponseCacheMiddleware:
             start_msg: Optional[dict[str, Any]] = None
             body_chunks: list[bytes] = []
             stream_more = False
+            complete = False  # a stream stopped because its client left has no last message
 
             async def capture_send(msg):
-                nonlocal start_msg, stream_more
+                nonlocal start_msg, stream_more, complete
                 typ = msg.get("type")
                 if typ == "http.response.start":
                     start_msg = dict(msg)
@@ -646,6 +647,8 @@ class ResponseCacheMiddleware:
                     body_chunks.append(bytes(msg.get("body", b"")))
                     if msg.get("more_body"):
                         stream_more = True
+                    else:
+                        complete = True
                     return
                 await send(msg)
 
@@ -660,7 +663,8 @@ class ResponseCacheMiddleware:
             cache_control = header_map.get(b"cache-control", b"").decode("latin1").lower()
             set_cookie = b"set-cookie" in header_map
             should_cache = (
-                not stream_more
+                complete
+                and not stream_more
                 and status in self.cache_statuses
                 and "no-store" not in cache_control
                 and "private" not in cache_control

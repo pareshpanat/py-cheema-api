@@ -150,6 +150,27 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v1.4.1
+
+**Faster**
+
+- Requests spend less time in the framework, most of all on JSON replies with many rows and on
+  `Model` request bodies. Nothing to turn on, and replies are the same.
+
+**Added**
+
+- `Cheema(stop_streams_on_disconnect=True)` stops a streaming reply when its client leaves, so an
+  endless stream doesn't run on and hold a request slot. It is off unless you turn it on, because
+  code after the last chunk doesn't run for a stream that is stopped. Background tasks and
+  dependency cleanup still run. One reply can choose with `response.stop_on_disconnect`.
+
+**Fixed**
+
+- A server-sent event stream that stayed quiet for longer than `ping_interval` (15 seconds by
+  default) ended after the ping. It now stays open. A `TimeoutError` raised by the generator is
+  now an error, not a ping.
+- A stream whose content never waits no longer holds up other requests once its client has left.
+
 ### v1.4.0
 
 Agent tools: your API's permissions apply to agents automatically, and long or risky calls no
@@ -489,7 +510,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.4.0
+- Current status: v1.4.1
 
 ## Install
 

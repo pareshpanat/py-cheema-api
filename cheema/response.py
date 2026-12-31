@@ -369,6 +369,10 @@ class NegotiatedResponse(Response):
         super().__init__(status=status, headers=hdrs, body=body, background=background)
 
 class StreamingResponse(Response):
+    #: Stop the content when the client leaves. ``None`` does what the app says
+    #: (``Cheema(stop_streams_on_disconnect=...)``).
+    stop_on_disconnect: Optional[bool] = None
+
     def __init__(self, content, status: int = 200, headers: Optional[Headers] = None, media_type: str = "application/octet-stream", background: Optional[Background]=None):
         hdrs = list(headers or [])
         hdrs.append((b"content-type", media_type.encode("latin1")))
@@ -376,19 +380,55 @@ class StreamingResponse(Response):
         self.content = content
 
     async def send(self, send):
+        await self._stream(send)
+        await self._run_background()
+
+    async def _stream(self, send):
         headers = list(self.headers or [])
         await send({"type":"http.response.start","status":self.status,"headers":headers})
         content = self.content
+        # A server takes what is sent to a client that has left without pausing, so content that
+        # never waits would hold up every other request: give them a turn after each chunk.
         if hasattr(content, "__aiter__"):
             async for chunk in content:
                 b = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
                 await send({"type":"http.response.body","body":b,"more_body":True})
+                await asyncio.sleep(0)
         else:
             for chunk in content:
                 b = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
                 await send({"type":"http.response.body","body":b,"more_body":True})
+                await asyncio.sleep(0)
         await send({"type":"http.response.body","body":b"","more_body":False})
-        await self._run_background()
+
+async def _client_left(receive: Callable[[], Any]) -> None:
+    while (await receive()).get("type") != "http.disconnect":
+        await asyncio.sleep(0.1)  # a server only has the disconnect left to report; don't spin if not
+
+async def stream_until_disconnect(response: StreamingResponse, send, receive) -> None:
+    """Send ``response``, and stop its content if the client leaves first. The background task
+    runs either way. Only for a request whose body has been read: this takes what is left."""
+    streaming = asyncio.ensure_future(response._stream(send))
+    watching = asyncio.ensure_future(_client_left(receive))
+    try:
+        await asyncio.wait((streaming, watching), return_when=asyncio.FIRST_COMPLETED)
+        left = watching.done() and watching.exception() is None and not streaming.done()
+        if not left:
+            await streaming
+    finally:
+        streaming.cancel()
+        watching.cancel()
+        await asyncio.gather(streaming, watching, return_exceptions=True)
+    if not streaming.cancelled():
+        streaming.result()  # raises what the content raised
+    else:
+        # Cancelling reaches a generator that was waiting; one paused at ``yield`` is closed here.
+        content = response.content
+        if hasattr(content, "aclose"):
+            await content.aclose()
+        elif inspect.isgenerator(content):
+            content.close()
+    await response._run_background()
 
 @dataclass(slots=True)
 class SSEEvent:
@@ -456,30 +496,52 @@ class EventSourceResponse(StreamingResponse):
         self.ping_interval = ping_interval
         self.ping_message = ping_message
 
-    async def send(self, send):
+    async def _stream(self, send):
         headers = list(self.headers or [])
         await send({"type":"http.response.start","status":self.status,"headers":headers})
         content = self.content
-        if hasattr(content, "__aiter__"):
-            iterator = content.__aiter__()
-            while True:
-                try:
-                    if self.ping_interval and self.ping_interval > 0:
-                        item = await asyncio.wait_for(iterator.__anext__(), timeout=float(self.ping_interval))
-                    else:
-                        item = await iterator.__anext__()
-                except TimeoutError:
-                    ping_chunk = encode_sse_event(SSEEvent(data=self.ping_message, event="ping"))
-                    await send({"type":"http.response.body","body":ping_chunk,"more_body":True})
-                    continue
-                except StopAsyncIteration:
-                    break
-                await send({"type":"http.response.body","body":encode_sse_event(item),"more_body":True})
-        else:
+        if not hasattr(content, "__aiter__"):
             for item in content:
                 await send({"type":"http.response.body","body":encode_sse_event(item),"more_body":True})
+                await asyncio.sleep(0)
+        elif not self.ping_interval or self.ping_interval <= 0:
+            async for item in content:
+                await send({"type":"http.response.body","body":encode_sse_event(item),"more_body":True})
+                await asyncio.sleep(0)
+        else:
+            await self._stream_with_pings(content, send, float(self.ping_interval))
         await send({"type":"http.response.body","body":b"","more_body":False})
-        await self._run_background()
+
+    async def _stream_with_pings(self, content, send, interval: float) -> None:
+        # Pings come from a task of their own. Waiting for the next event with a timeout would
+        # cancel the generator that is making it, which ends the stream.
+        clock = asyncio.get_running_loop().time
+        lock = asyncio.Lock()
+        last = clock()
+
+        async def put(body: bytes) -> None:
+            nonlocal last
+            async with lock:
+                await send({"type":"http.response.body","body":body,"more_body":True})
+                last = clock()
+
+        async def ping() -> None:
+            chunk = encode_sse_event(SSEEvent(data=self.ping_message, event="ping"))
+            while True:
+                idle = clock() - last
+                if idle < interval:
+                    await asyncio.sleep(interval - idle)
+                else:
+                    await put(chunk)
+
+        pinging = asyncio.ensure_future(ping())
+        try:
+            async for item in content:
+                await put(encode_sse_event(item))
+                await asyncio.sleep(0)
+        finally:
+            pinging.cancel()
+            await asyncio.gather(pinging, return_exceptions=True)
 
 class FileResponse(Response):
     def __init__(self, path: str, status: int = 200, headers: Optional[Headers] = None, filename: Optional[str] = None, chunk_size: int = 64 * 1024, background: Optional[Background]=None):

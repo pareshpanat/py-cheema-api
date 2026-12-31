@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import math
@@ -95,7 +96,9 @@ from .response import (
     HTMLResponse,
     JSONResponse,
     Response,
+    StreamingResponse,
     TextResponse,
+    stream_until_disconnect,
 )
 from .response_filter import compile_response_filter, wraps_model
 from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
@@ -279,6 +282,12 @@ def _stream_item(annotation: Any) -> Any:
     return None
 
 
+def _close_after(step: "asyncio.Future[Any]", source: Any) -> None:
+    if not step.cancelled():
+        step.exception()  # nobody is waiting for it any more
+    source.close()
+
+
 async def _off_loop(source: Any):
     """Iterate a generator; a plain one runs its steps in a thread."""
     if inspect.isasyncgen(source):
@@ -289,14 +298,21 @@ async def _off_loop(source: Any):
             await source.aclose()
         return
     done = object()
+    step: Optional["asyncio.Future[Any]"] = None
     try:
         while True:
-            item = await run_sync(next, source, done)
+            step = asyncio.ensure_future(run_sync(next, source, done))
+            item = await asyncio.shield(step)
             if item is done:
                 break
             yield item
     finally:
-        source.close()
+        # A request can be cancelled while the thread is still in the generator, which can't be
+        # closed until that step returns.
+        if step is None or step.done():
+            source.close()
+        else:
+            step.add_done_callback(functools.partial(_close_after, source=source))
 
 
 def _unknown_value(value: Any, encoders: dict, seen: Optional[set[int]] = None) -> Any:
@@ -471,7 +487,7 @@ def _sri_attrs(url: str) -> str:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: bool = False, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
         self.router=Router()
         # list[Out], Out | None and other shapes around a model send only the model's fields.
         self.filter_response_containers = bool(filter_response_containers)
@@ -480,6 +496,8 @@ class Cheema:
         # Stricter behaviour that could change how a working app answers, so each is opt-in.
         self.typed_params = bool(typed_params)
         self.dependency_cleanup = bool(dependency_cleanup)
+        #: A streaming reply stops when its client leaves, instead of running on.
+        self.stop_streams_on_disconnect = bool(stop_streams_on_disconnect)
         self.validate_dependency_bodies = bool(validate_dependency_bodies)
         self.reject_unknown_results = bool(reject_unknown_results)
         self.strict_json = bool(strict_json)
@@ -2877,7 +2895,10 @@ class Cheema:
             try:
                 if req.scope.get("cheema.head_only"):
                     resp = _head_only(resp)
-                await resp.send(send)
+                if isinstance(resp, StreamingResponse) and await self._stops_with_client(resp, req, receive):
+                    await stream_until_disconnect(resp, send, receive)
+                else:
+                    await resp.send(send)
             except BaseException as exc:
                 failed = exc
                 raise
@@ -2888,6 +2909,26 @@ class Cheema:
                 self._inflight_http -= 1
                 if self._inflight_http <= 0:
                     self._drain_event.set()
+
+    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> bool:
+        """Whether to watch for the client leaving while ``resp`` streams."""
+        if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
+            return False
+        wanted = resp.stop_on_disconnect
+        if not (self.stop_streams_on_disconnect if wanted is None else wanted):
+            return False
+        # Watching reads from the client, so the body has to be read first. One that the handler
+        # left unread may still be wanted by the content, and then the stream is left alone.
+        if req._body is None and req._form_multi is None:
+            length = self._request_header(req, b"content-length")
+            if self._request_header(req, b"transfer-encoding") or (length or "0") != "0":
+                return False
+            # HTTP/2 and later can send a body without saying how long it is.
+            if length is None and not str(req.scope.get("http_version", "1.1")).startswith("1") and req.method not in ("GET", "HEAD"):
+                return False
+            await req.body(receive)  # nothing to read: keeps a later read from waiting on us
+        req.scope["cheema.wait_for_disconnect"] = True  # for the test client, as a server behaves
+        return True
 
     async def _final_handler(self, req:Request, receive, send)->Response:
         return await self._handle(req, receive, send)
