@@ -1,7 +1,8 @@
 """Retry, timeout, circuit breaker and concurrency limits, with the standard library only.
 
 These guard calls to things that can be slow or down: another HTTP service, a
-database, a broker. Each works on plain functions and ``async def`` functions::
+database, a broker. Each works on plain functions and ``async def`` functions. On a function
+with ``yield`` a breaker or bulkhead covers the whole stream, from the call to its end::
 
     from cheema import CircuitBreaker, bulkhead, retry, timeout
 
@@ -26,8 +27,10 @@ import math
 import random
 import threading
 import time
+import types
+import warnings
 import weakref
-from typing import Any, Callable, Optional, TypeVar, Union
+from typing import Any, Awaitable, Callable, Optional, TypeVar, Union
 
 from .errors import HTTPError
 from .logs import log_event
@@ -49,6 +52,8 @@ F = TypeVar("F", bound=Callable[..., Any])
 ExcTypes = Union[type[BaseException], tuple[type[BaseException], ...]]
 
 _POLL_INTERVAL = 0.01
+_GOES_ON = (types.CoroutineType, types.GeneratorType, types.AsyncGeneratorType)
+_LONGEST_WAIT = 2**31 - 1  # seconds named for a circuit that stays open until reset()
 
 
 def _as_tuple(types: ExcTypes) -> tuple[type[BaseException], ...]:
@@ -65,6 +70,129 @@ def _is_async(func: Callable[..., Any]) -> bool:
     return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(getattr(func, "__call__", None))
 
 
+def _yields(func: Callable[..., Any]) -> Optional[str]:
+    """``"async"`` or ``"plain"`` for a function with ``yield``, also when it is guarded here already."""
+    if inspect.isasyncgenfunction(func):
+        return "async"
+    if inspect.isgeneratorfunction(func):
+        return "plain"
+    return getattr(func, "_cheema_yields", None)
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _relay(gen: Any, first: Callable[[], None], end: Callable[[Optional[BaseException]], None]) -> Any:
+    """Pass everything on to ``gen`` and back, and report its first item and its end."""
+    outcome: Optional[BaseException] = None
+    try:
+        item = next(gen)
+        first()
+        while True:
+            try:
+                sent = yield item
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                item = gen.throw(exc)
+            else:
+                item = gen.send(sent)
+    except StopIteration as stop:
+        return stop.value
+    except BaseException as exc:
+        outcome = exc
+        raise
+    finally:
+        try:
+            gen.close()
+        finally:
+            end(outcome)
+            outcome = None  # don't keep the traceback, and this frame, alive
+
+
+async def _relay_async(gen: Any, begin: Optional[Callable[[], Awaitable[None]]], first: Callable[[], None], end: Callable[[Optional[BaseException]], None]) -> Any:
+    outcome: Optional[BaseException] = None
+    try:
+        if begin is not None:
+            await begin()
+        item = await anext(gen)
+        first()
+        while True:
+            try:
+                sent = yield item
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                item = await gen.athrow(exc)
+            else:
+                item = await gen.asend(sent)
+    except StopAsyncIteration:
+        return
+    except BaseException as exc:
+        outcome = exc
+        raise
+    finally:
+        try:
+            await gen.aclose()
+        finally:
+            end(outcome)
+            outcome = None
+
+
+async def _relay_result(coro: Any, end: Callable[[Optional[BaseException]], None]) -> Any:
+    try:
+        result = await coro
+    except BaseException as exc:
+        end(exc)
+        raise
+    end(None)
+    return result
+
+
+def _goes_on(result: Any) -> bool:
+    return isinstance(result, _GOES_ON) or asyncio.isfuture(result)
+
+
+def _until_done(
+    func: Callable[..., Any],
+    result: Any,
+    end: Callable[[Optional[BaseException]], None],
+    *,
+    first: Callable[[], None] = lambda: None,
+    begin: Optional[Callable[[], Awaitable[None]]] = None,
+) -> Any:
+    """Call ``end`` (once) when what ``func`` returned is over: at once for an ordinary value, and for
+    a generator, coroutine or future when that ends. ``end`` gets the exception, or ``None``."""
+    if asyncio.isfuture(result):
+        result.add_done_callback(lambda f: end(asyncio.CancelledError() if f.cancelled() else f.exception()))
+        return result
+    ended = False
+
+    def once(exc: Optional[BaseException]) -> None:
+        nonlocal ended
+        if not ended:
+            ended = True
+            end(exc)
+
+    if inspect.iscoroutine(result):
+        guarded: Any = _relay_result(result, once)
+    elif inspect.isasyncgen(result) and _yields(func):
+        guarded = _relay_async(result, begin, first, once)
+    elif inspect.isgenerator(result) and _yields(func):
+        guarded = _relay(result, first, once)
+    else:
+        once(None)
+        return result
+    # One that is dropped before it starts never runs its own ``finally``.
+    weakref.finalize(guarded, once, GeneratorExit()).atexit = False
+    return guarded
+
+
 # --------------------------------------------------------------------------- errors
 
 
@@ -74,7 +202,7 @@ class CircuitOpenError(HTTPError):
     def __init__(self, name: str, retry_after: float):
         self.circuit = name
         self.retry_after = max(0.0, float(retry_after))
-        seconds = max(1, math.ceil(self.retry_after))
+        seconds = max(1, math.ceil(min(self.retry_after, _LONGEST_WAIT)))
         super().__init__(
             503,
             "Service Unavailable",
@@ -126,10 +254,30 @@ class TimeLimitError(HTTPError, TimeoutError):
 
 
 def _backoff_delay(attempt: int, backoff: float, multiplier: float, max_backoff: float, jitter: bool) -> float:
-    delay = min(max_backoff, backoff * (multiplier ** (attempt - 1)))
+    try:
+        delay = min(max_backoff, backoff * (multiplier ** (attempt - 1)))
+    except OverflowError:  # after about a thousand retries
+        delay = max_backoff if backoff else 0.0
     if jitter and delay > 0:
         delay = random.uniform(delay / 2, delay)
     return max(0.0, delay)
+
+
+def _run_callback(callback: Awaitable[Any], name: str) -> None:
+    """Finish an async ``on_retry`` for a plain function, which can't await it."""
+
+    async def finish() -> None:
+        await callback
+
+    if not _on_event_loop():
+        try:
+            asyncio.run(finish())
+        except Exception as exc:  # it may use something that belongs to the app's own event loop
+            log_event("retry.callback_failed", level=40, call=name, error_kind=type(exc).__name__, error_message=str(exc)[:200])
+        return
+    if inspect.iscoroutine(callback):
+        callback.close()
+    warnings.warn(f"on_retry of {name} is async, and {name} is a plain function called on the event loop, so on_retry didn't run; use a plain on_retry or an async function", RuntimeWarning, stacklevel=3)
 
 
 def retry(
@@ -153,12 +301,17 @@ def retry(
     Only exceptions matching ``on`` are retried, and only when ``retry_if``
     (if given) returns true. ``CircuitOpenError`` and ``BulkheadFullError`` are
     never retried unless you name them in ``on``, since retrying straight away
-    can't help. ``on_retry(attempt, exc, delay)`` runs before each wait.
+    can't help. ``on_retry(attempt, exc, delay)`` runs before each wait. With an async
+    ``on_retry``, decorate an async function: for a plain one it runs on an event loop of its
+    own, and not at all when that plain function was called on the event loop.
+
+    A stream can't be taken back once it has started, so a function with ``yield`` is not
+    retried: put ``@retry`` on a function that opens the connection, and call that in it.
 
     Use it bare (``@retry``) or with options (``@retry(attempts=5)``).
     """
     if callable(attempts):
-        return retry()(attempts)
+        return retry()(attempts, 3)
     if not isinstance(attempts, int) or attempts < 1:
         raise ValueError("attempts must be a whole number of at least 1")
     if backoff < 0 or max_backoff < 0 or multiplier < 1:
@@ -188,8 +341,11 @@ def retry(
             error_message=str(exc)[:200],
         )
 
-    def decorate(func: F) -> F:
+    def decorate(func: F, stacklevel: int = 2) -> F:
         name = _func_name(func)
+        yields = _yields(func)
+        if yields:
+            warnings.warn(f"@retry does nothing for {name}: a function with yield can't be retried once its stream has started", RuntimeWarning, stacklevel=stacklevel)
         if _is_async(func):
 
             @functools.wraps(func)
@@ -224,10 +380,14 @@ def retry(
                     delay = _backoff_delay(attempt, backoff, multiplier, max_backoff, jitter)
                     note(name, attempt, exc, delay)
                     if on_retry is not None:
-                        on_retry(attempt, exc, delay)
+                        res = on_retry(attempt, exc, delay)
+                        if inspect.isawaitable(res):
+                            _run_callback(res, name)
                     time.sleep(delay)
                     attempt += 1
 
+        if yields:
+            wrapper._cheema_yields = yields  # type: ignore[attr-defined]
         return wrapper  # type: ignore[return-value]
 
     return decorate
@@ -329,6 +489,10 @@ class CircuitBreaker:
     (for example a 404 you raise on purpose) count as neither success nor
     failure. Use the breaker as a decorator, with ``with`` / ``async with``, or
     through ``call()``. It is safe to share across threads and event loops.
+
+    A function with ``yield`` counts once, when its stream ends: as a failure if it raised, and as a
+    success if it ran to the end or the caller stopped early. In a trial call the first item already
+    counts as the success, so an endless stream can't keep the breaker ``half_open``.
     """
 
     CLOSED = "closed"
@@ -360,7 +524,7 @@ class CircuitBreaker:
         self.exclude = _as_tuple(exclude) if exclude else ()
         self.on_state_change = on_state_change
         self._clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # a dropped stream is recorded wherever it gets collected
         self._state = self.CLOSED
         self._generation = 0
         self._failures = 0
@@ -370,6 +534,7 @@ class CircuitBreaker:
         self._counts = {"successful": 0, "failed": 0, "rejected": 0, "ignored": 0}
         self._last_error: Optional[str] = None
         self._tokens: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar("cheema_breaker", default=())
+        self._entered: list[tuple[int, bool]] = []  # the same tokens, for an exit in another context
         self.name: Optional[str] = None
         if name:
             self._set_name(name)
@@ -521,30 +686,46 @@ class CircuitBreaker:
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            token = self._acquire()
-            try:
-                result = func(*args, **kwargs)
-            except BaseException as exc:
-                self._record(token, exc)
-                raise
-            self._record(token, None)
-            return result
+            return self._plain_call(func, args, kwargs)
 
         wrapper.circuit_breaker = self  # type: ignore[attr-defined]
+        if _yields(func):
+            wrapper._cheema_yields = _yields(func)  # type: ignore[attr-defined]
         return wrapper  # type: ignore[return-value]
 
     def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Call ``func`` through the breaker. For an async ``func``, await the result."""
+        """Call ``func`` through the breaker. For an async ``func``, or one that returns a
+        coroutine (``lambda: client.get(url)``), await the result."""
         if _is_async(func):
             return self._acall(func, *args, **kwargs)
+        return self._plain_call(func, args, kwargs)
+
+    def _plain_call(self, func: Callable[..., Any], args: Any, kwargs: Any) -> Any:
         token = self._acquire()
         try:
             result = func(*args, **kwargs)
         except BaseException as exc:
             self._record(token, exc)
             raise
-        self._record(token, None)
-        return result
+        if not _goes_on(result):
+            self._record(token, None)
+            return result
+        started = settled = False
+
+        def first() -> None:
+            nonlocal token, started, settled
+            started = True
+            if token[1]:
+                self._record(token, None)
+                token, settled = (self._generation, False), True
+
+        def end(exc: Optional[BaseException]) -> None:
+            if started and isinstance(exc, GeneratorExit):
+                exc = None  # the caller had what it wanted
+            if exc is not None or not settled:
+                self._record(token, exc)
+
+        return _until_done(func, result, end, first=first)
 
     async def _acall(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         token = self._acquire()
@@ -559,13 +740,22 @@ class CircuitBreaker:
     def __enter__(self) -> "CircuitBreaker":
         token = self._acquire()
         self._tokens.set(self._tokens.get() + (token,))
+        with self._lock:
+            self._entered.append(token)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         stack = self._tokens.get()
-        token = stack[-1]
-        self._tokens.set(stack[:-1])
-        self._record(token, exc)
+        with self._lock:
+            if stack:
+                token = stack[-1]
+                self._tokens.set(stack[:-1])
+                if token in self._entered:
+                    self._entered.remove(token)
+            else:  # a plain yield dependency runs each half in its own thread and context
+                token = self._entered.pop()
+        # A yield dependency is closed at its ``yield`` when the request is over: nothing failed.
+        self._record(token, None if isinstance(exc, GeneratorExit) else exc)
 
     async def __aenter__(self) -> "CircuitBreaker":
         return self.__enter__()
@@ -616,7 +806,8 @@ class Bulkhead:
     then fails with ``BulkheadFullError`` (``503``). The default ``max_wait``
     of 0 fails straight away, which keeps a slow dependency from tying up
     every worker. Use it as a decorator, with ``with`` / ``async with``, or via
-    ``bulkhead()``. It is safe to share across threads and event loops.
+    ``bulkhead()``. It is safe to share across threads and event loops. A function
+    with ``yield`` holds its slot until its stream ends.
     """
 
     def __init__(self, max_concurrent: int, *, max_wait: float = 0.0, name: Optional[str] = None):
@@ -626,7 +817,7 @@ class Bulkhead:
             raise ValueError("max_wait must be 0 or more")
         self.max_concurrent = max_concurrent
         self.max_wait = float(max_wait)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # a dropped stream gives its slot back wherever it gets collected
         self._active = 0
         self._peak = 0
         self._accepted = 0
@@ -704,15 +895,41 @@ class Bulkhead:
             async_wrapper.bulkhead = self  # type: ignore[attr-defined]
             return async_wrapper  # type: ignore[return-value]
 
+        yields = _yields(func)
+
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            self.acquire()
+            held = True
+            if yields == "async" and self.max_wait and _on_event_loop():
+                # Waiting here would stop the loop, and with it the stream that holds the slot.
+                held = self._try()
+            else:
+                self.acquire()
             try:
-                return func(*args, **kwargs)
-            finally:
-                self.release()
+                result = func(*args, **kwargs)
+            except BaseException:
+                if held:
+                    self.release()
+                raise
+            if not _goes_on(result):
+                if held:
+                    self.release()
+                return result
+
+            async def begin() -> None:
+                nonlocal held
+                await self.acquire_async()
+                held = True
+
+            def end(exc: Optional[BaseException]) -> None:
+                if held:
+                    self.release()
+
+            return _until_done(func, result, end, begin=None if held else begin)
 
         wrapper.bulkhead = self  # type: ignore[attr-defined]
+        if yields:
+            wrapper._cheema_yields = yields  # type: ignore[attr-defined]
         return wrapper  # type: ignore[return-value]
 
     def __enter__(self) -> "Bulkhead":
