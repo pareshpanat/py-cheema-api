@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import threading
 import time
 
@@ -266,6 +267,210 @@ def test_a_quiet_event_stream_outlives_its_pings(stops):
 
     text = TestClient(app).get("/s").text
     assert text.index("data: first") < text.index("event: ping") < text.index("data: second")
+
+
+def _quiet_app(closed, **kwargs):
+    app = Cheema(**kwargs)
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            try:
+                yield "first"
+                await asyncio.sleep(3600)
+            finally:
+                closed.append(True)
+
+        return EventSourceResponse(gen(), ping_interval=0.05)
+
+    return app
+
+
+def test_a_quiet_event_stream_ends_once_its_client_has_left():
+    # Without the setting: nothing else would ever free the request slot.
+    closed: list = []
+    app = _quiet_app(closed, max_concurrency=2)
+
+    async def main():
+        for _ in range(5):
+            await _call(app, "/s", leave_after=0.01)
+
+    asyncio.run(main())
+    assert closed == [True] * 5
+
+
+def test_a_quiet_event_stream_stays_while_its_client_does():
+    closed: list = []
+    app = _quiet_app(closed)
+
+    async def main():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_call(app, "/s"), 0.4)
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_quiet_event_stream_nobody_can_watch_ends_whole(stops):
+    # The body was never read, so reading on for the disconnect would take it from the content.
+    closed: list = []
+    app = _quiet_app(closed, stop_streams_on_disconnect=stops)
+    headers = [(b"content-length", b"1")]
+    body = asyncio.run(_call(app, "/s", headers=headers, body=b"x"))
+    assert b"data: first" in body and closed == [True]
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_client_gone_before_the_stream_starts_is_not_an_error(stops):
+    closed: list = []
+    app = _quiet_app(closed, stop_streams_on_disconnect=stops)
+    ran: list = []
+
+    @app.get("/b")
+    async def with_background():
+        async def gen():
+            await asyncio.sleep(3600)
+            yield "never"
+
+        return EventSourceResponse(gen(), ping_interval=0.05, background=BackgroundTask(ran.append, True))
+
+    async def main(path):
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        scope = {"type": "http", "method": "GET", "path": path, "query_string": b"", "headers": []}
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    asyncio.run(main("/s"))
+    asyncio.run(main("/b"))
+    assert ran == [True]
+
+
+def test_content_that_watches_for_the_disconnect_still_hears_of_it():
+    # hypercorn tells of a disconnect once, and the framework's watcher is the one that reads it.
+    app = Cheema()
+    heard: list = []
+
+    @app.get("/s")
+    async def stream(request: Request):
+        before = request.scope["cheema.receive"]
+
+        async def gen():
+            told = asyncio.ensure_future(before())
+            while not told.done():  # busy, so only the content itself can end it
+                yield "x"
+                await asyncio.sleep(0.01)
+            heard.append(told.result()["type"])
+
+        return EventSourceResponse(gen(), ping_interval=0.5)
+
+    async def main():
+        left = asyncio.Event()
+        messages = [{"type": "http.disconnect"}, {"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            if len(messages) == 2:
+                return messages.pop()
+            await left.wait()
+            if messages:
+                return messages.pop()
+            await asyncio.Event().wait()  # never says it again
+
+        async def send(message):
+            pass
+
+        asyncio.get_running_loop().call_later(0.05, left.set)
+        scope = {"type": "http", "method": "GET", "path": "/s", "query_string": b"", "headers": []}
+        await asyncio.wait_for(app(scope, receive, send), 3)
+
+    asyncio.run(main())
+    assert heard == ["http.disconnect"]
+
+
+def test_reading_for_the_disconnect_after_a_stream_does_not_wait_for_ever():
+    app = Cheema()
+    heard: list = []
+
+    @app.get("/s")
+    async def stream(request: Request):
+        async def later():
+            heard.append((await request.scope["cheema.receive"]())["type"])
+
+        async def gen():
+            yield "x"
+
+        return EventSourceResponse(gen(), ping_interval=0.5, background=BackgroundTask(later))
+
+    assert "data: x" in TestClient(app).get("/s").text
+    assert heard == ["http.disconnect"]
+
+
+@pytest.fixture
+def server_handler():
+    """A SIGTERM handler such as a server installs, put back afterwards."""
+    got: list = []
+    before = {n: signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)}
+    signal.signal(signal.SIGTERM, lambda number, frame: got.append(number))
+    yield got
+    for number, handler in before.items():
+        signal.signal(number, handler)
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_quiet_event_stream_does_not_hold_up_a_stopping_server(stops, server_handler):
+    closed: list = []
+    app = _quiet_app(closed, stop_streams_on_disconnect=stops)
+
+    async def main():
+        asyncio.get_running_loop().call_later(0.2, signal.raise_signal, signal.SIGTERM)
+        return await _call(app, "/s")  # the client stays
+
+    for run in range(2):  # a server started again in the same process is seen too
+        assert b"data: first" in asyncio.run(main())
+    assert closed == [True, True]
+    assert server_handler == [signal.SIGTERM] * 2  # the server's own handler still runs
+
+
+def test_a_stream_still_sending_events_is_not_cut_when_the_server_stops(server_handler):
+    app = Cheema()
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            for n in range(10):
+                await asyncio.sleep(0.03)
+                yield str(n)
+
+        return EventSourceResponse(gen(), ping_interval=0.2)
+
+    async def main():
+        asyncio.get_running_loop().call_later(0.05, signal.raise_signal, signal.SIGTERM)
+        return await _call(app, "/s")
+
+    assert b"data: 9" in asyncio.run(main())
+
+
+def test_one_reply_can_keep_a_quiet_stream_after_the_client_left():
+    app = Cheema()
+    done: list = []
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            yield "first"
+            await asyncio.sleep(0.2)
+            done.append(True)
+            yield "second"
+
+        reply = EventSourceResponse(gen(), ping_interval=0.05)
+        reply.stop_on_disconnect = False
+        return reply
+
+    assert b"second" in asyncio.run(_call(app, "/s", leave_after=0.01))
+    assert done == [True]
 
 
 def test_a_timeout_raised_by_the_content_is_not_taken_for_a_ping():

@@ -503,12 +503,23 @@ Property:
 - `NegotiatedResponse(accept_header, variants, status=200, headers=None, default_media_type=None, background=None)`
 
 A streaming reply (`StreamingResponse`, `EventSourceResponse`, the row responses below and a handler
-that uses `yield`) runs to its end even after its client has left. An endless one then runs for good
-and holds one of the `max_concurrency` slots. `Cheema(stop_streams_on_disconnect=True)` stops it: the
+that uses `yield`) runs on after its client has left. An endless one then runs for good and holds one
+of the `max_concurrency` slots. An event stream with pings (`ping_interval`) is the exception: once
+its client has gone and no event has come for that long, it is stopped. For a request whose body
+nothing has read, where the client can't be watched, it ends after that quiet time in any case.
+
+A server waits for open requests before it stops. On SIGINT or SIGTERM, an event stream with pings
+that has been quiet for `ping_interval` is ended, client or not, unless the reply sets
+`stop_on_disconnect` to `False`. A stream that keeps sending events is left alone, as is any other
+streaming reply: give the server its own limit, such as `uvicorn --timeout-graceful-shutdown`.
+hypercorn's workers aren't sent the signal, so there its own graceful timeout applies.
+
+`Cheema(stop_streams_on_disconnect=True)` stops any streaming reply as soon as its client leaves: the
 generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the last chunk
 doesn't run for a stopped stream; background tasks and dependency cleanup do. Set
-`response.stop_on_disconnect` to `True` or `False` to choose for one reply. A request body that
-nothing has read is left for the generator, and such a stream isn't stopped.
+`response.stop_on_disconnect` to `True` or `False` to choose for one reply; `False` also keeps a
+quiet event stream running. A request body that nothing has read is left for the generator, and such
+a stream isn't stopped this way.
 
 ### Rows and tables
 
@@ -865,7 +876,7 @@ Add middleware via `app.use(...)` for a `middleware(request, call_next)`, or `ap
 - `GZipMiddleware(minimum_size=500)`
 - `CompressionMiddleware(minimum_size=500, prefer=None, brotli_quality=5, gzip_level=6, deflate_level=6)`
 - `RateLimitMiddleware(max_requests=60, window_seconds=60, key_fn=None, include_headers=True, max_keys=100000)`: keeps at most `max_keys` counters, dropping finished windows first and then the oldest keys.
-- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None, private_headers=None)`: requests with an `Authorization` or `Cookie` header are passed through uncached, as are those with `x-api-key` or a header given to `api_key_auth()` (`private_headers=` names other headers, and `()` caches them). Streams, and responses with `Cache-Control: no-store` or `private` or a `Set-Cookie` header, are not stored. The default key holds the method, path, query, host, `Accept` and `Accept-Encoding`. An app that reads its callers' identity from any other header must not use this cache for those routes.
+- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None, private_headers=None)`: requests with an `Authorization` or `Cookie` header are passed through uncached, as are those with `x-api-key` or a header given to `api_key_auth()` (`private_headers=` names other headers, and `()` caches them). Streams, and responses with `Cache-Control: no-store`, `no-cache` or `private`, `Vary: *` or a `Set-Cookie` header, are not stored. A response with `Vary` is kept once for each value of the request headers it names. The default key holds the method, path, query, host, `Accept` and `Accept-Encoding`. An app that reads its callers' identity from any other header must not use this cache for those routes.
 - `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None, tags=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None, tags=None)`, `invalidate(tag=None, tags=None, prefix=None)` (returns the number removed) and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size`, `max_entries` and `tags`.
 - `TrustedHostMiddleware(allowed_hosts)`
 - `SecurityHeadersMiddleware(hsts_max_age=31536000, hsts_include_subdomains=False, frame_options="DENY", referrer_policy="strict-origin-when-cross-origin", content_type_options="nosniff", cross_origin_opener_policy="same-origin", permissions_policy="camera=(), microphone=(), geolocation=(), payment=()", json_csp="default-src 'none'; frame-ancestors 'none'", no_store_when_authorized=True)`: adds each header the response doesn't set already (`None` leaves one out). HSTS goes on HTTPS requests only, the CSP on JSON responses only, and `Cache-Control: no-store` on replies to requests with an `Authorization` header. `SecurityPolicy(headers=True)` adds it in production mode.

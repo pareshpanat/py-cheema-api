@@ -150,6 +150,34 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v1.5.1
+
+Fixes for two serious bugs in 1.5.0 and an older caching leak. Upgrade if you use
+`EventSourceResponse` or `ResponseCacheMiddleware`.
+
+**Fixed**
+
+- A quiet event stream whose client had left stayed open for good, holding one of the
+  `max_concurrency` slots. With default settings, 200 of them stopped the server from answering.
+  Such a stream is now stopped once no event has come for `ping_interval` (15 seconds by default),
+  as 1.4.0 did, while a quiet stream with its client still there stays open. The exception is a
+  request whose body the app never reads: the client can't be watched, so the stream ends after that
+  quiet time, as in 1.4.0.
+- A quiet event stream with its client still there kept the server from stopping, so a restart or
+  deploy hung until the process was killed. On SIGINT or SIGTERM such a stream now ends once it has
+  been quiet for `ping_interval`, as in 1.4.0, and the client can reconnect. The server's own signal
+  handler still runs.
+- A client that left before a watched stream started no longer logs an error or skips the reply's
+  background task.
+- `ResponseCacheMiddleware` ignored a reply's `Vary`, so a reply that varied on a header, such as
+  one naming the user, could be served to someone else. This is older than 1.5.0. It now keeps a
+  copy per value of the named headers, and no longer stores a reply with `Vary: *` or
+  `Cache-Control: no-cache`.
+
+There are no breaking changes. On 1.5.0 and unable to upgrade yet?
+`Cheema(stop_streams_on_disconnect=True)` covers the first bug for event streams requested without a
+body, and `uvicorn --timeout-graceful-shutdown 5` the second.
+
 ### v1.5.0
 
 Faster requests, classes that can be named before they are defined, an option to stop streams, and bug
@@ -170,8 +198,8 @@ and security fixes. Some behaviour changes, so read "Breaking changes" below bef
 **Fixed**
 
 - A server-sent event stream that stayed quiet for longer than `ping_interval` (15 seconds by
-  default) ended after the ping. It now stays open. A `TimeoutError` raised by the generator is
-  now an error, not a ping.
+  default) ended after the ping. It now stays open while its client does, and ends once the client
+  has left. A `TimeoutError` raised by the generator is now an error, not a ping.
 - A stream whose content never waits no longer holds up other requests once its client has left.
 - A client that left while sending its body froze the whole server, and a cut-off upload reached the
   handler as a shorter file. Both are now a `400`.
@@ -233,8 +261,8 @@ Check these before you upgrade. Where there is a way back to the 1.4.0 behaviour
   `request.stream()`, which used to hang or end early. No switch.
 - **OpenAPI and MCP names.** Classes that share a name get separate schemas, all but one with the
   module added. Regenerate clients built from them. No switch.
-- **Event streams** that stay quiet past `ping_interval` stay open, and a `TimeoutError` raised by
-  the generator is an error, not a ping. No switch.
+- **Event streams** that stay quiet past `ping_interval` stay open while the client is there, and a
+  `TimeoutError` raised by the generator is an error, not a ping. No switch.
 - **Streams behind compression or response cache middleware** are sent as they are made. One that
   fails part way reaches the client as a cut-off `200`, not a `500`. No switch.
 - **Smaller ones:** `206` range replies are not compressed, and the "cannot resolve" warning comes

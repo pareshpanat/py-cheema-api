@@ -604,6 +604,10 @@ class ResponseCacheMiddleware:
         self.cache = cache if cache is not None else MemoryCache(max_entries=max_entries)
 
     def _key(self, scope: dict):
+        # No NUL: it marks the key of a copy kept for a Vary header, which no request may name.
+        return self._request_key(scope).replace("\x00", "%00")
+
+    def _request_key(self, scope: dict):
         if self.key_func is not None:
             try:
                 return str(self.key_func(scope))
@@ -619,6 +623,11 @@ class ResponseCacheMiddleware:
         host = (headers.get("host") or [""])[-1].lower()
         encoding = ",".join(headers.get("accept-encoding") or []).lower()
         return f"{method}:{path}?{query.decode('latin1')}|accept={accept}|host={host}|accept-encoding={encoding}"
+
+    @staticmethod
+    def _variant(key: str, names, headers_map: dict) -> str:
+        """The key of the copy for a request with these values of the headers a reply varies on."""
+        return key + "\x00vary=" + repr([(name, headers_map.get(name)) for name in names])
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -637,6 +646,8 @@ class ResponseCacheMiddleware:
                 return
             cache_key = self._key(scope)
             cached = await self.cache.get(cache_key)
+            if cached is not None and cached[0] == "vary":  # this address has a copy per header value
+                cached = await self.cache.get(self._variant(cache_key, cached[1], headers_map))
             if cached is not None:
                 status, headers, body = cached
                 await send({"type": "http.response.start", "status": status, "headers": list(headers)})
@@ -672,17 +683,29 @@ class ResponseCacheMiddleware:
             headers = list(start_msg.get("headers", []))
             body = b"".join(body_chunks)
             header_map = {k.lower(): v for k, v in headers}
-            cache_control = header_map.get(b"cache-control", b"").decode("latin1").lower()
+            # A header may be repeated, so read every copy of these two.
+            cache_control = b",".join(v for k, v in headers if k.lower() == b"cache-control").decode("latin1").lower()
+            vary = sorted({
+                name.strip().lower()
+                for k, v in headers if k.lower() == b"vary"
+                for name in v.decode("latin1").split(",") if name.strip()
+            })
             set_cookie = b"set-cookie" in header_map
             should_cache = (
                 complete
                 and status in self.cache_statuses
                 and "no-store" not in cache_control
                 and "private" not in cache_control
+                and "no-cache" not in cache_control  # would have to be checked again before reuse
+                and "*" not in vary
                 and not set_cookie
             )
             if should_cache:
-                await self.cache.set(cache_key, (status, headers, body), ttl=self.ttl_seconds)
+                key = cache_key
+                if vary:
+                    await self.cache.set(cache_key, ("vary", vary), ttl=self.ttl_seconds)
+                    key = self._variant(cache_key, vary, headers_map)
+                await self.cache.set(key, (status, headers, body), ttl=self.ttl_seconds)
 
             await send(start_msg)
             await send({"type": "http.response.body", "body": body, "more_body": False})
