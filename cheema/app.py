@@ -3272,8 +3272,13 @@ def _extract_security(specs: list[ParamSpec]):
     schemes: dict[str, dict[str, Any]] = {}
     seen_calls: set[Callable[..., Any]] = set()
 
+    found: dict[Callable[..., Any], dict[str, list[str]]] = {}
+
     def collect_from_call(dep: Callable[..., Any], scope_override: Optional[list[str]] = None):
         if dep in seen_calls:
+            # Used again, with other scopes: the route needs them all.
+            for needed in found.get(dep, {}).values():
+                needed.extend(s for s in scope_override or () if s not in needed)
             return
         seen_calls.add(dep)
         req = getattr(dep, "__cheema_security_requirement__", None)
@@ -3283,6 +3288,7 @@ def _extract_security(specs: list[ParamSpec]):
             for name, scopes in req.items():
                 r[name] = list(scope_override if scope_override is not None else scopes)
             requirements.append(r)
+            found[dep] = r
         if isinstance(sch, tuple) and len(sch) == 2:
             name, scheme = sch
             if isinstance(name, str) and isinstance(scheme, dict):
