@@ -12,9 +12,11 @@ from uuid import UUID
 from .coerce import is_model_type, model_params, strip_type
 from .deps import Param, ParamSpec, callable_plan
 from .models import (
+    _COMPONENT_NAMES,
     FieldInfo,
     Model,
     _model_fields,
+    component_name,
     is_optional,
     model_to_json_schema,
     type_to_schema,
@@ -29,6 +31,14 @@ _WRAPPERS = (Annotated, Union, types.UnionType, list, tuple, set, frozenset, dic
 
 
 def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, Any]:
+    token = _COMPONENT_NAMES.set({})
+    try:
+        return _build_openapi(app, title=title, version=version)
+    finally:
+        _COMPONENT_NAMES.reset(token)
+
+
+def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
     reuse_params = bool(getattr(app, "_openapi_reuse_parameters", False))
     problem_details = bool(getattr(app, "_problem_details", False))
     components = {"schemas": {}, "securitySchemes": {}, "parameters": {}}
@@ -39,14 +49,14 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
 
     def model_ref(m: type[Model]):
         seen.add(m)
-        return {"$ref": f"#/components/schemas/{m.__name__}"}
+        return {"$ref": f"#/components/schemas/{component_name(m)}"}
 
     def model_ref_any(m: type):
         if isinstance(m, type) and issubclass(m, Model):
             seen.add(m)
-            return {"$ref": f"#/components/schemas/{m.__name__}"}
+            return {"$ref": f"#/components/schemas/{component_name(m)}"}
         if is_pydantic_model_class(m):
-            name = m.__name__
+            name = component_name(m)
             if name not in components["schemas"]:
                 components["schemas"][name] = pydantic_model_json_schema(m)
             return {"$ref": f"#/components/schemas/{name}"}
@@ -82,8 +92,8 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
             schema = dict(pydantic_model_json_schema(tp))
             for name, nested in schema.pop("$defs", {}).items():
                 components["schemas"].setdefault(name, nested)
-            components["schemas"][tp.__name__] = schema
-            return {"$ref": f"#/components/schemas/{tp.__name__}"}
+            components["schemas"][component_name(tp)] = schema
+            return {"$ref": f"#/components/schemas/{component_name(tp)}"}
         if isinstance(origin, type):
             return {"type": "object"}  # a generic class, or a container not listed above
         return _schema_for_param(tp, components, seen)
@@ -97,14 +107,14 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
                 continue
             done.add(model)
             if isinstance(model, type) and issubclass(model, Model):
-                components["schemas"][model.__name__] = model_to_json_schema(model)
+                components["schemas"][component_name(model)] = model_to_json_schema(model)
                 for _, tp in _model_fields(model).items():
                     for nested in _find_models(tp):
                         if nested not in done:
                             seen.add(nested)
                             queue.append(nested)
             elif is_pydantic_model_class(model):
-                components["schemas"][model.__name__] = pydantic_model_json_schema(model)
+                components["schemas"][component_name(model)] = pydantic_model_json_schema(model)
 
     paths = {}
     used_operation_ids: set[str] = set()
@@ -375,14 +385,14 @@ def _schema_for_param_impl(tp: Any, components: dict[str, Any], seen: set[type])
     if isinstance(tp, type):
         if issubclass(tp, Model):
             seen.add(tp)
-            return {"$ref": f"#/components/schemas/{tp.__name__}"}
+            return {"$ref": f"#/components/schemas/{component_name(tp)}"}
         if is_pydantic_model_class(tp):
-            name = tp.__name__
+            name = component_name(tp)
             if name not in components["schemas"]:
                 components["schemas"][name] = pydantic_model_json_schema(tp)
             return {"$ref": f"#/components/schemas/{name}"}
         if _is_typed_dict_cls(tp) or _is_dataclass_cls(tp):
-            name = tp.__name__
+            name = component_name(tp)
             if name not in components["schemas"]:
                 components["schemas"][name] = type_to_schema(tp, None)
             return {"$ref": f"#/components/schemas/{name}"}
