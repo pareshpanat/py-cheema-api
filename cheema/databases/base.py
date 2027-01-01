@@ -67,6 +67,8 @@ class BaseDatabase:
     """
 
     kind = "database"
+    _lends = False  # whether _lend() does something: a second connection costs next to nothing
+    _detaches = False  # whether a result can be read while its connection serves others
 
     def __init__(self, *, name: str = "main", slow_query_ms: Optional[float] = None):
         self.name = name
@@ -108,6 +110,9 @@ class BaseDatabase:
     async def _release(self, conn: Any) -> None:
         self.stats.in_use -= 1
         await self._checkin(conn)
+
+    async def _lend(self, link: Any) -> None:
+        """A streamed reply keeps ``link`` for as long as its client takes: put another one in its place."""
 
     async def ping(self) -> bool:
         if not self._connected:

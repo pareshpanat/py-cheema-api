@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+import weakref
 from contextlib import asynccontextmanager, suppress
 from typing import (
     Any,
@@ -134,6 +135,20 @@ def _in_transaction(statement: str) -> Callable[[Link], None]:
     return run
 
 
+class _Reader:
+    """A cursor that a streamed reply still reads, on the connection that everyone else uses too."""
+
+    def __init__(self, cur: sqlite3.Cursor, readers: "weakref.WeakSet[_Reader]"):
+        self.fetchmany = cur.fetchmany
+        self._close = cur.close
+        self._readers = readers
+        readers.add(self)
+
+    def close(self) -> None:
+        self._readers.discard(self)
+        self._close()
+
+
 class SQLiteDatabase(ThreadedDatabase):
     """A pool of ``sqlite3`` connections that needs nothing installed.
 
@@ -163,6 +178,8 @@ class SQLiteDatabase(ThreadedDatabase):
         # Each connection to one of these would be a database of its own, unless it shares a cache.
         self.memory = path in (":memory:", "") or "mode=memory" in path or (path.startswith("file::memory:") and "cache=shared" not in path)
         self.pool_size = 1 if self.memory else int(pool_size)
+        self._detaches = self.memory  # there is no second connection that a streamed reply could have
+        self._lends = not self.memory
         self.acquire_timeout = acquire_timeout
         if pragmas is None:
             pragmas = {"foreign_keys": "on", "busy_timeout": int(timeout * 1000)}
@@ -231,7 +248,8 @@ class SQLiteDatabase(ThreadedDatabase):
 
     async def _checkin(self, conn: SQLiteConnection) -> None:
         link = conn._give_up()
-        if link not in self._all:  # the database was closed meanwhile, and its connections with it
+        if link not in self._all:  # lent, or the database was closed meanwhile
+            await self._clean_up(link, self._close_links([link]))
             return
         if link.cursors and conn._in_loop():  # still read, so its cursor stays open
             link.cursors = []
@@ -240,10 +258,26 @@ class SQLiteDatabase(ThreadedDatabase):
         else:
             self._keep(link)
 
+    async def _lend(self, link: Link) -> None:
+        if not self._lends or link not in self._all:
+            return
+        try:
+            raw = await self._connect(self._new_connection)
+        except Exception:
+            db_logger.warning("no extra connection for a streamed reply on database %s", self.name, exc_info=True)
+            return
+        if link in self._all:
+            self._all[self._all.index(link)] = new = Link(raw)
+            self._keep(new)
+        else:  # the database was closed meanwhile
+            self._threads.submit(raw.close)
+
     async def _clean(self, link: Link) -> None:
         try:
             async with link.lock:
+                cursors, link.cursors = link.cursors, []  # nobody reads them now, so they needn't be spared
                 await self._settle(link)
+                link.cursors = cursors
                 await self._close_left(link)
                 if link.raw.in_transaction:
                     # A transaction left open by the request: never hand it to the next one.
@@ -281,6 +315,15 @@ class SQLiteDatabase(ThreadedDatabase):
 
     def _cut_off(self, link: Link) -> None:
         link.cut = link.depth > 0 and not link.raw.in_transaction
+
+    def _can_interrupt(self, link: Link) -> bool:
+        # interrupt() stops everything on the connection, and until all of it has ended also what starts next.
+        return not self._readers and all(cur is link.target for cur in link.cursors)
+
+    def _detach(self, link: Link, cur: Any) -> Link:
+        reader = Link(_Reader(cur, self._readers))
+        reader.lock = link.lock
+        return reader
 
     def _reader(self, link: Link) -> sqlite3.Cursor:
         return link.raw.cursor()

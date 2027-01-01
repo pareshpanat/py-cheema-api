@@ -3538,8 +3538,10 @@ class Cheema:
         if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
             return None
         wanted = resp.stop_on_disconnect
-        if wanted is None and (holds_slot(resp.content) or holds_slot(req.scope.get("cheema.handler_result"))):
-            wanted = True
+        if wanted is None:
+            rows = getattr(getattr(resp, "_rows", None), "source", None)  # what a CSV or NDJSON reply reads
+            if req.scope.get("cheema.reply_holds_connection") or any(holds_slot(s) for s in (resp.content, rows, req.scope.get("cheema.handler_result"))):
+                wanted = True
         # A quiet event stream sends only pings, so nothing else would ever end it once its client
         # has gone, and it would hold its request slot for good.
         pings = 0.0

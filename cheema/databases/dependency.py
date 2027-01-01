@@ -27,23 +27,42 @@ def _lookup(req: Request, name: str) -> Any:
     return db
 
 
-def _reply_reads(req: Request, conn: Any) -> bool:
-    """Whether the reply reads from ``conn`` itself: an ``iterate()`` that hasn't ended, or a cursor of ``conn.raw``."""
+def _sources(result: Any) -> list[Any]:
+    """What a reply is made of: the rows of a CSV or NDJSON reply, the content of another stream."""
+    return [result, getattr(result, "content", None), getattr(getattr(result, "_rows", None), "source", None)]
+
+
+def _reply_reads(req: Request, db: Any, conn: Any) -> bool:
+    """Whether the reply reads from ``conn`` itself: an ``iterate()`` that hasn't ended, or ``conn.raw``."""
     if not isinstance(conn, PooledConnection) or "cheema.handler_result" not in req.scope or req.scope.get("cheema.handler_error") is not None:
         return False
     if getattr(req.scope.get("app"), "dependency_cleanup", False):  # the app itself finishes dependencies later
         return False
     result = req.scope["cheema.handler_result"]
+    if isinstance(result, Response):
+        streamed = type(result).send is not Response.send
+    else:
+        streamed = inspect.isasyncgen(result) or inspect.isgenerator(result)
     if conn._in_loop():
-        if isinstance(result, Response):
-            return type(result).send is not Response.send
-        return inspect.isasyncgen(result) or inspect.isgenerator(result)
-    return conn._link.raw_read and not isinstance(result, Response) and is_table(result)
+        return streamed
+    if not conn._link.raw_read:
+        return False
+    tables = [s for s in _sources(result) if is_table(s)]
+    if db._detaches:  # it can be read next to what others do
+        db._readers.update(tables)
+        return False
+    # A generator may read a cursor of conn.raw. That can't be seen, so it is assumed where keeping one is free.
+    return bool(tables) or (streamed and db._lends)
 
 
-def _keep_for_reply(req: Request, db: Any, conn: Any) -> None:
+async def _keep_for_reply(req: Request, db: Any, conn: Any) -> None:
     """Give ``conn`` back once the reply has been sent, instead of now."""
+    await db._lend(conn._link)
     conn._kept = True
+    reads = [ref() for ref in conn._reads]
+    if any(is_table(s) or any(s is rows for rows in reads) for s in _sources(req.scope["cheema.handler_result"]) if s is not None):
+        # The reply is these rows and nothing else, so the app may stop it once the client has left.
+        req.scope["cheema.reply_holds_connection"] = True
     released = False
 
     async def release() -> None:
@@ -52,14 +71,19 @@ def _keep_for_reply(req: Request, db: Any, conn: Any) -> None:
             released = True
             await db._release(conn)
 
-    req.scope.setdefault("cheema.deferred_cleanups", []).append(release)
+    async def finish() -> None:
+        await conn._end_loops()
+        await release()
+
+    conn._let_go = release
+    req.scope.setdefault("cheema.deferred_cleanups", []).append(finish)
     task = asyncio.current_task()
     if task is not None:  # a request cancelled before its reply starts never gets to that list
         loop = asyncio.get_running_loop()
 
         def ended(_task: Any) -> None:
             if not released and not loop.is_closed():
-                late = loop.create_task(release())
+                late = loop.create_task(finish())
                 _releases.add(late)
                 late.add_done_callback(_releases.discard)
 
@@ -120,8 +144,8 @@ def use_database(name: str = "main", *, transaction: bool = False):
                     try:
                         yield conn
                     finally:
-                        if _reply_reads(req, conn):
-                            _keep_for_reply(req, db, conn)
+                        if _reply_reads(req, db, conn):
+                            await _keep_for_reply(req, db, conn)
                     return
                 tx = conn.transaction()
                 await tx.__aenter__()
@@ -150,7 +174,7 @@ def use_database(name: str = "main", *, transaction: bool = False):
                         except BaseException as raised:
                             if raised is not error:
                                 raise
-                    if _reply_reads(req, conn):
-                        _keep_for_reply(req, db, conn)
+                    if _reply_reads(req, db, conn):
+                        await _keep_for_reply(req, db, conn)
 
     return Depends(_dep)

@@ -383,7 +383,7 @@ class DBAPIDatabase(ThreadedDatabase):
 
     async def _checkin(self, conn: DBAPIConnection) -> None:
         link = conn._give_up()
-        if link.busy or link.undo or link.broken or link.temp is not None or not self._connected or self._may_be_open(link):
+        if link.lent or link.busy or link.undo or link.broken or link.temp is not None or not self._connected or self._may_be_open(link):
             if link.left is not None and link.broken:
                 self._abort(link)
             await self._clean_up(link, self._clean(link))
@@ -400,7 +400,8 @@ class DBAPIDatabase(ThreadedDatabase):
             async with link.lock:
                 if link.left is not None:
                     await self._settle_call(link)
-                if (link.broken and not self._only_copy) or link.slots is not self._slots or not self._connected:
+                spare = link.lent and self._open_count > self.pool_size
+                if ((link.broken or spare) and not self._only_copy) or link.slots is not self._slots or not self._connected:
                     await self._discard(link)
                     return
                 try:
@@ -415,7 +416,10 @@ class DBAPIDatabase(ThreadedDatabase):
                     db_logger.warning("rollback failed on database %s", self.name, exc_info=True)
             self._keep(link)
         finally:
-            link.slots.release()
+            if link.lent:  # its place was given back when it was lent
+                link.lent = False
+            else:
+                link.slots.release()
 
     def _keep(self, link: Link) -> None:
         link.reset()
@@ -490,6 +494,20 @@ def _mysql_url_options(url: str) -> dict[str, Any]:
     return options
 
 
+class _Fetched:
+    """The rows of a cursor that has them all."""
+
+    def __init__(self, cur: Any):
+        self.description = cur.description
+        self._rows = iter(cur.fetchall())
+
+    def fetchmany(self, size: int) -> list[Any]:
+        return list(itertools.islice(self._rows, size))
+
+    def close(self) -> None:
+        self._rows = iter(())
+
+
 class MySQLDatabase(DBAPIDatabase):
     """MySQL and MariaDB through PyMySQL (``pip install 'py-cheema-api[mysql]'``).
 
@@ -508,6 +526,7 @@ class MySQLDatabase(DBAPIDatabase):
             settings.update(_mysql_url_options(url))
         settings.update(connect_kwargs)
         self.connect_kwargs = settings
+        self._detaches = "cursorclass" not in settings  # PyMySQL's own cursor has read all rows when the query returns
 
     def _connect_raw(self) -> Any:
         pymysql = _need("pymysql", "mysql", "MySQLDatabase")
@@ -525,6 +544,11 @@ class MySQLDatabase(DBAPIDatabase):
         # With autocommit=True (or a server that decides so) no transaction is open yet.
         autocommit = getattr(link.raw, "get_autocommit", None)
         return self.begin_statement if callable(autocommit) and autocommit() else None
+
+    def _detach(self, link: Link, cur: Any) -> Link:
+        rows = _Fetched(cur)
+        cur.close()
+        return Link(rows)
 
     def _abort(self, link: Link) -> None:
         # The thread is waiting for the server. Shut the socket under it, so that it stops now.
@@ -644,6 +668,7 @@ class DuckDBDatabase(DBAPIDatabase):
     """
 
     kind = "duckdb"
+    _lends = True
 
     def __init__(self, path: str = ":memory:", *, read_only: bool = False, config: Optional[Mapping[str, Any]] = None, name: str = "main", pool_size: int = 4, acquire_timeout: float = 10.0, slow_query_ms: Optional[float] = None):
         memory = path == ":memory:"
@@ -681,6 +706,17 @@ class DuckDBDatabase(DBAPIDatabase):
 
     def _reader(self, link: Link) -> Any:
         return _WholeResult(link.raw) if self._on_raw(link) else link.raw.cursor()
+
+    async def _lend(self, link: Link) -> None:
+        if link.lent:
+            return
+        if self._only_copy and not self._idle:  # a file is opened again when a request needs it
+            async with link.lock:
+                raw = await self._call(link, link.raw.cursor)
+            self._open_count += 1
+            self._idle.append(Link(raw))
+        link.lent = True
+        link.slots.release()
 
     def _failed(self, link: Link, exc: BaseException) -> None:
         """An error or an interrupted call leaves the connection as good as it was."""

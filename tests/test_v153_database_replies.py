@@ -1,0 +1,218 @@
+"""Streamed replies that read a database: slow clients, clients that leave, and what others get meanwhile."""
+import asyncio
+
+import pytest
+
+from cheema import (
+    Cheema,
+    CSVResponse,
+    NDJSONResponse,
+    SQLiteDatabase,
+    bulkhead,
+    use_database,
+)
+
+NUMBERS = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT x FROM c"
+ENDLESS = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c"
+
+
+def _sqlite(tmp_path, place):
+    return SQLiteDatabase(":memory:" if place == "memory" else str(tmp_path / "a.db"), pool_size=1, acquire_timeout=0.3)
+
+
+def _duckdb(tmp_path, place):
+    pytest.importorskip("duckdb")
+    from cheema import DuckDBDatabase
+
+    return DuckDBDatabase(":memory:" if place == "memory" else str(tmp_path / "a.duck"), pool_size=1, acquire_timeout=0.3)
+
+
+def _wrapped(conn, sql):
+    async def rows():
+        async for row in conn.iterate(sql):
+            yield row
+
+    return NDJSONResponse(rows())
+
+
+def _raw_in_generator(conn, sql):
+    cur = conn.raw.execute(sql)
+
+    def rows():
+        while batch := cur.fetchmany(500):
+            for row in batch:
+                yield {"x": row[0]}
+
+    return NDJSONResponse(rows())
+
+
+REPLIES = {
+    "the rows": lambda conn, sql: conn.iterate(sql),
+    "ndjson": lambda conn, sql: NDJSONResponse(conn.iterate(sql)),
+    "a generator": _wrapped,
+    "a cursor": lambda conn, sql: CSVResponse(conn.raw.execute(sql)),
+    "a cursor in a generator": _raw_in_generator,
+}
+
+
+class Client:
+    """A client that takes the first part of a reply and then does nothing until it is told to."""
+
+    def __init__(self, app, path="/rows"):
+        self.app, self.path = app, path
+        self.parts, self.started, self.go_on, self.gone = [], asyncio.Event(), asyncio.Event(), asyncio.Event()
+        self.sent_request = False
+
+    async def receive(self):
+        if not self.sent_request:
+            self.sent_request = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await self.gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            self.parts.append(message["body"])
+            self.started.set()
+            await self.go_on.wait()
+
+    async def __call__(self):
+        scope = {"type": "http", "method": "GET", "path": self.path, "query_string": b"", "headers": [], "http_version": "1.1"}
+        await self.app(scope, self.receive, self.send)
+
+
+def _app(db, reply, sql):
+    app = Cheema()
+    app.add_database(db)
+
+    @app.get("/rows")
+    async def rows(conn=use_database()):
+        return reply(conn, sql)
+
+    return app
+
+
+async def _value(db):
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            return await conn.fetch_val("SELECT 7")
+
+
+@pytest.mark.parametrize("reply", REPLIES)
+@pytest.mark.parametrize("place", ["file", "memory"])
+@pytest.mark.parametrize("make", [_sqlite, _duckdb])
+def test_a_slow_reader_keeps_nobody_from_the_database(tmp_path, make, place, reply):
+    db = make(tmp_path, place)
+    sql = NUMBERS if make is _sqlite else "SELECT range + 1 AS x FROM range(20000)"
+
+    async def main():
+        await db.connect()
+        clients = [Client(_app(db, REPLIES[reply], sql)) for _ in range(3)]
+        tasks = [asyncio.create_task(c()) for c in clients]
+        async with asyncio.timeout(10):
+            await asyncio.gather(*(c.started.wait() for c in clients))
+            assert [await _value(db) for _ in range(3)] == [7, 7, 7]
+            for c in clients:
+                c.go_on.set()
+            await asyncio.gather(*tasks)
+        header = reply == "a cursor"
+        assert [b"".join(c.parts).count(b"\n") - header for c in clients] == [20000] * 3
+        assert [await _value(db) for _ in range(3)] == [7, 7, 7]
+        assert db.info()["in_use"] == 0
+        await db.close()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("reply", ["the rows", "ndjson", "a cursor"])
+def test_a_reply_of_rows_ends_when_its_client_leaves(tmp_path, reply):
+    db = _sqlite(tmp_path, "file")
+
+    async def main():
+        await db.connect()
+        client = Client(_app(db, REPLIES[reply], ENDLESS))
+        task = asyncio.create_task(client())
+        async with asyncio.timeout(5):
+            await client.started.wait()
+            client.gone.set()
+            client.go_on.set()
+            await task
+        assert db.info()["in_use"] == 0 and await _value(db) == 7
+        await db.close()
+
+    asyncio.run(main())
+
+
+def test_a_generator_of_the_apps_own_goes_on_when_its_client_leaves(tmp_path):
+    db, ended = _sqlite(tmp_path, "file"), []
+
+    def reply(conn, sql):
+        async def rows():
+            async for row in conn.iterate(sql):
+                yield row
+            ended.append(await conn.fetch_val("SELECT 1"))
+
+        return NDJSONResponse(rows())
+
+    async def main():
+        await db.connect()
+        client = Client(_app(db, reply, NUMBERS))
+        task = asyncio.create_task(client())
+        await client.started.wait()
+        client.gone.set()
+        client.go_on.set()
+        await asyncio.wait_for(task, 5)
+        await db.close()
+
+    asyncio.run(main())
+    assert ended == [1]
+
+
+def test_a_bulkhead_slot_is_free_when_the_client_of_an_ndjson_reply_leaves():
+    limit = bulkhead(1)
+    app = Cheema()
+
+    @app.get("/rows")
+    async def rows():
+        @limit
+        async def numbers():
+            n = 0
+            while True:
+                yield {"n": (n := n + 1)}
+                await asyncio.sleep(0)
+
+        return NDJSONResponse(numbers())
+
+    async def main():
+        client = Client(app)
+        task = asyncio.create_task(client())
+        await client.started.wait()
+        assert limit.active == 1
+        client.gone.set()
+        client.go_on.set()
+        await asyncio.wait_for(task, 5)
+        assert limit.active == 0
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("place", ["file", "memory"])
+def test_a_query_given_up_inside_a_loop_leaves_the_loop_alone(tmp_path, place):
+    db = _sqlite(tmp_path, place)
+    slow = NUMBERS.replace("SELECT x FROM c", "SELECT count(*) FROM c").replace("20000", "1500000")
+
+    async def main():
+        await db.connect()
+        async with db.acquire() as conn:
+            seen = 0
+            async for _row in conn.iterate(NUMBERS, batch_size=5):
+                seen += 1
+                if seen == 3:
+                    with pytest.raises(TimeoutError):
+                        async with asyncio.timeout(0.02):
+                            await conn.fetch_val(slow)
+                    assert await conn.fetch_val("SELECT 1") == 1
+            assert seen == 20000
+        await db.close()
+
+    asyncio.run(main())

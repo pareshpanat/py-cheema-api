@@ -113,7 +113,7 @@ def _close_unused(call: concurrent.futures.Future[Any]) -> None:
 class Link:
     """A driver connection with what the pool knows about it. One handle holds it at a time."""
 
-    __slots__ = ("raw", "lock", "turn", "target", "depth", "raw_read", "left", "undo", "stop", "cut", "cursors", "broken", "dirty", "slots", "temp", "switched")
+    __slots__ = ("raw", "lock", "turn", "target", "depth", "raw_read", "left", "undo", "stop", "cut", "cursors", "broken", "dirty", "slots", "temp", "switched", "lent")
 
     def __init__(self, raw: Any):
         self.raw = raw
@@ -127,6 +127,7 @@ class Link:
         self.slots: Any = None
         self.temp: Any = None
         self.switched = False  # transaction() turned the driver's own autocommit off
+        self.lent = False  # a streamed reply has it, and another one took its place in the pool
         self.reset()
 
     def reset(self) -> None:
@@ -149,13 +150,14 @@ class PooledConnection:
     the one that now serves another request.
     """
 
-    __slots__ = ("_link", "_db", "_returned", "_blocks", "_reads", "_loan", "_loans", "_loan_lock", "_kept")
+    __slots__ = ("_link", "_db", "_returned", "_blocks", "_reads", "_loan", "_loans", "_loan_lock", "_kept", "_let_go")
 
     def __init__(self, link: Any, db: Any):
         self._link = link
         self._db = db
         self._returned = False
         self._kept = False  # the one who keeps it gives it back, not acquire()
+        self._let_go: Optional[Callable[[], Coroutine[Any, Any, None]]] = None  # gives a kept one back early
         self._blocks = 0
         self._reads: list[Any] = []
         self._loan: Any = None
@@ -177,6 +179,15 @@ class PooledConnection:
     def _in_loop(self) -> bool:
         """Whether someone still has an ``iterate()`` that hasn't ended."""
         return any(getattr(ref(), "ag_frame", None) is not None for ref in self._reads)
+
+    async def _end_loops(self) -> None:
+        """End the loops of a reply that was cut off, before the connection they read goes back."""
+        for ref in self._reads:
+            rows = ref()
+            if rows is not None:
+                with contextlib.suppress(Exception):  # it may be ending already
+                    await rows.aclose()
+            rows = None
 
     @contextlib.asynccontextmanager
     async def _on_loan(self) -> AsyncIterator[None]:
@@ -251,7 +262,16 @@ class ThreadedConnection(PooledConnection):
         return self._remember(self._rows(sql, params, batch_size))
 
     async def _rows(self, sql: str, params: Any, batch_size: int) -> AsyncIterator[dict[str, Any]]:
+        # For a streamed reply, whose client may read slowly or not at all: it mustn't empty the pool.
+        for_reply = self._returned or self._let_go is not None
+        if for_reply and self._db._detaches:
+            async with contextlib.aclosing(self._detached_rows(sql, params, batch_size)) as rows:
+                async for row in rows:
+                    yield row
+            return
         async with self._on_loan() if self._returned else contextlib.nullcontext():
+            if for_reply:
+                await self._db._lend(self._link)
             db, link, turn = self._db, self._link, self._link.turn
             spent = 0.0  # without the time the reader takes between rows
             error: Optional[BaseException] = None
@@ -301,6 +321,35 @@ class ThreadedConnection(PooledConnection):
                     link.cursors.remove(cur)
                     link.dirty = link.dirty or not finished
                 db._record(sql, time.perf_counter() - spent, error)
+
+    async def _detached_rows(self, sql: str, params: Any, batch_size: int) -> AsyncIterator[dict[str, Any]]:
+        """Run the query, give the connection back, and read the result without it."""
+        db = self._db
+
+        def start(link: Link) -> Link:
+            cur = db._reader(link)
+            try:
+                db._read_query(link, cur, sql, params)
+                reader = db._detach(link, cur)
+            except BaseException:
+                cur.close()
+                raise
+            db._after(link)
+            return reader
+
+        reader = await self._run(sql, start)
+        try:
+            if self._let_go is not None:
+                await self._let_go()
+            while True:
+                async with reader.lock:
+                    batch = await db._call(reader, functools.partial(db._next_rows, reader, reader.raw, batch_size))
+                if not batch:
+                    break
+                for row in batch:
+                    yield row
+        finally:
+            await db._close_links([reader])
 
     # -- transactions -----------------------------------------------------------------------
     @contextlib.asynccontextmanager
@@ -375,6 +424,7 @@ class ThreadedDatabase(BaseDatabase):
     def _start_threads(self, size: int) -> None:
         self._threads = WorkerThreads(size, self.name)
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._readers: weakref.WeakSet[Any] = weakref.WeakSet()  # what replies read while the connection is back in the pool
 
     # -- what each backend fills in ---------------------------------------------------------
     def _transaction_steps(self, link: Link, depth: int) -> tuple[Optional[Step], list[Step], Optional[Step]]:
@@ -387,6 +437,9 @@ class ThreadedDatabase(BaseDatabase):
     def _undo_failed(self, link: Link) -> None:
         link.broken = True
 
+    def _after(self, link: Link) -> None:
+        """Runs in the worker thread after a call."""
+
     def _reader(self, link: Link) -> Any:
         raise NotImplementedError
 
@@ -394,6 +447,10 @@ class ThreadedDatabase(BaseDatabase):
         raise NotImplementedError
 
     def _next_rows(self, link: Link, cur: Any, batch_size: int) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _detach(self, link: Link, cur: Any) -> Link:
+        """What goes on reading ``cur`` when ``link`` is back in the pool."""
         raise NotImplementedError
 
     async def _close_left(self, link: Link) -> None:
@@ -434,7 +491,7 @@ class ThreadedDatabase(BaseDatabase):
             result = await asyncio.wrap_future(call)
         except asyncio.CancelledError:
             link.stop = True
-            if not call.cancel() and callable(getattr(link.raw, "interrupt", None)):
+            if not call.cancel() and self._can_interrupt(link):
                 await self._interrupt(link, call, _GRACE)
             if call.done():
                 link.left = None
@@ -448,6 +505,10 @@ class ThreadedDatabase(BaseDatabase):
 
     def _cut_off(self, link: Link) -> None:
         """A cancelled call has ended."""
+
+    def _can_interrupt(self, link: Link) -> bool:
+        """Whether the driver can stop a call that is running, and only that."""
+        return callable(getattr(link.raw, "interrupt", None))
 
     async def _interrupt(self, link: Link, call: concurrent.futures.Future[Any], limit: Optional[float] = None) -> None:
         deadline = None if limit is None else time.monotonic() + limit
@@ -475,7 +536,7 @@ class ThreadedDatabase(BaseDatabase):
         call = link.left
         if call is None:
             return
-        if callable(getattr(link.raw, "interrupt", None)):
+        if self._can_interrupt(link):
             await self._interrupt(link, call)
         elif not call.done():
             await _wait_for(call)
