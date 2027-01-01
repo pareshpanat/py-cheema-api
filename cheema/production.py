@@ -17,12 +17,23 @@ changes unless you opt in with ``SecurityPolicy``:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
 import sys
-from dataclasses import dataclass, field
-from typing import Any, Iterable, Iterator, Optional, Union
+from dataclasses import dataclass, field, is_dataclass
+from dataclasses import fields as dataclass_fields
+from typing import (
+    Annotated,
+    Any,
+    Iterable,
+    Iterator,
+    Optional,
+    Union,
+    get_args,
+    get_origin,
+)
 
 from .logs import events_logger, log_event
 
@@ -235,6 +246,93 @@ def _route_is_covered(app: Any, route: Any, policy: SecurityPolicy) -> bool:
     return any(_is_auth_call(c) for c in _route_calls(route))
 
 
+def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
+    """The types a JSON body of this route is checked against, by the handler and by its dependencies."""
+    from .coerce import is_body_type, is_model_type, strip_type
+    from .deps import callable_plan
+
+    names = route.request_body_param_names or {route.request_body_param_name}
+    pending: list[Any] = []
+    for spec in route.param_specs or ():
+        if spec.kind == "dep":
+            pending.append(spec.dep.call)
+        elif spec.name in names:
+            yield spec.annotation
+    seen: set[int] = set()
+    while pending:
+        call = pending.pop()
+        for _ in range(2):  # a request looks an override up twice, so a chain of two is followed
+            call = app.dependency_overrides.get(call, call)
+        if id(call) in seen:
+            continue
+        seen.add(id(call))
+        for spec in callable_plan(call):
+            if spec.kind == "dep":
+                pending.append(spec.dep.call)
+                continue
+            model_body = (
+                spec.kind == "auto" and spec.default is inspect.Parameter.empty and route.method in ("POST", "PUT", "PATCH", "DELETE")
+                and spec.name not in route.path_param_names and is_body_type(spec.annotation)
+            )
+            marked_body = app.validate_dependency_bodies and spec.kind == "param" and spec.param.source == "body"
+            if model_body or marked_body:
+                base = strip_type(spec.annotation)
+                yield base if isinstance(base, type) and is_model_type(base) else spec.annotation
+
+
+def _ignored_markers(tp: Any, seen: set[type], owner: str = "") -> Iterator[str]:
+    """``Model.field`` for each model field written with ``Body()``, ``Query()`` or the like.
+
+    A model field reads ``field()``, so the marker's limits, alias and "required" are not applied.
+    """
+    from .annotations import class_annotations, inherited_annotations
+    from .deps import Param
+    from .models import Model, _is_typed_dict_class, _model_fields
+
+    if get_origin(tp) is Annotated:
+        if owner and any(isinstance(m, Param) for m in tp.__metadata__):
+            yield owner
+        yield from _ignored_markers(tp.__origin__, seen, owner)
+        return
+    for arg in get_args(tp):
+        yield from _ignored_markers(arg, seen, owner)
+    if not isinstance(tp, type) or tp in seen:
+        return
+    seen.add(tp)
+    defaults: dict[str, Any] = {}
+    if issubclass(tp, Model):
+        hints = _model_fields(tp)
+        defaults = {name: getattr(tp, name, None) for name in hints}
+    elif _is_typed_dict_class(tp):
+        hints = class_annotations(tp)
+    elif is_dataclass(tp):
+        hints = inherited_annotations(tp)
+        defaults = {f.name: f.default for f in dataclass_fields(tp)}
+    else:
+        return
+    for name, hint in hints.items():
+        here = f"{tp.__name__}.{name}"
+        if isinstance(defaults.get(name), Param):
+            yield here
+        yield from _ignored_markers(hint, seen, here)
+
+
+def _route_ignored_markers(app: Any, route: Any) -> list[str]:
+    from .coerce import is_model_type, strip_type
+    from .openapi import _documented_param_specs
+
+    try:
+        types_ = list(_json_body_types(app, route))
+        for spec in _documented_param_specs(route):
+            if spec.kind == "param" and spec.param is not None and spec.param.source in ("query", "header", "cookie", "form"):
+                if is_model_type(strip_type(spec.annotation)):
+                    types_.append(strip_type(spec.annotation))
+        seen: set[type] = set()
+        return list(dict.fromkeys(found for tp in types_ for found in _ignored_markers(tp, seen)))
+    except Exception:  # a type the walk can't follow: this is only a notice
+        return []
+
+
 def _middlewares(app: Any) -> list[Any]:
     stack = app.middleware
     return [*getattr(stack, "_asgi_mws", []), *getattr(stack, "_http_mws", [])]
@@ -384,6 +482,18 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
             "warning",
             "requests for any Host header are served",
             f"set {HOSTS_ENV_VAR}=api.example.com or SecurityPolicy(allowed_hosts=[...])",
+        )
+    ignored = []
+    for r in app._routes:
+        if not r.internal and r.method != "WS" and (fields := _route_ignored_markers(app, r)):
+            ignored.append(f"{r.method} {r.path}  ({', '.join(fields[:10])})")
+    if ignored:
+        add(
+            "field_marker_ignored",
+            "warning",
+            f"{len(ignored)} route(s) read models with Body(), Query() or the like on a field, where its limits aren't applied",
+            "write the limit on the model field with field(), such as field(ge=1)",
+            ignored,
         )
     if not _has_middleware(app, RateLimitMiddleware):
         add(
