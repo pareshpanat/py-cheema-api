@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .base import BaseDatabase
+from .base import BaseDatabase, db_logger
 from .extras import _maybe_await, _need
 
 
@@ -82,11 +82,26 @@ class CosmosDatabase(BaseDatabase):
         self.client_kwargs = client_kwargs
         self.client: Any = None
         self.database: Any = None
+        self._set_up = False
 
     async def _open(self) -> None:
         cosmos_aio = _need("azure.cosmos.aio", "cosmos", "CosmosDatabase")
         self.client = cosmos_aio.CosmosClient(self.url, credential=self.credential, **self.client_kwargs)
         self.database = self.client.get_database_client(self.database_name)
+        self._set_up = False
+
+    async def _ready(self) -> None:
+        """The SDK's own start, which session consistency needs. Done on first use, as it asks the server."""
+        start = getattr(self.client, "__aenter__", None)
+        if self._set_up or start is None:
+            return
+        try:
+            await start()
+        except Exception:
+            # As without it, the request's own call says what is wrong. The next one tries again.
+            db_logger.debug("setting up the Cosmos DB client failed on database %s", self.name, exc_info=True)
+        else:
+            self._set_up = True
 
     async def _shutdown(self) -> None:
         client, self.client, self.database = self.client, None, None
@@ -94,12 +109,15 @@ class CosmosDatabase(BaseDatabase):
             await _maybe_await(client.close())
 
     async def _checkout(self) -> Any:
+        if not self._set_up:
+            await self._ready()
         return self.database
 
     async def _checkin(self, conn: Any) -> None:
         return None
 
     async def _ping(self) -> bool:
+        await self._ready()
         await self.database.read()
         return True
 
