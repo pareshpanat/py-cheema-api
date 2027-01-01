@@ -1,0 +1,95 @@
+"""What the fixes of the app, its gates and its replies must leave working."""
+import asyncio
+
+from cheema import Cheema, Depends, HTTPError
+from cheema.testing import TestClient
+
+
+def test_a_cleanup_keeps_its_own_option():
+    closed = []
+
+    class Pool:
+        async def close(self, timeout: float = 5.0):
+            async with asyncio.timeout(timeout):
+                closed.append("pool")
+
+    def close_all(*values):
+        closed.append(len(values))
+
+    def close_with_app(value, app=None):
+        closed.append(type(app).__name__)
+
+    app = Cheema()
+    app.add_state_resource("pool", Pool, cleanup=Pool.close)
+    app.add_state_resource("all", lambda: 1, cleanup=close_all)
+    app.add_state_resource("app", lambda: 1, cleanup=close_with_app)
+    with TestClient(app):
+        pass
+    assert closed == ["Cheema", 1, "pool"]
+
+
+def test_a_gate_with_two_optional_sign_ins_takes_either():
+    from cheema import api_key_auth, basic_auth
+
+    def gate(key=Depends(api_key_auth(auto_error=False)), login=Depends(basic_auth(auto_error=False))):
+        if key != "k1" and (login is None or login.password != "pw"):
+            raise HTTPError(403, "No")
+
+    child = Cheema()
+    child.get("/x")(lambda: "in")
+    app = Cheema()
+    app.mount("/sub", child, auth=gate)
+    client = TestClient(app)
+    assert client.get("/sub/x", headers={"x-api-key": "k1"}).status_code == 200
+    assert client.get("/sub/x", headers={"authorization": "Basic YTpwdw=="}).status_code == 200
+    assert client.get("/sub/x", headers={"x-api-key": "k2"}).status_code == 403
+    assert client.get("/sub/x").status_code == 403
+
+
+def test_a_gate_that_ignores_its_optional_sign_in_still_needs_one():
+    from cheema import basic_auth
+
+    def gate(login=Depends(basic_auth(auto_error=False))):
+        pass
+
+    child = Cheema()
+    child.get("/x")(lambda: "in")
+    app = Cheema()
+    app.mount("/sub", child, auth=gate)
+    client = TestClient(app)
+    assert client.get("/sub/x").status_code == 401
+    assert client.get("/sub/x", headers={"authorization": "Basic YTpwdw=="}).status_code == 200
+
+
+def test_a_copied_reply_is_whole(tmp_path):
+    from cheema import (
+        EventSourceResponse,
+        FileResponse,
+        JSONResponse,
+        RedirectResponse,
+        Response,
+        StreamingResponse,
+    )
+    from cheema.app import _own_response
+    from cheema.response import MutableHeaders
+
+    path = tmp_path / "f.txt"
+    path.write_text("text")
+
+    class Own(JSONResponse):
+        __slots__ = ("note",)
+
+    own = Own({"a": 1})
+    own.note = "kept"
+    assert _own_response(own).note == "kept"
+    for reply in (own, Response(body=b"x"), JSONResponse({}), RedirectResponse("/x"), FileResponse(str(path)), StreamingResponse([b"x"]), EventSourceResponse([])):
+        reply.note = "mine"
+        copied = _own_response(reply)
+        assert type(copied) is type(reply) and copied is not reply
+        assert copied.__dict__ == reply.__dict__
+        copied.headers = [*(copied.headers or []), (b"x-a", b"1")]
+        assert (b"x-a", b"1") not in (reply.headers or [])
+    reply = Response(headers=MutableHeaders([(b"x-a", b"1")]))
+    copied = _own_response(reply)
+    copied.headers["x-a"] = "2"
+    assert reply.headers["x-a"] == "1"
