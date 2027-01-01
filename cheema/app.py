@@ -31,7 +31,7 @@ from typing import (
     get_args,
     get_origin,
 )
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 from .annotations import (
     has_later_names,
@@ -42,7 +42,14 @@ from .annotations import (
     resolved_return,
     signature,
 )
-from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
+from .cache import (
+    CacheBackend,
+    MemoryCache,
+    RouteCache,
+    default_cache,
+    etag_matches,
+    make_etag,
+)
 from .coerce import is_body_type, strip_type
 from .data import (
     CSVResponse,
@@ -455,6 +462,22 @@ def _head_only(response: Response) -> Response:
     if type(response).send is Response.send and response.status not in (204, 304) and not any(k.lower() == b"content-length" for k, _ in headers):
         headers.append((b"content-length", str(len(bytes(response.body))).encode("ascii")))
     return Response(status=response.status, headers=headers, body=b"", background=response.background)
+
+
+def _private_state(scope: Any) -> tuple:
+    """What a handler may change that makes its reply one visitor's own: the session and the tasks to run."""
+    shared = scope.get("cheema.session_state") or {}
+    changed = tuple(bool(scope.get(f"cheema.session_{what}") or shared.get(what)) for what in ("dirty", "clear", "rotate"))
+    noted = (shared.get("changes"), shared.get("csrf_read"))
+    # Something ahead of the handler may have changed the session already, so its content counts too.
+    session = dict(scope.get("cheema.session") or {}) if any(changed) else None
+    tasks = scope.get("cheema.background")
+    return changed, noted, session, len(tasks.tasks) if tasks is not None else 0
+
+
+# What needs no quoting in a route cache key, which is most of it.
+_PLAIN_HOST = re.compile(r"[a-z0-9.:_\[\]-]*")
+_PLAIN_VARY = re.compile(r"[^%&|?]*", re.DOTALL)
 
 
 def _chain_background(first: Any, tasks: Any) -> Any:
@@ -2688,15 +2711,17 @@ class Cheema:
                     # Dependencies (auth checks, parameter validation) have run; only the handler is skipped.
                     cache_hit, cache_state = await self._route_cache_lookup(route.cache, req)
                     if cache_hit is not None:
-                        # Headers and cookies set by dependencies still apply to a cached answer.
+                        # Headers, cookies and background tasks of dependencies still apply to a cached answer.
                         hit_sub = req.scope.get("cheema.response")
                         if hit_sub is not None and hit_sub.headers:
                             cache_hit.headers = [*list(cache_hit.headers or []), *list(hit_sub.headers)]
+                        cache_hit.background = req.scope.get("cheema.background")
                         return cache_hit
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
                 if cache_state is not None:
                     sub_response = req.scope.get("cheema.response")
                     before_handler = list(sub_response.headers or []) if sub_response is not None else []
+                    private_before = _private_state(req.scope)
                 if route.handler is route.async_handler:  # unless the handler was swapped since
                     res = await route.handler(**call_kwargs)
                 else:
@@ -2710,6 +2735,9 @@ class Cheema:
                             if pair in added:
                                 added.remove(pair)
                         req.scope["cheema.handler_headers"] = added
+                    if _private_state(req.scope) != private_before:
+                        # Its session cookie or background tasks belong to this one request.
+                        cache_state = None
                 returned = res
                 # A dependency that is finishing can see what is sent, such as a stream still to be read.
                 req.scope["cheema.handler_result"] = res
@@ -2795,19 +2823,25 @@ class Cheema:
     def _route_cache_base_key(rc: RouteCache, req: Request) -> str:
         if rc.key is not None:
             return "cheema:route:" + str(rc.key(req))
-        from urllib.parse import parse_qsl, urlencode
-
         query = req.scope.get("query_string", b"").decode("latin1")
         if query:
-            query = urlencode(sorted(parse_qsl(query, keep_blank_values=True)))
+            # By name only: the order of a repeated parameter's values can matter to the handler.
+            query = urlencode(sorted(parse_qsl(query, keep_blank_values=True), key=lambda pair: pair[0]))
         full_path = (req.scope.get("root_path", "") or "") + req.path
-        host = (Cheema._request_header(req, b"host") or "").lower()
+        # A "/" in the host would let it pass for the start of another host's path.
+        hosts = [v.decode("latin1").lower() for k, v in req.scope.get("headers") or [] if k.lower() == b"host"]
+        host = ",".join(h if _PLAIN_HOST.fullmatch(h) else quote(h, safe=":[]") for h in hosts)
         return f"cheema:route:{req.method}:{host}{full_path}?{query}"
 
     def _route_cache_vary_key(self, base: str, names: tuple[str, ...], req: Request) -> str:
         if not names:
             return base
-        parts = [f"{n}={self._request_header(req, n.encode('latin1')) or ''}" for n in names]
+        # Every copy of a repeated header, since the handler may read another one than we do.
+        parts = []
+        for name in names:
+            wanted = name.encode("latin1")
+            copies = [v.decode("latin1") for k, v in req.scope.get("headers") or [] if k.lower() == wanted]
+            parts += [f"{name}={v if _PLAIN_VARY.fullmatch(v) else quote(v, safe='')}" for v in copies] or [name]
         return base + "|" + "&".join(parts)
 
     async def _route_cache_lookup(self, rc: RouteCache, req: Request):
@@ -2826,15 +2860,15 @@ class Cheema:
         names = tuple(names) if names else rc.vary
         entry = await backend.get(self._route_cache_vary_key(base, names, req))
         if entry is None:
-            return None, (backend, base)
+            return None, (backend, base, backend._begin_load() if isinstance(backend, MemoryCache) else None)
         status, headers, body, etag = entry
-        if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
+        if etag is not None and 200 <= int(status) < 300 and etag_matches(self._request_header(req, b"if-none-match"), etag):
             kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
             return Response(status=304, headers=kept, body=b""), None
         return Response(status=status, headers=list(headers), body=body), None
 
     async def _route_cache_store(self, rc: RouteCache, req: Request, resp: Response, state):
-        backend, base = state
+        backend, base, load = state
         if type(resp).send is not Response.send or resp.background is not None:
             return resp
         if int(resp.status) not in rc.statuses:
@@ -2862,6 +2896,9 @@ class Cheema:
                     headers.remove(pair)
         except (TypeError, ValueError, UnicodeEncodeError):
             return resp
+        csrf_token = req.scope.get("cheema.csrf_token")
+        if csrf_token and (str(csrf_token).encode("utf-8", "replace") in bytes(resp.body) or any(str(csrf_token).encode("utf-8", "replace") in v for _k, v in all_headers)):
+            return resp  # a form with this visitor's token is no use to the next one
         vary_names = list(rc.vary)
         sent_vary: set[str] = set()
         for k, v in all_headers:
@@ -2896,12 +2933,14 @@ class Cheema:
         if cache_control and not any(k.lower() == b"cache-control" for k, _ in headers):
             headers.append((b"cache-control", cache_control.encode("latin1")))
         names = tuple(vary_names)
-        if names != rc.vary:
-            await backend.set("cheema:vary:" + base, list(names), ttl=rc.ttl)
         tags = rc.tags_for(req)
-        await backend.set(self._route_cache_vary_key(base, names, req), (int(resp.status), headers, body, etag), ttl=rc.ttl, tags=tags or None)
+        entry_key = self._route_cache_vary_key(base, names, req)
+        if load is None or not load.outdated(entry_key, tags):  # else it was cleared while the handler ran
+            if names != rc.vary:
+                await backend.set("cheema:vary:" + base, list(names), ttl=rc.ttl)
+            await backend.set(entry_key, (int(resp.status), headers, body, etag), ttl=rc.ttl, tags=tags or None)
         resp.headers = [*headers, *per_request]
-        if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
+        if etag is not None and 200 <= int(resp.status) < 300 and etag_matches(self._request_header(req, b"if-none-match"), etag):
             kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
             return Response(status=304, headers=[*kept, *per_request], body=b"")
         return resp
