@@ -195,27 +195,47 @@ Documentation: https://pycheemaapi.devconsole.org/
   store keeps its revocations, very deeply nested JSON is a `400` instead of a `500`, and a
   client's name can't reorder the text on the sign-in page. These came from an internal review.
 
-**Upgrading from 1.4.0**
+**Breaking changes, upgrading from 1.4.0**
 
-- Replies of routes with a `response_model` given as a name are now filtered and validated as with
-  the class, so a reply that doesn't fit is a `500`. Keys the model doesn't declare are no longer
-  sent. `Cheema(resolve_later_response_models=False)` leaves replies as they were.
-- A parameter whose class is defined later is now validated and converted like any other. Values
-  that don't fit are a `422`.
-- The "cannot resolve" warning comes when the app is first used, not at the decorator.
-- The caches no longer store replies to requests with `x-api-key` or a header given to
-  `api_key_auth()`. Where such a reply is the same for everyone, use
-  `RouteCache(skip_authorized=False)` or `ResponseCacheMiddleware(private_headers=())`. A route
-  whose `vary=` names the header is still cached per key.
-- `ResponseCacheMiddleware` keeps one entry per host and `Accept-Encoding`. A `cache=` route no
-  longer stores a reply marked private, or with a cookie, through `response: Response`, by the
-  handler or a dependency.
-- `check_sql()` refuses more: quoted names that aren't allowed, dollar quoting, `nextval` and text
-  that SQL dialects read differently. `check_sql(..., strict=False)` checks as 1.4.0 did.
-- A request can't set a `ClassVar` of a `Model`. `model_config = {"class_var_fields": True}` makes
-  it a field again.
-- A route with `max_file_size=` takes uploads of that size. Set `max_body_bytes=` on the route to
-  keep a lower cap.
+Check these before you upgrade. Where there is a way back to the 1.4.0 behaviour, it is named.
+
+- **Reply models named as text.** A `response_model` given as a name, or naming a class defined
+  later, now filters and validates replies. Keys the model doesn't declare are no longer sent, and
+  a reply that doesn't fit is a `422`, as with the class itself. Return annotations under
+  `response_model_from_annotation=True` too. `Cheema(resolve_later_response_models=False)` leaves
+  replies as they were.
+- **Classes defined later.** Parameters, request bodies and `Model` fields that name one are now
+  validated and converted. Values that don't fit are a `422`. No switch.
+- **`ClassVar`.** A request can't set a `ClassVar` of a `Model`, and one without a value is no
+  longer required. `model_config = {"class_var_fields": True}` makes it a field again.
+- **`int | str` parameters** accept text that isn't a number, so the handler can get a `str`.
+  No switch.
+- **API keys and caches.** Requests with `x-api-key`, or a header given to `api_key_auth()`, are no
+  longer cached. `RouteCache(vary=["x-api-key"])` caches one copy per key. Where the reply is the
+  same for everyone, use `ResponseCacheMiddleware(private_headers=())` or
+  `RouteCache(skip_authorized=False)`. The second also caches requests that send `Authorization`
+  or a cookie.
+- **`ResponseCacheMiddleware`** keeps one entry per host and `Accept-Encoding`. No switch;
+  `key_func=` sets a key of your own.
+- **`cache=` routes and `response: Response`.** Headers the handler sets there are now stored and
+  sent on cache hits too, so don't put per-request values there. A `Vary` set that way varies the
+  cache. A reply marked `private` or `no-store`, or setting a cookie, by the handler or a
+  dependency, is not stored. No switch.
+- **`check_sql()`** refuses more, with or without `tables=`: dollar quoting, functions such as
+  `nextval` and `crosstab`, `q'...'` and `U&'...'` text, and tables named in other ways.
+  `check_sql(..., strict=False)` checks as 1.4.0 did.
+- **Upload limits.** A route with `max_file_size=` takes uploads of that size, even over
+  `max_body_bytes`. Set `max_body_bytes=` on the route to keep a lower cap.
+- **Cut-off bodies.** A client that leaves while sending its body raises a `400` error, also from
+  `request.stream()`, which used to hang or end early. No switch.
+- **OpenAPI and MCP names.** Classes that share a name get separate schemas, all but one with the
+  module added. Regenerate clients built from them. No switch.
+- **Event streams** that stay quiet past `ping_interval` stay open, and a `TimeoutError` raised by
+  the generator is an error, not a ping. No switch.
+- **Streams behind compression or response cache middleware** are sent as they are made. One that
+  fails part way reaches the client as a cut-off `200`, not a `500`. No switch.
+- **Smaller ones:** `206` range replies are not compressed, and the "cannot resolve" warning comes
+  when the app is first used, not at the decorator, with new wording. No switch.
 
 ### v1.4.0
 
