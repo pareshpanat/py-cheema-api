@@ -588,9 +588,9 @@ def _check_mode(policy: SecurityPolicy) -> str:
     return policy.startup_check
 
 
-def _events_reach_a_handler() -> bool:
-    """Whether anything is set up to write ``cheema.events`` records (a ``NullHandler`` doesn't)."""
-    current: Optional[logging.Logger] = events_logger
+def _reaches_a_handler(logger: logging.Logger) -> bool:
+    """Whether anything is set up to write the records of ``logger`` (a ``NullHandler`` doesn't)."""
+    current: Optional[logging.Logger] = logger
     while current is not None:
         if any(not isinstance(h, logging.NullHandler) for h in current.handlers):
             return True
@@ -604,7 +604,7 @@ def _print_if_unlogged(findings: list[SecurityFinding]) -> None:
     A logger level above a finding's level, a disabled logger or ``logging.disable()`` still
     silences it.
     """
-    if _events_reach_a_handler():
+    if _reaches_a_handler(events_logger):
         return
     shown = [f for f in findings if events_logger.isEnabledFor(logging.ERROR if f.level == "error" else logging.WARNING)]
     if not shown:

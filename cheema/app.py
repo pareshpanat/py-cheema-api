@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+import traceback
 import types
 import warnings
 from collections import abc, deque
@@ -108,6 +109,7 @@ from .production import (
     SecurityFinding,
     SecurityPolicy,
     _mark_gate,
+    _reaches_a_handler,
     apply_production_defaults,
     is_production,
     security_findings,
@@ -2778,6 +2780,9 @@ class Cheema:
         if error_logger.isEnabledFor(40):
             method = req.scope.get("method") or "WS"
             error_logger.error("Unhandled %s in %s %s", type(exc).__name__, method, one_line(req.path), exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
+        if req.scope.get("cheema.show_error") and not _reaches_a_handler(error_logger):
+            # Nobody would see what is wrong with an ``auth=`` gate or an exception handler.
+            traceback.print_exception(exc)
 
     async def _error_reply(self, req: Request, exc: Exception) -> Response:
         """The reply to an error. One that an exception handler raises itself is answered too."""
@@ -2794,6 +2799,7 @@ class Cheema:
             error = raised
             if isinstance(error, HTTPError):
                 return self._http_error_reply(req, error)
+        req.scope["cheema.show_error"] = True
         self._log_unhandled(req, error)
         return self._error_response(500, "Internal Server Error", req.path)
 
@@ -3624,6 +3630,7 @@ class Cheema:
         except Exception as exc:
             if kind != "http" and not isinstance(exc, HTTPError):
                 raise
+            scope["cheema.show_error"] = True
             error = exc
         if error is None and result is not False and not isinstance(result, Response):
             return True, result

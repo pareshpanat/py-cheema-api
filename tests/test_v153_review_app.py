@@ -93,3 +93,39 @@ def test_a_copied_reply_is_whole(tmp_path):
     copied = _own_response(reply)
     copied.headers["x-a"] = "2"
     assert reply.headers["x-a"] == "1"
+
+
+def test_an_error_in_a_gate_or_an_exception_handler_is_shown_without_logging(capsys, monkeypatch):
+    import logging
+
+    monkeypatch.setattr(logging.getLogger("cheema"), "propagate", False)  # pytest's own handlers listen at the root
+
+    def gate(request):
+        raise RuntimeError("database down")
+
+    app = Cheema()
+    app.mount("/sub", Cheema(), auth=gate)
+
+    @app.get("/bad")
+    def bad():
+        raise ValueError("first")
+
+    @app.exception_handler(ValueError)
+    def broken(request, exc):
+        raise LookupError("handler is broken")
+
+    @app.get("/plain")
+    def plain():
+        raise OSError("plain")
+
+    client = TestClient(app)
+    assert client.get("/sub/x").status_code == 500
+    assert "RuntimeError: database down" in capsys.readouterr().err
+    assert client.get("/bad").status_code == 500
+    assert "LookupError: handler is broken" in capsys.readouterr().err
+    assert client.get("/plain").status_code == 500
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setattr(logging.getLogger("cheema"), "handlers", [logging.StreamHandler()])
+    assert client.get("/bad").status_code == 500
+    assert capsys.readouterr().err.count("LookupError: handler is broken") == 1
