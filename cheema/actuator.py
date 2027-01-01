@@ -50,6 +50,8 @@ _SECRET_VALUE = re.compile(
 # ``://user:password@``, as often as a value has it. A password may hold "@", or a "/" that wasn't
 # escaped; digits up to a "/" are a port, with no password in front of a later "@".
 _URL_PASSWORD = re.compile(r"(://[^\s/?#:@,\[]*:)(?:[^\s/?#]*|(?!\d{1,5}(?:[/?#,]|$))[^\s@]*)@")
+# The part of each word that can hold one. Looking no further keeps long text with many "://" fast.
+_UP_TO_AT = re.compile(r"(?<!\S)\S+@")
 # ``name=value`` after ``?``, ``&`` or ``;`` in a URL, and anywhere in a setting such as ``host=db password=x``.
 _URL_PARAM = re.compile(r"([?&;]([\w.%-]+)=)[^&;#\s]*(?:;[^&;#\s=]*(?=[&;#\s]|$))*")
 _SETTING = re.compile(r"((?:^|[?&;,\s])([A-Za-z_][\w.-]*)\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^;\s]+)")
@@ -98,7 +100,7 @@ def mask_value(key: str, value: str, *, extra: Iterable[str] = ()) -> str:
         return MASK if value else value
     if "://" in value:
         if "@" in value:
-            value = _URL_PASSWORD.sub(rf"\1{MASK}@", value)
+            value = _UP_TO_AT.sub(lambda m: _URL_PASSWORD.sub(rf"\1{MASK}@", m.group()), value)
         if "=" in value:
             value = _mask_pairs(_URL_PARAM, value, extra)
     return value

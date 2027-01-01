@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from cheema import Cheema, Config
@@ -48,3 +50,11 @@ def test_env_endpoint_masks_config_lists(monkeypatch):
     assert data["environment"]["BROKERS"] == f"amqp://u:{MASK}@h1,amqp://u:{MASK}@h2"
     assert data["config"]["replicas"]["value"] == [{"host": "a", "password": MASK}]
     assert data["config"]["ports"]["value"] == [1, 2]
+
+
+def test_long_text_with_many_addresses_is_masked_quickly():
+    text = "://a:b" * 40_000
+    started = time.perf_counter()
+    assert mask_value("note", text + " @") == text + " @"
+    assert mask_value("note", "x://u:p@h " + text) == f"x://u:{MASK}@h " + text
+    assert time.perf_counter() - started < 1
