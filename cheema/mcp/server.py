@@ -727,6 +727,8 @@ class MCPServer:
         return options if isinstance(options, _ExposeOptions) else None
 
     def _build_tools(self) -> dict[str, MCPTool]:
+        from ..openapi import _openapi_path, build_openapi
+
         routes = self._public_routes()
         known = {r.name for r in routes} | {r.operation_id for r in routes}
         for label, names in (("include", self.include), ("exclude", self.exclude)):
@@ -738,6 +740,10 @@ class MCPServer:
             raise ValueError(f"add_mcp(include_paths=...) patterns match no route: {', '.join(unmatched)}")
         excluded = set(self.exclude)
         doc = self.app.openapi()
+        documented: dict[tuple[str, str], Any] = {}
+        for r in self.app._routes:
+            if r.include_in_schema and not r.internal:
+                documented.setdefault((r.method.upper(), _openapi_path(r.path)), r)
         tools: dict[str, MCPTool] = {}
         for route in routes:
             if route.name in excluded or route.operation_id in excluded:
@@ -764,7 +770,11 @@ class MCPServer:
                     continue
             if method == "HEAD" and any(r.method.upper() == "GET" and r.path == route.path for r in routes):
                 continue
-            tool = self._tool_for(route, options or _ExposeOptions(), doc)
+            shown = doc
+            if documented.get((method, _openapi_path(route.path)), route) is not route and self.app.openapi_schema is None:
+                # Of ``/users/{id:int}`` and ``/users/{id}`` the document only has the first.
+                shown = build_openapi(_OnlyRoute(self.app, route))
+            tool = self._tool_for(route, options or _ExposeOptions(), shown)
             if tool.name in tools:
                 raise ValueError(f"two routes give the MCP tool name {tool.name!r}; set name= on @mcp.expose() for one of them")
             tools[tool.name] = tool
@@ -1769,7 +1779,7 @@ class MCPServer:
             text = body.decode("utf-8", errors="replace")
             if is_json and not truncated:
                 try:
-                    data = json.loads(text)
+                    data = json.loads(text, parse_constant=lambda _: None)  # clients can't read NaN
                 except (ValueError, RecursionError):
                     data = None
         else:
@@ -1787,6 +1797,17 @@ class MCPServer:
         if isinstance(data, dict):
             result["structuredContent"] = data
         return result
+
+
+class _OnlyRoute:
+    """An app as ``build_openapi()`` reads it, with a single route."""
+
+    def __init__(self, app: Any, route: Any):
+        self._app = app
+        self._routes = [route]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._app, name)
 
 
 class _EventStream(StreamingResponse):
