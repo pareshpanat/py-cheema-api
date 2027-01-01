@@ -318,15 +318,15 @@ class ThreadedConnection(PooledConnection):
         link, turn = self._link, self._link.turn
         depth = link.depth + 1
         begin, undo, done = self._db._transaction_steps(link, depth)
-        if begin is not None:
-            try:
-                await self._run(*begin)
-            except asyncio.CancelledError as exc:  # it may have begun all the same
-                await self._unwind(link, turn, undo, exc)
-                raise
-        link.depth = depth
+        link.depth = depth  # from here on: a block entered while this one begins is nested in it
         self._blocks += 1
         try:
+            if begin is not None:
+                try:
+                    await self._run(*begin)
+                except asyncio.CancelledError as exc:  # it may have begun all the same
+                    await self._unwind(link, turn, undo, exc)
+                    raise
             try:
                 yield
             except BaseException as exc:
@@ -343,8 +343,8 @@ class ThreadedConnection(PooledConnection):
         finally:
             self._blocks -= 1
             if link.turn == turn:
-                link.depth = depth - 1
-                if depth == 1:
+                link.depth -= 1  # blocks of parallel tasks may end in any order
+                if not link.depth:
                     link.cut = False
 
     async def _unwind(self, link: Link, turn: int, steps: list[Step], exc: BaseException) -> None:
