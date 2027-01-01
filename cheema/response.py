@@ -9,6 +9,7 @@ import re
 import signal
 import threading
 import weakref
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -29,6 +30,9 @@ Encoder = Callable[[Any], Any]
 Background = Callable[[], Any]
 
 _JSON_ENCODERS: dict[type, Encoder] = {}
+# The encoders of the app that answers this request (``app.json_encoder()``, ``strict_json``), or None.
+# The app sets it at the start of every request, so replies a handler builds itself follow them too.
+APP_ENCODERS: ContextVar[Optional[dict[type, Encoder]]] = ContextVar("cheema_app_encoders", default=None)
 
 def register_json_encoder(tp: type, fn: Encoder):
     _JSON_ENCODERS[tp] = fn
