@@ -22,8 +22,11 @@ secrets while you rotate one. The dependency is marked with ``auth_check``, so
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
+import inspect
+import math
 import time
 from collections import OrderedDict
 from typing import Any, Iterable, Optional, Union
@@ -39,30 +42,62 @@ WEBHOOK_SCHEMES = ("hmac-sha256", "stripe", "github", "slack", "standard")
 
 
 class _Seen:
-    """Delivery ids (or signatures) seen in the last ``ttl`` seconds, in memory or in a cache backend."""
+    """Delivery ids and signatures seen in the last ``ttl`` seconds, in memory and in any cache backend."""
 
     def __init__(self, ttl: float, max_items: int, cache: Any):
         self.ttl = ttl
         self.max_items = max_items
         self.cache = cache
         self._items: OrderedDict[str, float] = OrderedDict()
+        add = getattr(cache, "add", None)
+        try:
+            takes_ttl = add is not None and "ttl" in inspect.signature(add).parameters
+        except (TypeError, ValueError):
+            takes_ttl = False
+        self._add = add if takes_ttl else None
 
-    async def check_and_add(self, key: str) -> bool:
-        """``True`` when ``key`` is new (and is now recorded)."""
-        if self.cache is not None:
-            cache_key = "cheema.webhook:" + hashlib.sha256(key.encode()).hexdigest()
-            if await self.cache.get(cache_key) is not None:
-                return False
-            await self.cache.set(cache_key, 1, ttl=self.ttl)
-            return True
+    @staticmethod
+    def _cache_key(key: str) -> str:
+        return "cheema.webhook:" + hashlib.sha256(key.encode()).hexdigest()
+
+    async def check_and_add(self, key: str, ttl: float) -> bool:
+        """``True`` when ``key`` is new (and is now recorded, for ``ttl`` seconds)."""
         now = time.monotonic()
         while self._items and next(iter(self._items.values())) <= now:
             self._items.popitem(last=False)
-        if key in self._items:
+        if self._items.get(key, now) > now:
             return False
-        self._items[key] = now + self.ttl
+        # Recorded here before the cache is asked, so copies that arrive together can't all pass.
+        self._items[key] = now + ttl
+        self._items.move_to_end(key)
         while len(self._items) > self.max_items:
             self._items.popitem(last=False)
+        if self.cache is None:
+            return True
+        cache_key = self._cache_key(key)
+        try:
+            if self._add is not None:
+                return bool(await self._add(cache_key, 1, ttl=ttl))
+            if await self.cache.get(cache_key) is not None:
+                return False
+            await self.cache.set(cache_key, 1, ttl=ttl)
+            return True
+        except BaseException:
+            self._items.pop(key, None)  # not handled, so the sender may try again
+            raise
+
+    async def check_and_add_all(self, keys: list[str], ttl: float) -> bool:
+        """``True`` when every one of ``keys`` is new."""
+        for i, key in enumerate(keys):
+            try:
+                if not await self.check_and_add(key, ttl):
+                    return False
+            except BaseException:
+                for earlier in keys[:i]:
+                    self._items.pop(earlier, None)
+                    with contextlib.suppress(Exception):
+                        await self.cache.delete(self._cache_key(earlier))
+                raise
         return True
 
 
@@ -81,6 +116,8 @@ def _secrets(secret: Union[str, bytes, Iterable[Union[str, bytes]]], scheme: str
                 raw = base64.b64decode(text, validate=True)
             except ValueError:
                 raise ValueError("a Standard Webhooks secret is base64, usually starting with whsec_") from None
+            if not raw:
+                raise ValueError("verify_webhook() needs a non-empty secret")
         out.append(raw)
     return out
 
@@ -118,10 +155,13 @@ def verify_webhook(
 
     Missing headers get a 400, a bad signature or a timestamp more than ``tolerance`` seconds
     away a 401, and a delivery seen in the last ``tolerance`` seconds a 409. Deliveries are told
-    apart by their id header where the scheme has one (``Stripe-Signature``'s timestamp and
-    signature, ``X-GitHub-Delivery``, ``webhook-id``), else by the signature. The record of
-    seen deliveries is kept in memory per process; pass ``replay_cache=app.cache`` (or any cache
-    backend) to share it between workers.
+    apart by what the signature covers: ``webhook-id`` for Standard Webhooks, else the signature.
+    An id that isn't signed (``X-GitHub-Delivery``, ``id_header``) is checked as well, so the same
+    id, or the same signed body under another id, is a repeat. The record of seen deliveries is
+    kept in memory per process; pass ``replay_cache=`` a cache backend that the workers share,
+    such as one on Redis, to share it (``app.cache`` is in memory too unless you gave the app
+    another). If the backend has ``add(key, value, ttl=...)``, storing only a new key and returning
+    whether it did, that is used, so that two workers can't both take one delivery.
 
     For ``"hmac-sha256"``, ``header`` (default ``X-Signature``) holds the hex HMAC-SHA256 of the
     body, optionally as ``sha256=<hex>``; with ``timestamp_header`` (default ``X-Timestamp``,
@@ -138,19 +178,26 @@ def verify_webhook(
         ts_header = (timestamp_header if timestamp_header is not None else "x-timestamp").lower()
         delivery_header = (id_header or "").lower()
 
-    def check_time(req: Request, value: Optional[str]) -> None:
+    def check_time(req: Request, value: str) -> float:
+        """How long the record of a delivery with this timestamp must be kept."""
         try:
-            ts = int(str(value))
-        except (TypeError, ValueError):
+            if len(value) > 20:
+                raise ValueError
+            ts = int(value)
+        except ValueError:
             raise _fail(400, "Invalid webhook timestamp", scheme, "bad_timestamp", req) from None
-        if abs(time.time() - ts) > tolerance:
+        ahead = ts - time.time()
+        if abs(ahead) > tolerance:
             raise _fail(401, "Webhook timestamp is too old or in the future", scheme, "stale", req)
+        # From a clock ahead of ours, it stays valid for longer.
+        return max(seen.ttl, float(math.ceil(ahead + tolerance + 1)) if ahead > 0 else 0.0)
 
     async def webhook(req: Request) -> bytes:
         receive = req.scope.get("cheema.receive")
         body = await req.body(receive) if receive is not None else (req._body or b"")
         h = req.headers
-        delivery: Optional[str] = None
+        delivery: Optional[str] = None  # an id other than the signature
+        keep = seen.ttl
         if scheme == "stripe":
             raw = h.get("stripe-signature")
             if not raw:
@@ -160,30 +207,28 @@ def verify_webhook(
             given = [v for k, v in parts if k.strip() == "v1"]
             if ts is None or not given:
                 raise _fail(400, "Malformed Stripe-Signature header", scheme, "malformed", req)
-            check_time(req, ts)
+            keep = check_time(req, ts)
             expected = [_hex(k, ts.encode() + b"." + body) for k in keys]
-            delivery = f"{ts}:{given[0]}"
         elif scheme == "github":
             raw = h.get("x-hub-signature-256", "")
             if not raw.startswith("sha256="):
                 raise _fail(400, "Missing X-Hub-Signature-256 header", scheme, "missing", req)
             given = [raw[len("sha256="):]]
             expected = [_hex(k, body) for k in keys]
-            delivery = h.get("x-github-delivery") or raw
+            delivery = h.get("x-github-delivery")
         elif scheme == "slack":
             raw = h.get("x-slack-signature", "")
             ts = h.get("x-slack-request-timestamp")
             if not raw.startswith("v0=") or not ts:
                 raise _fail(400, "Missing Slack signature headers", scheme, "missing", req)
-            check_time(req, ts)
+            keep = check_time(req, ts)
             given = [raw[3:]]
             expected = [_hex(k, b"v0:" + ts.encode() + b":" + body) for k in keys]
-            delivery = f"{ts}:{raw}"
         elif scheme == "standard":
             msg_id, ts, raw = h.get("webhook-id"), h.get("webhook-timestamp"), h.get("webhook-signature")
             if not (msg_id and ts and raw):
                 raise _fail(400, "Missing webhook-id, webhook-timestamp or webhook-signature header", scheme, "missing", req)
-            check_time(req, ts)
+            keep = check_time(req, ts)
             given = [item.split(",", 1)[1] for item in raw.split() if item.startswith("v1,")]
             signed = f"{msg_id}.{ts}.".encode() + body
             expected = [base64.b64encode(hmac.new(k, signed, hashlib.sha256).digest()).decode() for k in keys]
@@ -198,13 +243,16 @@ def verify_webhook(
                 ts = h.get(ts_header)
                 if not ts:
                     raise _fail(400, f"Missing {ts_header} header", scheme, "missing", req)
-                check_time(req, ts)
+                keep = check_time(req, ts)
                 signed = ts.encode() + b"." + body
             expected = [_hex(k, signed) for k in keys]
-            delivery = (h.get(delivery_header) if delivery_header else None) or raw
+            delivery = h.get(delivery_header) if delivery_header else None
         if not _any_match([g.strip().lower() if scheme != "standard" else g.strip() for g in given], expected):
             raise _fail(401, "Invalid webhook signature", scheme, "bad_signature", req)
-        if not await seen.check_and_add(f"{scheme}:{delivery}"):
+        # The first expected signature stands for what was signed, however the header spelled it.
+        # ``webhook-id`` is signed itself, and a sender's retry has a new signature but the same id.
+        ids = [delivery] if scheme == "standard" else [delivery, f"signature:{expected[0]}"]
+        if not await seen.check_and_add_all([f"{scheme}:{one}" for one in ids if one], keep):
             raise _fail(409, "Webhook delivery already received", scheme, "replay", req)
         return body
 
