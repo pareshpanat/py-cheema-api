@@ -58,9 +58,11 @@ appear in the OpenAPI document.
 
 ## Who can see what
 
-- `auth` is called with the `Request`, sync or async, exactly like the status route's gate:
-  return `False` (401) or raise `HTTPError` to refuse, return a `Response` (such as a redirect)
-  to send it instead, and anything else lets the request through.
+- `auth` is called with the `Request`, plain or async, exactly like the status route's gate: return
+  `False` (401) or raise `HTTPError` to refuse, return a `Response` (such as a redirect) to send it
+  instead, and anything else, `None` included, lets the request through. It may have `Depends()` or
+  `Security()` parameters or `yield`. A built-in sign-in helper such as `jwt_auth(...)` refuses when
+  it finds nobody. See [Gates](access-control.md#gates-auth).
 - Endpoints not listed in `public` (default `("health", "info")`) need `auth`. Including one
   without `auth` raises `ValueError` at setup, so nothing sensitive is opened by mistake.
 - `loggers`, `env`, `threaddump`, `features`, `auditevents`, `migrations` and `admin` can never be public.
@@ -84,8 +86,10 @@ async def redis_ok():
 app.add_actuator(health_checks={"redis": redis_ok, "queue": lambda: {"ok": True, "depth": 12}})
 ```
 
-A check is `DOWN` when it returns `False`, returns a dict with `"ok": False` or
-`"status": "DOWN"`, raises, or times out. A returned dict is shown as the check's details.
+A check is `DOWN` when it returns `False`, returns a dict with `"ok": False` or `"status": "DOWN"`,
+raises, or times out. A returned dict is shown as the check's details. Checks run side by side, each
+within `health_timeout` seconds (2 by default). A plain function runs in a thread of its own; write
+a check `async def` if it needs the event loop or an object tied to the server's thread.
 
 ### Liveness and readiness
 
@@ -98,8 +102,10 @@ app.set_availability(readiness="REFUSING_TRAFFIC")   # take this instance out of
 app.set_availability(liveness="BROKEN")              # ask the orchestrator to restart it
 ```
 
-Readiness turns to `REFUSING_TRAFFIC` by itself when shutdown begins, so the readiness probe
-fails while in-flight requests drain.
+Readiness turns to `REFUSING_TRAFFIC` by itself when shutdown begins. With `port=` (below) it does
+so as soon as the process gets SIGTERM or SIGINT, so a probe on that port fails while in-flight
+requests drain. On the app's own port, servers such as uvicorn stop taking connections first, so a
+probe there can't connect.
 
 ## Changing log levels
 
@@ -116,13 +122,13 @@ process that handled the request; with several workers, send it to each or set l
 ## Environment
 
 Values whose name contains `secret`, `passw`, `pwd`, `token`, `key`, `credential`, `auth`,
-`private`, `signature`, `cookie`, `session`, `dsn`, `salt`, `passphrase`, `webhook`, `bearer`
-or `apikey` show as `******`. So do names with `pat`, `sk`, `rk`, `jwt`, `pem`, `otp`, `pin`,
-`cred`, `creds`, `hmac`, `cert` or `certificate` as a whole part (`GITHUB_PAT`, `STRIPE_SK`),
-values in a well-known token format (GitHub, GitLab, Stripe, Slack, AWS, Google, npm and
-OpenAI-style keys, JWTs and PEM private keys) whatever their name, and the password inside any
-URL (`postgres://app:******@db/shop`). Add your own words with
-`env_mask=["internal", "account"]`.
+`private`, `signature`, `cookie`, `session`, `dsn`, `salt`, `passphrase`, `webhook`, `bearer` or
+`apikey` show as `******`. So do names with `pat`, `sk`, `rk`, `jwt`, `pem`, `otp`, `pin`, `cred`,
+`creds`, `hmac`, `cert` or `certificate` as a whole part (`GITHUB_PAT`, `STRIPE_SK`), values in a
+well-known token format (GitHub, GitLab, Stripe, Slack, AWS, Google, npm and OpenAI-style keys, JWTs
+and PEM private keys) whatever their name, and every password or secret-named parameter inside a URL
+(`postgres://app:******@db/shop`), also in lists, tables and `name=value` text. Add your own words
+with `env_mask=["internal", "account"]`.
 
 ## A separate admin port
 
@@ -132,11 +138,12 @@ app.add_actuator(include="*", auth=ops_only, port=8081)   # host="127.0.0.1" by 
 
 With `port=`, the endpoints are served only on that port, by a small standard-library HTTP/1.1
 listener that starts and stops with the app, and not on the app's own port. It closes each
-connection after one response, refuses chunked bodies and bodies over 1 MB, and is meant for
-probes, scrapers and admin calls inside your network, not for public traffic. With several
-workers, each tries to bind the port with `SO_REUSEPORT`; where that isn't available, the first
-worker gets it and the others log `actuator port not opened` and carry on. `actuator.port` is
-the bound port (useful with `port=0` in tests).
+connection after one response, refuses chunked bodies and bodies over 1 MB, and is meant for probes,
+scrapers and admin calls inside your network, not for public traffic. With several workers, each
+tries to bind the port with `SO_REUSEPORT`; where that isn't available, the first worker gets it and
+the others log `actuator port not opened` and carry on. `actuator.port` is the bound port (useful
+with `port=0` in tests). `auth` sees your app as `req.app` there too, but there is no session: use a
+token.
 
 ## Admin dashboard
 
@@ -186,13 +193,13 @@ nothing:
 | Measure | Result | CI limit |
 | --- | --- | --- |
 | Threads, tasks or middleware added with the page closed | 0 | 0 |
-| Memory to install it | about 200 KB | 512 KB |
-| Page size | 16 KB | 32 KB |
+| Memory to install it | about 500 KB | 512 KB |
+| Page size | 22 KB | 32 KB |
 | Summary size | about 1.3 KB | 16 KB |
 | CPU per summary (95th percentile) | about 0.3 ms | 5 ms |
 | One viewer at the default 5 s refresh | about 0.005% of one core | 0.1% |
 | Ten viewers at 2 s | about 0.08% of one core | 0.5% |
-| Memory growth after 2,000 refreshes | about 15 KB | 256 KB |
+| Memory growth after 2,000 refreshes | 10 to 35 KB | 256 KB |
 
 Request counts and timings come from `PrometheusMiddleware`; without it, the page shows the rest
 and says how to add them.

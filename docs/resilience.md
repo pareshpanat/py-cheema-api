@@ -58,9 +58,13 @@ left to the response.
   `retry(on=HTTPError, retry_if=lambda e: e.status >= 500)`.
 - `CircuitOpenError` and `BulkheadFullError` are not retried unless you name them in `on`, since
   trying again straight away can't help.
-- `on_retry(attempt, exc, delay)` runs before each wait (sync or async). Each retry also writes a
-  `retry.attempt` event on the `cheema.events` logger at WARNING.
+- `on_retry(attempt, exc, delay)` runs before each wait (sync or async). Use an async one with async
+  functions: for a plain function it runs on an event loop of its own, and not at all if that
+  function was called on the event loop. Each retry also writes a `retry.attempt` event on the
+  `cheema.events` logger at WARNING.
 - `@retry` with no arguments uses the defaults.
+- `@retry` does nothing for a function with `yield` and warns: put it on the function that opens the
+  connection.
 
 ## `timeout`
 
@@ -96,7 +100,9 @@ CircuitBreaker(name=None, *, failure_threshold=5, reset_timeout=30.0, half_open_
 - Only errors matching `on` count as failures. Errors in `exclude` (a `404` you raise on purpose, a
   validation error) and errors outside `on` count as neither success nor failure.
 - Use it as a decorator (`@payments`), with `with payments:` / `async with payments:`, or through
-  `payments.call(fn, *args)` (await it for an async `fn`).
+  `payments.call(fn, *args)` (await it for an async `fn` or one that returns a coroutine).
+- A function with `yield` counts when its stream ends: a failure if it raised, a success otherwise,
+  also when the caller stops early. In a trial call the first item already counts.
 - `state`, `retry_after()`, `reset()` and `info()` (state, failures in a row, counts of successful,
   failed, rejected and ignored calls, the last error's type, and seconds until a trial).
 - State changes write `circuit.open` (WARNING), `circuit.half_open` and `circuit.closed` events, and
@@ -116,6 +122,11 @@ seconds for one, then fails with `BulkheadFullError`. The default of 0 fails str
 keeps one slow dependency from tying up every worker. `Bulkhead(...)` also works with `with` /
 `async with`, `acquire()` / `acquire_async()` and `release()`, and has `active` and `info()`
 (running, peak, accepted and rejected counts). It is per process, like the breaker.
+
+A function with `yield` holds its slot until its stream ends. When a route sends that stream as its
+reply, the stream also stops once its client has left, so an endless one gives its slot back. Set
+`response.stop_on_disconnect = False` on a `StreamingResponse` to let it run on; it then keeps its
+slot until it ends.
 
 `Cheema(max_concurrency=...)` limits requests to the whole app; a bulkhead limits one call or route.
 

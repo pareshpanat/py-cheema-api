@@ -42,12 +42,14 @@ Highest first:
    search-v2 = { enabled = true, rollout = 50 }
    ```
 
+   `APP_FEATURES__NEW_CHECKOUT=off` also changes `new-checkout` in the file.
+
 4. The `default` given to `define()` (off when not given).
 
-A flag that nothing defines is off, and the first check of it is logged as `feature.unknown`, so
-a typo shows up in the logs instead of quietly hiding a feature. A config entry that can't be
-read, such as `rollout = 150` or `enabled = "maybe"`, turns that flag off and is logged once as
-`feature.bad_config`, so one bad value never turns into errors on every request.
+A flag that nothing defines is off, and the first check of it is logged as `feature.unknown`, so a
+typo shows up in the logs instead of quietly hiding a feature. A config entry or `FEATURE_*`
+variable that can't be read, such as `rollout = 150` or `enabled = "maybe"`, turns that flag off and
+is logged once as `feature.bad_config`, so one bad value never turns into errors on every request.
 
 ## Rolling out to a share of users
 

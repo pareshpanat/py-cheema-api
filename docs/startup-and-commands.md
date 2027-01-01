@@ -9,7 +9,8 @@ startup took.
 - `cheema run --no-banner` turns it off, and `CHEEMA_BANNER=0` does the same anywhere.
 - When the app is served another way (`uvicorn main:app`, tests), there is no banner unless
   `CHEEMA_BANNER=1` is set or the app asks for one.
-- JSON logs (`Cheema(log_format="json")`) turn the default banner off, so log lines stay JSON.
+- JSON logs (`Cheema(log_format=...)`, any format) turn the default banner off, so log lines stay
+  JSON. `cheema run --banner` (or `CHEEMA_BANNER=always`) prints it with JSON logs too.
 - With `--workers 4`, each worker prints it.
 
 Choose your own with `Cheema(banner=...)`:
