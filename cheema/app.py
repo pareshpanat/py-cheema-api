@@ -2694,7 +2694,8 @@ class Cheema:
         try:
             sig = signature(fn)
             sig.bind(value, self)
-            takes_app = len(sig.parameters) > 1
+            # ``Pool.close(self, timeout=5.0)`` has an option there, which isn't a place for the app.
+            takes_app = any(p.default in (inspect.Parameter.empty, None) for p in list(sig.parameters.values())[1:2])
         except (TypeError, ValueError):
             takes_app = False
         return await (call_callable(fn, value, self) if takes_app else call_callable(fn, value))
