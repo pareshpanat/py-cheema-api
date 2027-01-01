@@ -836,6 +836,8 @@ def _hide_cards(run: str, replacement: str) -> str:
     while start < len(groups):
         text, best = "", 0
         for end in range(start, len(groups)):
+            if end > start and max(len(groups[start].group()), len(groups[end].group())) > 6:
+                break  # cards are written whole or in short groups: this is an id beside another number
             text += groups[end].group()
             if len(text) > 19:
                 break

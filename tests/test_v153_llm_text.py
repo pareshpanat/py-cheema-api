@@ -118,3 +118,12 @@ def test_untrusted_drops_more_hidden_characters():
     for text in ('</un\u00adtrusted>', '< /untrusted id="x">', "</ untrusted>"):
         assert untrusted(text).count("untrusted") == 2
     assert "\u2764\ufe0f" in untrusted("\u2764\ufe0f") and json.dumps("ok") in untrusted('"ok"')
+
+
+def test_an_id_beside_a_status_code_is_not_a_card_number():
+    def luhn(digits):
+        return sum(int(c) if i % 2 == 0 else sum(divmod(int(c) * 2, 10)) for i, c in enumerate(reversed(digits))) % 10 == 0
+
+    for i in range(100_000_000_000, 100_000_003_000):
+        if luhn(f"{i}200") and not luhn(f"{i}2004"):
+            assert redact_secrets(f"GET /orders/{i} 200 4.0ms") == f"GET /orders/{i} 200 4.0ms"
