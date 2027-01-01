@@ -5,7 +5,13 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import os
+import re
+import threading
 import time
+from collections.abc import Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 from urllib.request import urlopen
@@ -15,6 +21,18 @@ from .errors import HTTPError
 from .request import Request
 
 MAX_AUTH_HEADER_BYTES = 8192
+
+_logger = logging.getLogger("cheema.security")
+# Key set refreshes (for a ``kid`` the cache lacks) run in their own two threads, so a slow
+# identity provider can't use up the threads other requests need. Each request waiting for one
+# holds one of the app's request slots, and anyone can send a made-up ``kid``: so only a few
+# wait, across all key sets, and the rest are refused at once.
+_JWKS_MAX_WAITERS = 8
+_JWKS_MAX_WAIT_SECONDS = 5.0
+_jwks_refresh_lock = threading.Lock()  # never held while downloading
+_jwks_pending: dict[tuple[int, str], Future] = {}
+_jwks_pool: Optional[tuple[int, ThreadPoolExecutor]] = None  # (process id, pool): threads don't survive a fork
+_jwks_waiting = 0
 
 try:
     import jwt as _pyjwt
@@ -216,15 +234,172 @@ def _validate_registered_claims(payload: dict[str, Any], *, issuer: Optional[str
         else:
             raise HTTPError(401, "Invalid JWT audience")
 
+_PEM_PUBLIC = re.compile(r"BEGIN [A-Z0-9 ]*(PUBLIC KEY|CERTIFICATE)")
+_SSH_LINE = re.compile(r"(?:^|\s)(?:ssh-rsa|ssh-ed25519|ecdsa-sha2-[a-z0-9-]+)\s+AAAA")
+_SSH_BLOBS = ("AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh")
+
+def _is_der_public_key(data: bytes) -> bool:
+    if data[:1] != b"0":  # every DER key and certificate is a SEQUENCE
+        return False
+    try:
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+        from cryptography.x509 import load_der_x509_certificate
+    except ImportError:  # pragma: no cover - without cryptography there are no public keys
+        return False
+    for load in (load_der_public_key, load_der_x509_certificate):
+        try:
+            load(data)
+            return True
+        except Exception:
+            continue
+    return False
+
+def _is_public_key(value: Any, depth: int = 0) -> bool:
+    """Whether a configured key is a public one: anyone may have it, so it can't be an HMAC secret.
+
+    A safety net for the usual mistakes, not a proof: it knows PEM, certificates, SSH, a JWK
+    or key set as JSON, DER (raw, base64 or hex) and base64 of any of those. A secret that
+    holds a private key isn't public.
+    """
+    if isinstance(value, bytes):
+        if _is_der_public_key(value) or _is_der_public_key(value.rstrip()):
+            return True
+        value = value.decode("utf-16" if value[:2] in (b"\xff\xfe", b"\xfe\xff") else "latin-1", "replace")
+        value = value.removeprefix("\xef\xbb\xbf")  # a UTF-8 byte order mark, read as latin-1
+    if not isinstance(value, str) or depth > 2:
+        return False
+    text = value.strip().lstrip("\ufeff").strip().strip("\"'").strip()
+    if "PRIVATE KEY" in text:
+        return False
+    if _PEM_PUBLIC.search(text) or _SSH_LINE.search(text) or text.startswith(_SSH_BLOBS):
+        return True
+    if text.startswith(("{", "[")):
+        try:
+            return _json_holds_public_key(json.loads(text), depth)
+        except (ValueError, RecursionError):
+            return False
+    # What is left of a key once its BEGIN/END lines, line breaks or literal "\n" are gone.
+    compact = re.sub(r"-----[^-]*-----|\\[rn]|\s", "", text)
+    if len(compact) < 40 or not re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", compact):
+        return False
+    if re.fullmatch(r"30(?:[0-9a-fA-F]{2})+", compact) and _is_der_public_key(bytes.fromhex(compact)):
+        return True
+    try:
+        raw = base64.b64decode(compact.translate(str.maketrans("-_", "+/")).rstrip("=") + "=" * (-len(compact.rstrip("=")) % 4))
+    except ValueError:
+        return False
+    if _is_der_public_key(raw):
+        return True
+    try:
+        return _is_public_key(raw.decode("utf-8"), depth + 1)
+    except UnicodeDecodeError:
+        return False
+
+def _json_holds_public_key(data: Any, depth: int) -> bool:
+    if isinstance(data, list):
+        return any(_json_holds_public_key(item, depth + 1) for item in data) if depth < 3 else False
+    if isinstance(data, str):
+        return len(data) >= 40 and _is_public_key(data, depth + 1)
+    if not isinstance(data, dict) or depth >= 3:
+        return False
+    if not data.get("d") and (("n" in data and "e" in data) or ("crv" in data and "x" in data)):
+        return True
+    return any(_json_holds_public_key(item, depth + 1) for item in data.values())
+
+_EC_ALGORITHMS = {"secp256r1": "ES256", "secp384r1": "ES384", "secp521r1": "ES512", "secp256k1": "ES256K"}
+# JWK key type -> the PyJWT class that reads it. "oct" is left out on purpose: a key set is
+# public, so a shared secret in one would let anybody sign tokens.
+_JWK_CLASSES = {"RSA": "RSAAlgorithm", "EC": "ECAlgorithm", "OKP": "OKPAlgorithm"}
+
+def _algorithms_for_key(key: Any) -> list[str]:
+    """The signature algorithms a public key can verify, for when none were named."""
+    if _pyjwt is None:
+        return []
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+    except ImportError:  # pragma: no cover - PyJWT without cryptography does HMAC only
+        return []
+    if isinstance(key, rsa.RSAPublicKey):
+        names = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"]
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        names = [_EC_ALGORITHMS.get(key.curve.name, "")]
+    elif isinstance(key, ed25519.Ed25519PublicKey):
+        names = ["EdDSA", "Ed25519"]
+    elif isinstance(key, ed448.Ed448PublicKey):
+        names = ["EdDSA", "Ed448"]
+    else:
+        return []
+    known = _pyjwt.algorithms.get_default_algorithms()
+    return [name for name in names if name in known]
+
+def _algorithms_for_public_key(public_key: Any) -> list[str]:
+    """As :func:`_algorithms_for_key`, for a key given as PEM or SSH text, or a key object."""
+    if not isinstance(public_key, (str, bytes)):
+        return _algorithms_for_key(public_key)
+    try:
+        from cryptography.hazmat.primitives.serialization import (
+            load_pem_public_key,
+            load_ssh_public_key,
+        )
+
+        data = public_key.encode("utf-8") if isinstance(public_key, str) else public_key
+        start = data.find(b"-----BEGIN")  # comment lines may come before it
+        key = load_pem_public_key(data[start:].strip()) if start >= 0 else load_ssh_public_key(data.strip())
+    except Exception:
+        return []
+    return _algorithms_for_key(key)
+
+def _plan_keys(secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], algorithms: Optional[list[str]], label: str) -> tuple[Optional[str], Optional[str], Optional[list[str]]]:
+    """Sort out the configured keys once, as ``(secret, public_key, allowed algorithms)``.
+
+    ``allowed`` is ``None`` for a key set with no algorithms named: whatever the key named by
+    the token's ``kid`` is for. A public or empty key never verifies an HS* token.
+    """
+    named = list(algorithms) if algorithms else None
+    secret = None if secret in ("", b"") else secret
+    public_key = None if public_key in ("", b"") else public_key
+    if jwks_url:
+        return secret, public_key, named
+    if _is_public_key(secret):
+        _logger.warning("%s: secret looks like a public key, so it only verifies signatures made with the private key; pass it as public_key=", label)
+        secret, public_key = None, secret
+    is_public = _is_public_key(public_key) or (public_key is not None and not isinstance(public_key, (str, bytes)))
+    if named:
+        allowed = named
+    elif secret is None and is_public:
+        allowed = _algorithms_for_public_key(public_key)
+        if not allowed:
+            _logger.warning("%s: public_key isn't a PEM or SSH public key, so every token will be refused", label)
+    else:
+        allowed = ["HS256"]
+    if secret is None and is_public:
+        allowed = [name for name in allowed if not str(name).upper().startswith("HS")]
+    return secret, public_key, allowed
+
+class _KeysStale(Exception):
+    """The cached key set lacks the token's ``kid`` and it is time to download it again."""
+
+def _jwks_executor() -> ThreadPoolExecutor:
+    global _jwks_pool
+    if _jwks_pool is None or _jwks_pool[0] != os.getpid():
+        _jwks_pool = (os.getpid(), ThreadPoolExecutor(max_workers=2, thread_name_prefix="cheema-jwks"))
+    return _jwks_pool[1]
+
 @dataclass
 class JWKSCache:
     ttl_seconds: int = 300
     fetcher: Optional[Callable[[str], dict[str, Any]]] = None
     _cache_by_url: dict[str, tuple[float, dict[str, Any]]] = None  # type: ignore[assignment]
+    min_refresh_seconds: float = 30.0
 
     def __post_init__(self):
         if self._cache_by_url is None:
             self._cache_by_url = {}
+
+    def _tried(self) -> dict[str, float]:
+        """time.monotonic() of the last download per URL. Made on first use, for subclasses
+        with their own ``__init__``."""
+        return self.__dict__.setdefault("_refresh_tried", {})
 
     def get(self, url: str) -> dict[str, Any]:
         now = time.time()
@@ -233,7 +408,45 @@ class JWKSCache:
             return cached[1]
         data = self._fetch(url)
         self._cache_by_url[url] = (now, data)
+        self._tried()[url] = time.monotonic()
         return data
+
+    def refresh(self, url: str) -> dict[str, Any]:
+        """The key set again, for a ``kid`` the cached one lacks (the provider rotated its keys).
+
+        This cache downloads at most once per ``min_refresh_seconds``, however many made-up
+        ``kid`` values arrive. A download that fails or holds no usable key keeps the cached keys.
+        """
+        with _jwks_refresh_lock:
+            due = self._refresh_due(url)
+            if due:
+                self._tried()[url] = time.monotonic()
+        if due:
+            try:
+                data = self._fetch(url)
+                if any(isinstance(k, Mapping) and k.get("kty") in _JWK_CLASSES for k in _jwks_entries(data)):
+                    self._cache_by_url[url] = (time.time(), data)
+            except Exception as exc:
+                _logger.warning("could not refresh the JWT key set: %s", type(exc).__name__)
+            finally:
+                self._tried()[url] = time.monotonic()
+        current = self._cache_by_url.get(url)
+        return current[1] if current else {}
+
+    def _refresh_due(self, url: str) -> bool:
+        last = self._tried().get(url)
+        return last is None or time.monotonic() - last >= self.min_refresh_seconds
+
+    def _pending_refresh(self, url: str) -> Optional[Future]:
+        """The refresh of ``url`` under way, started now if one is due."""
+        key = (id(self), url)
+        with _jwks_refresh_lock:
+            future = _jwks_pending.get(key)
+            if future is not None or not self._refresh_due(url):
+                return future
+            future = _jwks_pending[key] = _jwks_executor().submit(self.refresh, url)
+        future.add_done_callback(lambda _: _jwks_pending.pop(key, None))
+        return future
 
     def _fetch(self, url: str) -> dict[str, Any]:
         if self.fetcher is not None:
@@ -243,13 +456,51 @@ class JWKSCache:
         with urlopen(url, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-def _decode_jwt_with_pyjwt(token: str, *, algorithms: list[str], secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], jwks_cache: Optional[JWKSCache], issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True):
+def _jwks_entries(jwks: Any) -> list[Any]:
+    entries = jwks.get("keys") if isinstance(jwks, Mapping) else None
+    if not isinstance(entries, Iterable) or isinstance(entries, (str, bytes, Mapping)):
+        return []
+    return list(entries)
+
+def _jwks_key(jwks: Any, kid: str, alg: Any, algorithms: Optional[list[str]]) -> Optional[tuple[Any, list[str]]]:
+    """The key named ``kid`` and the algorithms allowed with it, or ``None`` if there is none.
+
+    A set may hold several keys under one ``kid`` (one per key type), so a signing key that
+    fits the token's ``alg`` wins. One that doesn't fit is still returned, to be refused.
+    """
+    matches = [k for k in _jwks_entries(jwks) if isinstance(k, Mapping) and k.get("kid") == kid and k.get("kty") in _JWK_CLASSES]
+    if algorithms is None:
+        matches = [k for k in matches if k.get("use") != "enc"]
+    fallback = None
+    for entry in sorted(matches, key=lambda k: k.get("use") == "enc"):
+        try:
+            key = getattr(_pyjwt.algorithms, _JWK_CLASSES[entry["kty"]]).from_jwk(json.dumps(dict(entry)))
+        except Exception:
+            continue
+        allowed = algorithms
+        if allowed is None:
+            allowed = _algorithms_for_key(key)
+            # "Ed25519"/"Ed448" are newer names for what tokens may still call "EdDSA".
+            if entry.get("alg") and entry["alg"] not in ("EdDSA", "Ed25519", "Ed448"):
+                allowed = [name for name in allowed if name == entry["alg"]]
+        if alg in allowed:
+            if algorithms is not None:
+                try:
+                    _pyjwt.algorithms.get_default_algorithms()[alg].prepare_key(key)
+                except Exception:
+                    fallback = fallback or (key, allowed)
+                    continue
+            return key, allowed
+        fallback = fallback or (key, allowed)
+    return fallback
+
+def _decode_jwt_with_pyjwt(token: str, *, algorithms: Optional[list[str]], secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], jwks_cache: Optional[JWKSCache], issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True):
     if _pyjwt is None:
         raise HTTPError(500, "PyJWT is required for RS256/ES256/JWKS verification")
     options: dict[str, Any] = {"verify_signature": True}
     if require_exp:
         options["require"] = ["exp"]
-    kwargs: dict[str, Any] = {"algorithms": algorithms, "options": options, "leeway": leeway}
+    kwargs: dict[str, Any] = {"options": options, "leeway": leeway}
     if issuer is not None:
         kwargs["issuer"] = issuer
     if audience is not None:
@@ -261,27 +512,50 @@ def _decode_jwt_with_pyjwt(token: str, *, algorithms: list[str], secret: Optiona
         if not kid:
             raise HTTPError(401, "Missing kid in JWT header")
         cache = jwks_cache or JWKSCache()
-        jwks = cache.get(jwks_url)
-        key = None
-        for k in jwks.get("keys", []):
-            if k.get("kid") == kid:
-                key = _pyjwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(k))
-                break
-        if key is None:
+        found = _jwks_key(cache.get(jwks_url), kid, header.get("alg"), algorithms)
+        # A new kid usually means the provider rotated its keys. A subclass with its own
+        # get() keeps full say over which keys there are.
+        if found is None and isinstance(cache, JWKSCache) and type(cache).get is JWKSCache.get and "get" not in vars(cache):
+            if (id(cache), jwks_url) in _jwks_pending or cache._refresh_due(jwks_url):
+                raise _KeysStale
+        if found is None:
             raise HTTPError(401, "No matching JWK for kid")
-        return _pyjwt.decode(token, key=key, **kwargs)
+        key, allowed = found
+        return _pyjwt.decode(token, key=key, algorithms=allowed, **kwargs)
 
     key = secret if secret is not None else public_key
+    if isinstance(secret, (str, bytes)) and public_key is not None:
+        # Both given, for tokens of both kinds: the secret checks HS*, the public key the rest.
+        if not str(_pyjwt.get_unverified_header(token).get("alg")).startswith("HS"):
+            key = public_key
     if key is None:
         raise HTTPError(401, "JWT key material missing")
-    return _pyjwt.decode(token, key=key, **kwargs)
+    return _pyjwt.decode(token, key=key, algorithms=algorithms, **kwargs)
 
 async def _verify_off_loop(fetches_keys: bool, token: str, **kwargs: Any):
     # Downloading a key set blocks; run it in a worker thread so one slow identity provider
     # doesn't stall every other request on the event loop.
-    if fetches_keys:
+    global _jwks_waiting
+    if not fetches_keys:
+        return _decode_jwt_with_pyjwt(token, **kwargs)
+    try:
         return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, **kwargs)
-    return _decode_jwt_with_pyjwt(token, **kwargs)
+    except _KeysStale:
+        pass
+    if _jwks_waiting < _JWKS_MAX_WAITERS:
+        _jwks_waiting += 1
+        try:
+            future = kwargs["jwks_cache"]._pending_refresh(kwargs["jwks_url"])
+            if future is not None:
+                # wait() leaves the download running if this request gives up.
+                await asyncio.wait([asyncio.wrap_future(future)], timeout=_JWKS_MAX_WAIT_SECONDS)
+        finally:
+            _jwks_waiting -= 1
+        try:
+            return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, **kwargs)
+        except _KeysStale:
+            pass
+    raise HTTPError(401, "No matching JWK for kid")
 
 def jwt_auth(
     secret: Optional[str] = None,
@@ -297,9 +571,10 @@ def jwt_auth(
     jwks_url: Optional[str] = None,
     jwks_cache: Optional[JWKSCache] = None,
 ):
-    algorithms = list(algorithms or ["HS256"])
-    if "HS256" in algorithms and not secret and not (public_key or jwks_url):
+    algorithms = None if algorithms is None else list(algorithms)  # it may be a generator
+    if "HS256" in (algorithms or ["HS256"]) and not secret and not (public_key or jwks_url):
         raise ValueError("secret is required for HS256")
+    secret, public_key, allowed = _plan_keys(secret, public_key, jwks_url, algorithms, "jwt_auth")
     # One key cache per dependency: a new cache per request would download the key set on
     # every request.
     if jwks_url and jwks_cache is None:
@@ -309,12 +584,12 @@ def jwt_auth(
         if token is None:
             return None
         try:
-            if algorithms == ["HS256"] and secret and not (public_key or jwks_url):
+            if allowed == ["HS256"] and secret and not (public_key or jwks_url):
                 return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway, require_exp=require_exp)
             return await _verify_off_loop(
                 bool(jwks_url),
                 token,
-                algorithms=algorithms,
+                algorithms=allowed,
                 secret=secret,
                 public_key=public_key,
                 jwks_url=jwks_url,
@@ -328,7 +603,7 @@ def jwt_auth(
             raise
         except Exception:
             raise HTTPError(401, "Invalid JWT token")
-    _note_hmac_secret(_dep, secret, algorithms, "jwt_auth")
+    _note_hmac_secret(_dep, secret, allowed, "jwt_auth")
     return _mark_security(
         _dep,
         scheme_name=scheme_name,
@@ -527,17 +802,19 @@ def websocket_jwt_auth(
 ):
     token_dep = websocket_token_auth(query_param=query_param, scheme_name=scheme_name, auto_error=auto_error)
     jwks_cache = JWKSCache() if jwks_url else None
+    algorithms = None if algorithms is None else list(algorithms)
+    secret, public_key, allowed = _plan_keys(secret, public_key, jwks_url, algorithms, "websocket_jwt_auth")
     async def _dep(req: Request):
         token = await token_dep(req)
         if token is None:
             return None
         try:
-            if list(algorithms or ["HS256"]) == ["HS256"] and secret and not (public_key or jwks_url):
+            if allowed == ["HS256"] and secret and not (public_key or jwks_url):
                 return _decode_jwt_hs256(token, secret=secret, issuer=issuer, audience=audience, leeway=leeway, require_exp=require_exp)
             return await _verify_off_loop(
                 bool(jwks_url),
                 token,
-                algorithms=list(algorithms or ["HS256"]),
+                algorithms=allowed,
                 secret=secret,
                 public_key=public_key,
                 jwks_url=jwks_url,
@@ -551,7 +828,7 @@ def websocket_jwt_auth(
             raise
         except Exception:
             raise HTTPError(401, "Invalid JWT token")
-    _note_hmac_secret(_dep, secret, algorithms, "websocket_jwt_auth")
+    _note_hmac_secret(_dep, secret, allowed, "websocket_jwt_auth")
     return _mark_security(
         _dep,
         scheme_name=scheme_name,

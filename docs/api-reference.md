@@ -849,8 +849,26 @@ See [Production mode](production.md).
 
 ### JWKS cache
 
-- `JWKSCache(ttl_seconds=300, fetcher=None)`
-- Method: `get(url)`
+- `JWKSCache(ttl_seconds=300, fetcher=None, min_refresh_seconds=30.0)`
+- Methods: `get(url)`, and `refresh(url)`, which `jwt_auth` calls for a `kid` the cached set lacks
+  (the provider rotated its keys). Each cache downloads at most once every `min_refresh_seconds`.
+  Each `jwt_auth` has its own cache unless you pass the same `jwks_cache=` to several.
+
+### JWT keys and algorithms
+
+`jwt_auth`, `websocket_jwt_auth` and the `oauth2_*` helpers verify these. All but plain HS256 need
+PyJWT (`pip install "py-cheema-api[security]"`).
+
+| You pass | Keys | `algorithms=` left out means |
+|---|---|---|
+| `secret=` | shared secret: HS256, HS384, HS512 | HS256 |
+| `public_key=` (PEM or SSH text) | RSA: RS256/384/512, PS256/384/512. EC: ES256, ES384, ES512, ES256K. Ed25519 and Ed448: EdDSA | the key's algorithms |
+| `jwks_url=` | the same RSA, EC and EdDSA keys, picked by the token's `kid` | the key's `alg`, or else the key's algorithms |
+
+- A key that is recognisably public (PEM, certificate, SSH, JWK, DER) never verifies an HS token, and
+  shared secrets (`oct` keys) in a key set are ignored. Still, pass public keys only as `public_key=`.
+- With `jwks_url=`, a token needs a `kid` header.
+- A token that carries `aud` needs `audience=` (except with `secret=` and plain HS256).
 
 ### Basic, query, cookie and password-form sign-in
 

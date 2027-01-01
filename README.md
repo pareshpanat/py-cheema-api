@@ -150,6 +150,47 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v1.5.2
+
+JWT sign-in fixes. Upgrade if you use `jwt_auth`, `websocket_jwt_auth` or an `oauth2_*` helper
+with `jwks_url=` or `public_key=`.
+
+**Fixed**
+
+- With `jwks_url=`, only RSA keys were read, so every ES256, ES384, ES512, ES256K and EdDSA token
+  got a 401. EC and EdDSA keys now work.
+- With `jwks_url=` or `public_key=` and no `algorithms=`, every token got a 401, including the MCP
+  example in the docs. The algorithms now come from the key (its `alg`, if the key set names one),
+  never an HMAC one.
+- A key the provider had just rotated in was refused for up to 5 minutes. An unknown `kid` now
+  downloads the key set again, at most once every 30 seconds for each key set cache, which is one
+  per `jwt_auth` unless you share it (`JWKSCache(min_refresh_seconds=30)`). These downloads run in
+  their own two threads. At most 8 requests wait for them, for up to 5 seconds, and the rest get a
+  401.
+- With `secret=` and `public_key=` both given and `algorithms=` naming both kinds, RS and ES tokens
+  were checked against the secret. Each is now checked with its own key.
+
+**Security**
+
+- A public key could be used as an HMAC secret, so anyone holding it could sign their own tokens.
+  This happened with `secret=` set to a public key, and with `public_key=` given as bare base64 (no
+  `BEGIN` line), a JSON key or, on older PyJWT, other layouts. HS tokens are now refused when the
+  key is recognisably public: PEM or certificate, SSH, a JWK or key set in JSON, DER, and base64 or
+  hex of these. This is a safety net and can't know every format (a raw Ed25519 key looks like any
+  random secret), so pass public keys as `public_key=` in PEM. A PEM public key passed as `secret=`
+  still verifies RS, PS, ES and EdDSA signatures.
+- An empty `secret=` or `public_key=` accepted tokens signed with an empty key in some setups
+  (`websocket_jwt_auth` on older PyJWT). Empty keys now count as not given.
+
+**Upgrading from 1.5.1**
+
+- Routes that refused every token because of the bugs above now let correctly signed tokens in.
+- If your own token issuer signs HS256 using a public key's text as the secret, those tokens are now
+  refused. Sign with the private key, or use a random secret.
+
+Tokens that carry `aud` are still refused unless you pass `audience=` (except with `secret=` and
+plain HS256).
+
 ### v1.5.1
 
 Fixes for two serious bugs in 1.5.0 and an older caching leak. Upgrade if you use

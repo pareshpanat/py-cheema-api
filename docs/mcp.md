@@ -460,6 +460,9 @@ mcp = app.add_mcp(
 )
 ```
 
+The algorithms come from the provider's keys (RSA, EC or EdDSA); name `algorithms=[...]` to
+narrow them. Give `audience=` to `jwt_auth` too: a token that carries `aud` is refused without it.
+
 - **Discovery:** `/.well-known/oauth-protected-resource/mcp` (and `/.well-known/oauth-protected-resource`
   when that path is free) serves the protected resource metadata (RFC 9728): the resource, its
   authorization servers and `scopes_supported`. MCP clients read it to find where to sign in.

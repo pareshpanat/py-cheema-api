@@ -12,7 +12,9 @@
 ## JWT auth (HS256/JWKS)
 - Use `jwt_auth(...)` for token validation
 - Enforce issuer/audience/expiry; tokens with no `exp` claim get a 401 unless you pass `require_exp=False`
-- Prefer key rotation + `kid` for asymmetric verification paths
+- Prefer key rotation + `kid` for asymmetric verification paths. A new `kid` downloads the key set again (at most once every 30 seconds per cache), so a rotated key works without a restart
+- RSA, EC and EdDSA keys work from `public_key=` or `jwks_url=`; see [JWT keys and algorithms](api-reference.md#jwt-keys-and-algorithms)
+- Pass a public key as `public_key=`, never as a shared `secret=`
 
 ## OAuth2 scopes
 - Use `oauth2_bearer(...)`
