@@ -23,7 +23,7 @@ import threading
 import time
 import traceback
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote
 
 from .deps import Body
 from .errors import HTTPError
@@ -46,6 +46,12 @@ _SECRET_VALUE = re.compile(
     r"|xox[abposr]-[\w-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[\w-]{30,}|npm_[A-Za-z0-9]{30,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
+# ``://user:password@``, as often as a value has it. A password may hold "@", or a "/" that wasn't
+# escaped; digits up to a "/" are a port, with no password in front of a later "@".
+_URL_PASSWORD = re.compile(r"(://[^\s/?#:@,\[]*:)(?:[^\s/?#]*|(?!\d{1,5}(?:[/?#,]|$))[^\s@]*)@")
+# ``name=value`` after ``?``, ``&`` or ``;`` in a URL, and anywhere in a setting such as ``host=db password=x``.
+_URL_PARAM = re.compile(r"([?&;]([\w.%-]+)=)[^&;#\s]*(?:;[^&;#\s=]*(?=[&;#\s]|$))*")
+_SETTING = re.compile(r"((?:^|[?&;,\s])([A-Za-z_][\w.-]*)\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^;\s]+)")
 MASK = "******"
 _NO_STORE = [(b"cache-control", b"no-store")]
 
@@ -72,21 +78,52 @@ def _names(value: Any, *, allowed: Iterable[str], what: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _secret_name(name: str, extra: Iterable[str] = ()) -> bool:
+    lowered = name.lower()
+    return bool(
+        _SECRET_KEY.search(name)
+        or any(word.lower() in lowered for word in extra)
+        or _SECRET_PARTS.intersection(_NAME_SPLIT.split(lowered))
+    )
+
+
+def _mask_pairs(pattern: re.Pattern, value: str, extra: Iterable[str]) -> str:
+    return pattern.sub(lambda m: m.group(1) + MASK if _secret_name(m.group(2), extra) else m.group(0), value)
+
+
 def mask_value(key: str, value: str, *, extra: Iterable[str] = ()) -> str:
-    """Hide a value whose key looks secret, and the password inside a URL with credentials."""
-    lowered = key.lower()
-    if _SECRET_KEY.search(key) or any(word.lower() in lowered for word in extra):
+    """Hide a value whose key looks secret, and the passwords and secret parameters inside URLs."""
+    if _secret_name(key, extra) or _SECRET_VALUE.match(value.strip()):
         return MASK if value else value
-    if _SECRET_PARTS.intersection(_NAME_SPLIT.split(lowered)) or _SECRET_VALUE.match(value.strip()):
-        return MASK if value else value
-    if "://" in value and "@" in value:
-        try:
-            parts = urlsplit(value)
-        except ValueError:
-            return MASK
-        if parts.password:
-            netloc = parts.netloc.replace(":" + parts.password + "@", ":" + MASK + "@", 1)
-            return urlunsplit(parts._replace(netloc=netloc))
+    if "://" in value:
+        if "@" in value:
+            value = _URL_PASSWORD.sub(rf"\1{MASK}@", value)
+        if "=" in value:
+            value = _mask_pairs(_URL_PARAM, value, extra)
+    return value
+
+
+def _mask_setting(key: str, value: Any, extra: Iterable[str]) -> Any:
+    """A setting as ``env`` shows it: also inside lists, tables, JSON text and ``name=value`` text."""
+    if isinstance(value, str):
+        shown = mask_value(key, value, extra=extra)
+        if shown == MASK:
+            return shown
+        if value.lstrip()[:1] in ("{", "["):
+            try:
+                data = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                masked = _mask_setting(key, data, extra)
+                return shown if masked == data else json.dumps(masked, ensure_ascii=False)
+        return _mask_pairs(_SETTING, shown, extra) if "=" in shown else shown
+    if value is not None and _secret_name(key, extra):
+        return MASK
+    if isinstance(value, dict):
+        return {k: _mask_setting(f"{key}.{k}", v, extra) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask_setting(key, v, extra) for v in value]
     return value
 
 
@@ -565,7 +602,7 @@ class Actuator:
         logger.setLevel(upper)
 
     def env_payload(self) -> dict[str, Any]:
-        environ = {k: mask_value(k, v, extra=self.env_mask) for k, v in sorted(os.environ.items())}
+        environ = {k: _mask_setting(k, v, self.env_mask) for k, v in sorted(os.environ.items())}
         config = getattr(self.app, "config", None)
         profiles = list(getattr(config, "profiles", ()) or ()) or [p for p in re.split(r"[,\s]+", os.environ.get("CHEEMA_PROFILE", "")) if p]
         data: dict[str, Any] = {"activeProfiles": profiles, "environment": environ}
@@ -573,18 +610,10 @@ class Actuator:
             sources = getattr(config, "sources", {}) or {}
             data["configFiles"] = list(getattr(config, "files", ()) or ())
             data["config"] = {
-                key: {"value": self._mask_config(key, value), "source": sources.get(key)}
+                key: {"value": _mask_setting(key, value, self.env_mask), "source": sources.get(key)}
                 for key, value in sorted(config.flat().items())
             }
         return data
-
-    def _mask_config(self, key: str, value: Any) -> Any:
-        if isinstance(value, str):
-            return mask_value(key, value, extra=self.env_mask)
-        lowered = key.lower()
-        if value is not None and (_SECRET_KEY.search(key) or any(w.lower() in lowered for w in self.env_mask)):
-            return MASK
-        return value
 
     def mappings_payload(self) -> dict[str, Any]:
         routes = []
