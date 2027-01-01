@@ -159,7 +159,9 @@ Fixes for two serious bugs in 1.5.0. Upgrade if you use `EventSourceResponse`.
 - A quiet event stream whose client had left stayed open for good, holding one of the
   `max_concurrency` slots. With default settings, 200 of them stopped the server from answering.
   Such a stream is now stopped once no event has come for `ping_interval` (15 seconds by default),
-  as 1.4.0 did, while a quiet stream with its client still there stays open.
+  as 1.4.0 did, while a quiet stream with its client still there stays open. The exception is a
+  request whose body the app never reads: the client can't be watched, so the stream ends after that
+  quiet time, as in 1.4.0.
 - A quiet event stream with its client still there kept the server from stopping, so a restart or
   deploy hung until the process was killed. On SIGINT or SIGTERM such a stream now ends once it has
   been quiet for `ping_interval`, as in 1.4.0, and the client can reconnect. The server's own signal

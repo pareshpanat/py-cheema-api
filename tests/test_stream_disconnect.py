@@ -349,6 +349,47 @@ def test_a_client_gone_before_the_stream_starts_is_not_an_error(stops):
     assert ran == [True]
 
 
+def test_content_that_watches_for_the_disconnect_still_hears_of_it():
+    # hypercorn tells of a disconnect once, and the framework's watcher is the one that reads it.
+    app = Cheema()
+    heard: list = []
+
+    @app.get("/s")
+    async def stream(request: Request):
+        before = request.scope["cheema.receive"]
+
+        async def gen():
+            told = asyncio.ensure_future(before())
+            while not told.done():  # busy, so only the content itself can end it
+                yield "x"
+                await asyncio.sleep(0.01)
+            heard.append(told.result()["type"])
+
+        return EventSourceResponse(gen(), ping_interval=0.5)
+
+    async def main():
+        left = asyncio.Event()
+        messages = [{"type": "http.disconnect"}, {"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            if len(messages) == 2:
+                return messages.pop()
+            await left.wait()
+            if messages:
+                return messages.pop()
+            await asyncio.Event().wait()  # never says it again
+
+        async def send(message):
+            pass
+
+        asyncio.get_running_loop().call_later(0.05, left.set)
+        scope = {"type": "http", "method": "GET", "path": "/s", "query_string": b"", "headers": []}
+        await asyncio.wait_for(app(scope, receive, send), 3)
+
+    asyncio.run(main())
+    assert heard == ["http.disconnect"]
+
+
 @pytest.fixture
 def server_handler():
     """A SIGTERM handler such as a server installs, put back afterwards."""

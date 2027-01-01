@@ -2596,6 +2596,11 @@ class Cheema:
 
         async def guarded_receive():
             nonlocal total
+            gone = req.scope.get("cheema.client_gone")
+            if gone is not None:
+                # A stream's watcher is reading now, and some servers tell of a disconnect only once.
+                await gone.wait()
+                return {"type": "http.disconnect"}
             while True:
                 event=await receive()
                 if event.get("type")=="http.request":
@@ -3056,7 +3061,10 @@ class Cheema:
                     await resp.send(send)
                 else:
                     watch, quiet, linger = stop
-                    await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger)
+                    gone = None
+                    if watch is not None:
+                        gone = req.scope["cheema.client_gone"] = asyncio.Event()
+                    await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger, gone=gone)
             except BaseException as exc:
                 failed = exc
                 raise

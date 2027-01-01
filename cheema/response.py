@@ -445,7 +445,10 @@ def _server_stop_event() -> Optional[asyncio.Event]:
         stop = _stop_events[loop] = asyncio.Event()
     return stop
 
-async def stream_until_disconnect(response: StreamingResponse, send, receive, *, quiet: float = 0.0, linger: float = 0.0) -> None:
+async def stream_until_disconnect(
+    response: StreamingResponse, send, receive, *, quiet: float = 0.0, linger: float = 0.0,
+    gone: Optional[asyncio.Event] = None,
+) -> None:
     """Send ``response``, and stop its content if the client leaves first. The background task
     runs either way. Only for a request whose body has been read: this takes what is left.
 
@@ -453,12 +456,15 @@ async def stream_until_disconnect(response: StreamingResponse, send, receive, *,
     no event has come for that many seconds. ``receive=None`` is a client that can't be watched,
     because the body was never read: a quiet stream is then ended, whole, as before 1.5.0. With
     ``linger``, an event stream that has been quiet that long is also ended, whole, once the server
-    is told to stop, so that it doesn't hold the server open."""
+    is told to stop, so that it doesn't hold the server open. ``gone`` is set when the client leaves,
+    for content that watches for that too."""
     clock = asyncio.get_running_loop().time
     response._last_event = clock()
     stop = _server_stop_event() if linger else None
     streaming = asyncio.ensure_future(response._stream(send))
     watching = asyncio.ensure_future(_client_left(receive) if receive is not None else asyncio.sleep(0))
+    if gone is not None:
+        watching.add_done_callback(lambda task: None if task.cancelled() or task.exception() else gone.set())
     stopping = asyncio.ensure_future(stop.wait()) if stop is not None else None
     left = ended = False
     try:
