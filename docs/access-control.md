@@ -41,7 +41,7 @@ async def invoices():
 
 - No user (the `user` dependency returned `None`) answers **401** with `WWW-Authenticate: Bearer`.
 - A user without the roles answers **403** with `{"required": [...], "mode": "all"}`, and is
-  logged as the `auth.forbidden` event.
+  logged as the `auth.forbidden` event. `require_scopes` also lists the `missing` scopes.
 - The dependency returns the user, and `current_principal()` gives it to code further down the
   same request, such as the audit log.
 

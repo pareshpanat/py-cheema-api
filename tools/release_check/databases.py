@@ -83,6 +83,7 @@ def tables(make: Callable[..., Any], *names: str) -> Iterator[None]:
 
 APP = """
     import asyncio, os
+    from typing import Annotated, Any
     from cheema import Cheema, Depends, HTTPError, MySQLDatabase, PostgresDatabase, Query, SQLiteDatabase, StreamingResponse, WebSocket, use_database
 
     KIND = os.environ["KIND"]
@@ -290,18 +291,20 @@ def check_database_that_stops_answering() -> None:
 
 
 def check_streams_and_sockets() -> None:
-    """Streams, background tasks and WebSockets keep their connection, and one request needs only one"""
+    """Streams, background tasks and WebSockets keep their connection, and one alias needs only one in a request"""
     source = APP + """
     from cheema import BackgroundTasks
 
     app = Cheema(request_timeout=3)
     db = app.add_database(database(1))
 
-    async def user(conn=use_database()):
+    Conn = Annotated[Any, use_database()]
+
+    async def user(conn: Conn):
         return await conn.fetch_val("SELECT 7")
 
     @app.get("/stream")
-    async def stream(who=Depends(user), conn=use_database()):
+    async def stream(conn: Conn, who=Depends(user)):
         async def rows():
             async for row in conn.iterate("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 900) SELECT n FROM s"):
                 yield f"{row['n']} "
