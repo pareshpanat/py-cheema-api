@@ -314,6 +314,8 @@ class MCPServer:
         """
 
         def deco(func: Callable[..., Any]):
+            # app.route() below looks for names where it is called from, which is here
+            prepare_annotations(sys._getframe(1 if fn is None else 2).f_locals, calls=[func])
             tool_name = name or func.__name__
             if not _TOOL_NAME.match(tool_name):
                 raise ValueError(f"MCP tool name {tool_name!r} must be 1-128 letters, digits, '_', '-' or '.'")
@@ -346,7 +348,8 @@ class MCPServer:
             if any(r.uri == uri for r in self._custom_resources):
                 raise ValueError(f"two MCP resources use the URI {uri!r}")
             hidden = f"{self._hidden_prefix}resource/{len(self._custom_resources)}"
-            handler = capped_handler(func, max_rows=max_rows, mime_type=mime_type)
+            handler = capped_handler(func, max_rows=max_rows, mime_type=mime_type, encoders=self.app._json_encoders)
+            prepare_annotations(sys._getframe(1).f_locals, calls=[func, handler])
             self.app.route("GET", hidden, name=f"cheema_mcp_resource_{len(self._custom_resources)}", include_in_schema=False, dependencies=[Depends(_only_from_mcp)])(handler)
             self._custom_resources.append(
                 MCPResource(
@@ -745,6 +748,10 @@ class MCPServer:
             if not (explicit or by_tag or by_path):
                 continue
             method = route.method.upper()
+            if not route.include_in_schema and not explicit:
+                if not route.name.startswith("cheema_mcp"):
+                    log_event("mcp.route_skipped", level=30, route=route.name, method=method, reason="include_in_schema=False keeps it out; a tag or pattern doesn't change that")
+                continue
             if method not in _READ_METHODS:
                 if self.allow_writes and options is not None:
                     pass
@@ -886,7 +893,7 @@ class MCPServer:
         input_schema = _json_schema(input_schema, components)
 
         output_schema = None
-        success = [code for code in operation.get("responses", {}) if str(code).startswith("2")]
+        success = [] if route.method.upper() == "HEAD" else [code for code in operation.get("responses", {}) if str(code).startswith("2")]
         if success:
             response = operation["responses"][success[0]]
             schema = response.get("content", {}).get("application/json", {}).get("schema")
@@ -896,6 +903,8 @@ class MCPServer:
             unchecked = route.response_model is not None and route.validate_response_fn is None and not described and not route.openapi_extra
             if schema is not None and not unchecked and _resolve_ref(schema, components).get("type") == "object":
                 output_schema = _allow_null_properties(_json_schema(schema, components))
+                if route.reply_trim is not None:
+                    _drop_trimmed(output_schema, *route.reply_trim)
         route_scopes: list[str] = []
         for requirement in operation.get("security", []) or []:
             if isinstance(requirement, dict):
@@ -1017,6 +1026,8 @@ class MCPServer:
             return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: send one JSON-RPC 2.0 object"), status=400)
         method = message.get("method")
         request_id = message.get("id")
+        if isinstance(request_id, str) and not _encodes(request_id):
+            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: the id isn't valid Unicode text"), status=400)
         if method is None and ("result" in message or "error" in message) and self._accept_answer(req, principal, message):
             return Response(status=202)
         if not isinstance(method, str):
@@ -1044,9 +1055,9 @@ class MCPServer:
                     )
             state = self._call_state(params, req, headers, modern=modern, principal=principal) if method == "tools/call" else None
         except p.ProtocolError as exc:
-            return JSONResponse(p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status)
+            return _reply(p.error_body(request_id, exc.code, exc.message, exc.data), status=exc.status)
         except _InvalidParams as exc:
-            return JSONResponse(p.error_body(request_id, p.INVALID_PARAMS, str(exc)), status=200)
+            return _reply(p.error_body(request_id, p.INVALID_PARAMS, str(exc)))
 
         work = functools.partial(self._dispatch, method, params, req, modern=modern, principal=principal, state=state)
         if state is not None and "text/event-stream" in headers.get("accept", "") and (state.progress_token is not None or (state.can_ask and not modern)):
@@ -1065,19 +1076,25 @@ class MCPServer:
             return self._challenge_response(challenge, req), p.error_body(request_id, p.INVALID_REQUEST, challenge.message)
         except p.ProtocolError as exc:
             body = p.error_body(request_id, exc.code, exc.message, exc.data)
-            return JSONResponse(body, status=exc.status), body
+            return _reply(body, status=exc.status), body
         except _MethodNotFound:
             body = p.error_body(request_id, p.METHOD_NOT_FOUND, f"Method not found: {method}")
-            return JSONResponse(body, status=404 if modern else 200), body
+            return _reply(body, status=404 if modern else 200), body
         except _InvalidParams as exc:
             body = p.error_body(request_id, p.INVALID_PARAMS, str(exc))
-            return JSONResponse(body, status=200), body
+            return _reply(body), body
+        except BaseException as exc:
+            if _ends_request(exc):
+                raise
+            _log_failure(exc, f"MCP {method}")
+            body = p.error_body(request_id, p.INTERNAL_ERROR, "Internal error")
+            return _reply(body, status=500), body
         if modern or method == "server/discover":
             result.setdefault("resultType", "complete")
             meta = result.setdefault("_meta", {})
             meta[p.META_SERVER_INFO] = self._server_info()
         body = p.result_body(request_id, result)
-        return JSONResponse(body), body
+        return _reply(body), body
 
     # -- progress and questions -------------------------------------------------------------
     @staticmethod
@@ -1225,11 +1242,7 @@ class MCPServer:
 
         async def run() -> None:
             try:
-                response, body = await self._answer(request_id, "tools/call", rounds, modern=modern)
-            except Exception as exc:  # the reply may already be streaming, so answer in it
-                log_event("mcp.tool_call_failed", level=40, error_kind=type(exc).__name__, error_message=str(exc))
-                body = p.error_body(request_id, p.INTERNAL_ERROR, "Internal error")
-                response = JSONResponse(body, status=500)
+                response, body = await self._answer(request_id, "tools/call", rounds, req, modern=modern)
             finally:
                 if "admitted" in waiting:
                     waiting.remove("admitted")
@@ -1377,9 +1390,12 @@ class MCPServer:
             if not isinstance(arguments, dict):
                 raise _InvalidParams("arguments must be an object")
             try:
-                messages = await prompt.render(arguments)
+                async with asyncio.timeout(self.timeout):
+                    messages = await prompt.render(arguments)
             except ValueError as exc:
                 raise _InvalidParams(str(exc)) from None
+            except TimeoutError:
+                raise p.ProtocolError(p.INTERNAL_ERROR, f"The {prompt.name} prompt took longer than {self.timeout:g} seconds", status=200) from None
             result = {"messages": messages}
             if prompt.description:
                 result["description"] = prompt.description
@@ -1391,6 +1407,8 @@ class MCPServer:
         uri = params.get("uri")
         if not isinstance(uri, str):
             raise _InvalidParams("uri must be a string")
+        if len(uri) > _MAX_URI:
+            raise _InvalidParams(f"uri is longer than {_MAX_URI} characters")
         for resource in self.resources:
             values = resource.match(uri)
             if values is not None:
@@ -1412,20 +1430,40 @@ class MCPServer:
             route=resource.route,
         )
         state = CallState()
+        audit = getattr(self.app, "_audit", None)
+
+        def record(status: int) -> None:
+            if audit is not None:
+                audit.record_nowait("mcp.resource_read", actor=principal, target=uri, outcome=_outcome(status), request=req, details={"status": status})
+
+        status, body, size = 500, b"", 0
+        headers: dict[str, str] = {}
         try:
-            status, headers, body, truncated = await asyncio.wait_for(self._send(target, values, req, state), timeout=self.timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(self.timeout):
+                status, headers, body, size = await self._send(target, values, req, state)
+        except _BadValue:
+            raise _InvalidParams(f"Resource not found: {uri}") from None
+        except TimeoutError:
+            record(504)
             raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} took longer than {self.timeout:g} seconds", status=200) from None
+        except InputNeeded:
+            pass
+        except BaseException as exc:
+            cancelled = _ends_request(exc)
+            record(499 if cancelled else 500)
+            if cancelled:
+                raise
+            _log_failure(exc, f"Reading the {resource.name} resource")
+            raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} failed before the reply was complete", status=200) from None
         if state.stopped:
             raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} needs an answer from the user, which only a tool call can ask for", status=200)
-        audit = getattr(self.app, "_audit", None)
-        if audit is not None:
-            outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
-            audit.record_nowait("mcp.resource_read", actor=principal, target=uri, outcome=outcome, request=req, details={"status": status})
+        record(status)
         if self.auth is not None and status == 401:
             raise _AuthChallenge(401, self.scopes, "invalid_token", "The route refused the token")
         if status == 404:
             raise _InvalidParams(f"Resource not found: {uri}")
+        if 300 <= status < 400:
+            raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} failed with HTTP {status}: it redirects to {headers.get('location', 'nowhere')}", status=200)
         if status >= 400:
             raise p.ProtocolError(p.INTERNAL_ERROR, f"Reading {uri} failed with HTTP {status}: {body[:500].decode('utf-8', 'replace')}", status=200)
         mime = headers.get("content-type", resource.mime_type).split(";")[0].strip() or resource.mime_type
@@ -1437,7 +1475,7 @@ class MCPServer:
 
             item["blob"] = base64.b64encode(body).decode("ascii")
         meta: dict[str, Any] = {}
-        if truncated:
+        if size > self.max_result:
             meta["cheema/truncatedAtBytes"] = self.max_result
         if headers.get(ROWS_CUT_HEADER):
             meta["cheema/rowLimit"] = int(headers[ROWS_CUT_HEADER])
@@ -1525,12 +1563,27 @@ class MCPServer:
             return _tool_error(f"Missing required arguments: {', '.join(missing)}.")
 
         log_event("mcp.tool_call", tool=tool.name, route=tool.route_name)
+        status, body, size = 500, b"", 0
+        resp_headers: dict[str, str] = {}
         try:
-            status, resp_headers, body, truncated = await asyncio.wait_for(self._send(tool, arguments, req, state), timeout=self.timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(self.timeout):
+                status, resp_headers, body, size = await self._send(tool, arguments, req, state)
+        except _BadValue as exc:
+            self._audit(req, principal, tool, arguments, status=404, outcome="failure", state=state)
+            return _tool_error(f"HTTP 404: {exc}")
+        except TimeoutError:
             log_event("mcp.tool_timeout", level=30, tool=tool.name, timeout=self.timeout)
             self._audit(req, principal, tool, arguments, status=504, outcome="failure", state=state)
             return _tool_error(f"The tool took longer than {self.timeout:g} seconds and was stopped.")
+        except InputNeeded:
+            pass  # asked while its reply was being sent; the question is in state
+        except BaseException as exc:
+            cancelled = _ends_request(exc)
+            self._audit(req, principal, tool, arguments, status=499 if cancelled else 500, outcome="failure", state=state)
+            if cancelled:
+                raise
+            _log_failure(exc, f"The {tool.name} tool")
+            return _tool_error("HTTP 500: the route failed before its reply was complete.")
         if state.refused is not None:
             self._audit(req, principal, tool, arguments, status=409, outcome="denied", state=state)
             return _tool_error(state.refused)
@@ -1539,8 +1592,7 @@ class MCPServer:
             if audit is not None:  # the call itself is recorded once it has run
                 audit.record_nowait("mcp.question", actor=principal, target=tool.name, outcome="success", request=req, details={"question": state.pending[2]["message"]})
             return self._input_required(state, params, req, principal)
-        outcome = "success" if status < 400 else ("denied" if status in (401, 403) else "failure")
-        self._audit(req, principal, tool, arguments, status=status, outcome=outcome, state=state)
+        self._audit(req, principal, tool, arguments, status=status, outcome=_outcome(status), state=state)
         if tool.own_auth and status in (401, 403):
             # the route checks a credential of its own (such as the actuator's token), not the MCP token
             body = body + b"\n[The route needs its own credential; send it with forward_headers on add_mcp().]"
@@ -1548,7 +1600,7 @@ class MCPServer:
             raise _AuthChallenge(401, self.scopes, "invalid_token", "The route refused the token")
         if self.auth is not None and status == 403 and tool.scopes and not tool.own_auth and not _has_scopes(principal, tool.scopes):
             raise _AuthChallenge(403, tool.scopes, "insufficient_scope", f"The {tool.name} tool needs these scopes: {' '.join(tool.scopes)}")
-        return self._result(status, resp_headers, body, truncated)
+        return self._result(status, resp_headers, body, size, typed=tool.output_schema is not None)
 
     def _audit(self, req: Request, principal: Any, tool: MCPTool, arguments: dict[str, Any], *, status: int, outcome: str, state: Optional[CallState] = None) -> None:
         audit = getattr(self.app, "_audit", None)
@@ -1666,10 +1718,9 @@ class MCPServer:
         resp_headers: dict[str, str] = {}
         chunks: list[bytes] = []
         size = 0
-        truncated = False
 
         async def send(message: dict[str, Any]):
-            nonlocal status, size, truncated
+            nonlocal status, size
             if message["type"] == "http.response.start":
                 status = int(message["status"])
                 for k, v in message.get("headers", []):
@@ -1677,12 +1728,7 @@ class MCPServer:
             elif message["type"] == "http.response.body":
                 chunk = message.get("body", b"")
                 if size < self.max_result:
-                    keep = chunk[: self.max_result - size]
-                    chunks.append(keep)
-                    if len(keep) < len(chunk):
-                        truncated = True
-                elif chunk:
-                    truncated = True
+                    chunks.append(chunk[: self.max_result - size])
                 size += len(chunk)
                 if not message.get("more_body", False):
                     done.set()
@@ -1692,29 +1738,37 @@ class MCPServer:
         finally:
             done.set()
         if tool.method == "HEAD":
-            chunks = []
-        return status, resp_headers, b"".join(chunks), truncated
+            chunks, size = [], 0
+        return status, resp_headers, b"".join(chunks), size
 
-    def _result(self, status: int, headers: dict[str, str], body: bytes, truncated: bool) -> dict[str, Any]:
+    def _result(self, status: int, headers: dict[str, str], body: bytes, size: int, *, typed: bool = False) -> dict[str, Any]:
         content_type = headers.get("content-type", "")
         is_json = "json" in content_type
+        truncated = size > self.max_result
         text: str
         data: Any = None
-        if not body:
-            text = "No content." if status < 400 else f"HTTP {status} with an empty body."
+        if 300 <= status < 400 and headers.get("location"):
+            text = f"the route redirects to {headers['location']}, which a tool call doesn't follow."
+        elif not body:
+            text = "No content." if status < 300 else f"HTTP {status} with an empty body."
         elif is_json or content_type.startswith("text/") or not content_type:
             text = body.decode("utf-8", errors="replace")
             if is_json and not truncated:
                 try:
                     data = json.loads(text)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     data = None
         else:
-            text = f"The route returned {len(body)} bytes of {content_type}, which isn't shown here."
+            text = f"The route returned {size} bytes of {content_type}, which isn't shown here."
+            truncated = False
         if truncated:
             text += f"\n[Cut at {self.max_result} bytes: the full reply was larger.]"
-        if status >= 400:
+        if status >= 300:
             return _tool_error(f"HTTP {status}: {text}")
+        if truncated and typed:
+            # Clients refuse a success without the data the tool's output schema promises, and
+            # then show nothing; an error they pass on.
+            return _tool_error(text)
         result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
         if isinstance(data, dict):
             result["structuredContent"] = data
@@ -1731,8 +1785,32 @@ class _EventStream(StreamingResponse):
             await self.content.aclose()
 
 
+def _encodes(text: str) -> bool:
+    """False for text with half a surrogate pair (``"\\ud83d"``), which JSON can hold and UTF-8 can't."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _reply(body: dict[str, Any], status: int = 200) -> Response:
+    """A JSON-RPC message as the reply, with ``?`` for text that UTF-8 can't hold."""
+    try:
+        return JSONResponse(body, status=status)
+    except UnicodeEncodeError:
+        return JSONResponse(_clean(body), status=status)
+
+
+def _clean(message: Any) -> Any:
+    return json.loads(json.dumps(message, ensure_ascii=False).encode("utf-8", "replace"))
+
+
 def _sse(message: dict[str, Any]) -> bytes:
-    return b"event: message\ndata: " + json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n\n"
+    text = json.dumps(message, separators=(",", ":"))
+    if "\\ud" in text:  # an emoji, or half of one
+        text = json.dumps(_clean(message), separators=(",", ":"))
+    return b"event: message\ndata: " + text.encode("utf-8") + b"\n\n"
 
 
 async def _until_disconnect(receive: Callable[[], Any]) -> None:
@@ -1833,6 +1911,33 @@ def _path_matches(route_path: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(_openapi_path(route_path), pattern)
 
 
+def _outcome(status: int) -> str:
+    return "success" if status < 300 else ("denied" if status in (401, 403) else "failure")
+
+
+def _has_scopes(principal: Any, scopes: Iterable[str]) -> bool:
+    """True when the caller's claims show that they hold all of ``scopes``."""
+    held: set[str] = set()
+    if isinstance(principal, dict):
+        for claim in ("scope", "scopes", "scp"):
+            value = principal.get(claim)
+            held.update(value.split() if isinstance(value, str) else (str(v) for v in value) if isinstance(value, (list, tuple, set, frozenset)) else ())
+    return held.issuperset(scopes)
+
+
+def _ends_request(exc: BaseException) -> bool:
+    """True when ``exc`` ends this request itself (the client left, the server stops). Anything
+    else, such as ``SystemExit`` from a tool, is only that tool's failure."""
+    if isinstance(exc, asyncio.CancelledError):
+        task = asyncio.current_task()
+        return task is None or task.cancelling() > 0
+    return isinstance(exc, (KeyboardInterrupt, GeneratorExit))
+
+
+def _log_failure(exc: BaseException, what: str) -> None:
+    error_logger.error("%s failed with %s", what, type(exc).__name__, exc_info=(type(exc), exc, exc.__traceback__))
+
+
 def _tool_error(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
@@ -1857,6 +1962,29 @@ def _resolve_ref(obj: Any, components: dict[str, Any]) -> Any:
     return obj
 
 
+# Keywords whose value maps names to schemas, and ones whose value is plain data. A field of a
+# model may itself be called "properties" or "nullable".
+_NAMED_SCHEMAS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_PLAIN_DATA = frozenset({"default", "example", "examples", "enum", "const", "required"})
+
+
+def _map_schemas(node: Any, visit: Callable[[Any], Any]) -> Any:
+    """A copy of a schema with ``visit`` applied to each schema inside it."""
+    if isinstance(node, list):
+        return [visit(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in _PLAIN_DATA:
+            out[key] = value
+        elif key in _NAMED_SCHEMAS and isinstance(value, dict):
+            out[key] = {name: visit(item) for name, item in value.items()}
+        else:
+            out[key] = visit(value)
+    return out
+
+
 def _json_schema(schema: dict[str, Any], components: dict[str, Any]) -> dict[str, Any]:
     """An OpenAPI schema as plain JSON Schema: references move to ``$defs`` and ``nullable`` becomes a type."""
     from ..openapi import number_bounds
@@ -1865,29 +1993,19 @@ def _json_schema(schema: dict[str, Any], components: dict[str, Any]) -> dict[str
     used: dict[str, Any] = {}
 
     def convert(node: Any) -> Any:
-        if isinstance(node, list):
-            return [convert(item) for item in node]
+        out = _map_schemas(node, convert)
         if not isinstance(node, dict):
-            return node
-        out: dict[str, Any] = {}
-        for key, value in node.items():
-            if key == "$ref" and isinstance(value, str) and value.startswith("#/components/schemas/"):
-                ref_name = value.rsplit("/", 1)[1]
-                out["$ref"] = f"#/$defs/{ref_name}"
-                if ref_name not in used:
-                    used[ref_name] = None
-                    used[ref_name] = convert(schemas.get(ref_name, {}))
-            elif key == "nullable":
-                continue
-            else:
-                out[key] = convert(value)
+            return out
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            ref_name = ref.rsplit("/", 1)[1]
+            out["$ref"] = f"#/$defs/{ref_name}"
+            if ref_name not in used:
+                used[ref_name] = None
+                used[ref_name] = convert(schemas.get(ref_name, {}))
+        out.pop("nullable", None)
         number_bounds(out)
-        if node.get("nullable") is True:
-            if isinstance(out.get("type"), str):
-                out["type"] = [out["type"], "null"]
-            elif "$ref" in out or "allOf" in out or "oneOf" in out or "anyOf" in out:
-                out = {"anyOf": [out, {"type": "null"}]}
-        return out
+        return _nullable(out) if node.get("nullable") is True else out
 
     top = schema
     if isinstance(top, dict) and isinstance(top.get("$ref"), str) and top["$ref"].startswith("#/components/schemas/"):
@@ -1907,30 +2025,46 @@ def _allow_null_properties(schema: dict[str, Any]) -> dict[str, Any]:
     """
 
     def loosen(node: Any) -> Any:
-        if isinstance(node, list):
-            return [loosen(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        out = {key: loosen(value) for key, value in node.items()}
-        props = out.get("properties")
-        if isinstance(props, dict):
-            out["properties"] = {name: _nullable(prop) for name, prop in props.items()}
+        out = _map_schemas(node, loosen)
+        if isinstance(out, dict) and isinstance(out.get("properties"), dict):
+            out["properties"] = {name: _nullable(prop) for name, prop in out["properties"].items()}
         return out
 
-    result = loosen(schema)
-    if isinstance(result.get("$defs"), dict):
-        result["$defs"] = {name: loosen(value) for name, value in result["$defs"].items()}
-    return result
+    return loosen(schema)
+
+
+def _drop_trimmed(schema: dict[str, Any], include: Any, exclude: Any, unset: bool, none: bool) -> None:
+    """Don't require fields that ``response_model_include``, ``exclude`` and the like leave out of the reply."""
+    if unset or none:  # these two apply at every depth
+        for node in (schema, *schema.get("$defs", {}).values()):
+            _drop_required(node)
+    elif isinstance(schema.get("required"), list):
+        kept = [name for name in schema["required"] if (include is None or name in include) and (exclude is None or name not in exclude)]
+        if kept:
+            schema["required"] = kept
+        else:
+            del schema["required"]
+
+
+def _drop_required(node: Any) -> Any:
+    if isinstance(node, dict):
+        node.pop("required", None)
+    return _map_schemas(node, _drop_required)
 
 
 def _nullable(prop: Any) -> Any:
     if not isinstance(prop, dict):
         return prop
     kind = prop.get("type")
-    if isinstance(kind, str):
-        return {**prop, "type": [kind, "null"]} if kind != "null" else prop
-    if isinstance(kind, list):
-        return prop if "null" in kind else {**prop, "type": [*kind, "null"]}
-    if "$ref" in prop or "anyOf" in prop or "oneOf" in prop or "allOf" in prop:
-        return {"anyOf": [prop, {"type": "null"}]}
-    return prop
+    if "const" in prop or "$ref" in prop or "anyOf" in prop or "oneOf" in prop or "allOf" in prop:
+        if kind is None or "const" in prop:
+            return prop if prop.get("const", ...) is None else {"anyOf": [prop, {"type": "null"}]}
+    out = dict(prop)
+    if isinstance(kind, str) and kind != "null":
+        out["type"] = [kind, "null"]
+    elif isinstance(kind, list) and "null" not in kind:
+        out["type"] = [*kind, "null"]
+    values = prop.get("enum")
+    if isinstance(values, list) and None not in values:
+        out["enum"] = [*values, None]
+    return out
