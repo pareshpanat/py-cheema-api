@@ -7,11 +7,13 @@ import hmac
 import inspect
 import ipaddress
 import json
+import math
 import re
 import secrets
 import time
 import zlib
 from typing import Any, Awaitable, Callable, Iterable, Optional
+from urllib.parse import quote, unquote
 
 from .annotations import signature
 from .cache import MemoryCache
@@ -68,6 +70,33 @@ async def _call_maybe_await(fn, *args, **kwargs):
 
 
 _HOST_HEADER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$")
+# A name or an address, with an optional port, and nothing that could make it another host in a URL.
+_HOST_NAME = re.compile(r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]*)?")
+
+
+def _host_patterns(hosts: Iterable[str]) -> list[str]:
+    """Lower case, and an IPv6 address in the brackets that a ``Host`` header has around it."""
+    lowered = [h.lower() for h in hosts]
+    return [f"[{h}]" if h.count(":") > 1 and not h.startswith("[") else h for h in lowered]
+
+
+# What a path may hold unquoted in a URL.
+_PATH_SAFE = "/:@!$&'()*+,;=-._~"
+
+
+def _full_path(scope: dict) -> str:
+    """The quoted path of the URL that was asked for, with the ``root_path`` in front."""
+    root, path = scope.get("root_path") or "", scope.get("path", "")
+    raw = scope.get("raw_path")
+    if raw:
+        # As it was sent, when it is for this path: a middleware may have changed ``path`` alone.
+        sent = unquote(raw.decode("latin1"), errors="replace")
+        if sent == root + path or (sent == path and (path + "/").startswith(root + "/")):
+            return quote(raw, safe=_PATH_SAFE + "%")
+    # Some servers put the root path in front of ``path`` themselves.
+    if root and not (path + "/").startswith(root.rstrip("/") + "/"):
+        path = root + path
+    return quote(path, safe=_PATH_SAFE, errors="replace")
 
 
 class HTTPSRedirectMiddleware:
@@ -82,7 +111,7 @@ class HTTPSRedirectMiddleware:
 
     def __init__(self, *, redirect_status_code: int = 307, allowed_hosts: Optional[list[str]] = None):
         self.redirect_status_code = int(redirect_status_code)
-        self.allowed_hosts = None if allowed_hosts is None else [h.lower() for h in allowed_hosts]
+        self.allowed_hosts = None if allowed_hosts is None else _host_patterns(allowed_hosts)
 
     def _host_ok(self, host: str) -> bool:
         if not host or not _HOST_HEADER.match(host):
@@ -115,9 +144,8 @@ class HTTPSRedirectMiddleware:
                 await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", content_type)]})
                 await send({"type": "http.response.body", "body": error_body})
                 return
-            path = scope.get("root_path", "") + scope.get("path", "")
             qs = scope.get("query_string", b"")
-            location = f"https://{host}{path}"
+            location = f"https://{host}{_full_path(scope)}"
             if qs:
                 location += "?" + qs.decode("latin1")
             await send(
@@ -132,6 +160,21 @@ class HTTPSRedirectMiddleware:
         return wrapped
 
 
+def _hop_address(hop: str) -> str:
+    """The bare address in one ``X-Forwarded-For`` entry: no port, no brackets, IPv4 as IPv4."""
+    if ":" not in hop:
+        return hop
+    if hop.startswith("["):
+        host = hop[1:].split("]", 1)[0]
+    else:
+        host = hop.split(":", 1)[0] if hop.count(":") == 1 else hop
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return hop  # "unknown" or some other name: as it was sent
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
 class ProxyHeadersMiddleware:
     def __init__(
         self,
@@ -143,19 +186,22 @@ class ProxyHeadersMiddleware:
         forwarded_host_header: str = "x-forwarded-host",
     ):
         self.trusted_hosts = set((trusted_hosts or ["127.0.0.1", "::1"]))
+        self.trusted_hosts |= {_hop_address(h) for h in self.trusted_hosts}
         self.trusted_cidrs = [ipaddress.ip_network(c) for c in (trusted_cidrs or ["127.0.0.0/8", "::1/128"])]
         self.forwarded_proto_header = forwarded_proto_header.lower()
         self.forwarded_for_header = forwarded_for_header.lower()
         self.forwarded_host_header = forwarded_host_header.lower()
 
     def _is_trusted(self, client_ip: str) -> bool:
-        if client_ip in self.trusted_hosts:
+        # A server that listens on IPv6 for both sees 10.0.0.1 as ::ffff:10.0.0.1. Either form may be listed.
+        address = _hop_address(client_ip)
+        if client_ip in self.trusted_hosts or address in self.trusted_hosts:
             return True
         try:
-            ip = ipaddress.ip_address(client_ip)
+            ips = [ipaddress.ip_address(a) for a in {client_ip, address}]
         except ValueError:
             return False
-        return any(ip in net for net in self.trusted_cidrs)
+        return any(ip in net for net in self.trusted_cidrs for ip in ips)
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -178,11 +224,11 @@ class ProxyHeadersMiddleware:
             if host:
                 _upsert_header(child_headers, b"host", host.encode("latin1"))
                 child_scope["headers"] = child_headers
-            xff = (headers.get(self.forwarded_for_header) or [""])[-1]
+            xff = ",".join(headers.get(self.forwarded_for_header) or [])  # a proxy may add a line of its own
             if xff:
                 # Each proxy appends the address it saw, so only the right end is trustworthy:
                 # walk from the right past our own proxies. The left end is whatever the client sent.
-                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                hops = [_hop_address(h.strip()) for h in xff.split(",") if h.strip()]
                 chosen = ""
                 for hop in reversed(hops):
                     chosen = hop
@@ -520,6 +566,8 @@ class RateLimitMiddleware:
         client = scope.get("client")
         ip = client[0] if isinstance(client, (tuple, list)) and client else "unknown"
         path = scope.get("path", "")
+        if "//" in path or path.endswith("/"):  # routes with parameters answer these spellings too
+            path = "/" + "/".join(seg for seg in path.split("/") if seg)
         return f"{ip}:{path}"
 
     def _evict(self, now: float) -> None:
@@ -543,7 +591,7 @@ class RateLimitMiddleware:
                 count = 0
                 reset_at = now + self.window_seconds
             if count >= self.max_requests:
-                retry_after = max(0, int(reset_at - now))
+                retry_after = max(1, math.ceil(reset_at - now))  # rounded down, the next try would be refused too
                 log_event("rate_limit.exceeded", level=30, key=key, path=scope.get("path", ""), limit=self.max_requests, window_seconds=self.window_seconds, retry_after=retry_after)
                 content_type, error_body = raw_error_body(scope, 429, "Too Many Requests")
                 headers = [(b"content-type", content_type)]
@@ -553,7 +601,7 @@ class RateLimitMiddleware:
                             (b"retry-after", str(retry_after).encode("ascii")),
                             (b"x-ratelimit-limit", str(self.max_requests).encode("ascii")),
                             (b"x-ratelimit-remaining", b"0"),
-                            (b"x-ratelimit-reset", str(int(reset_at)).encode("ascii")),
+                            (b"x-ratelimit-reset", str(math.ceil(reset_at)).encode("ascii")),
                         ]
                     )
                 await send({"type": "http.response.start", "status": 429, "headers": headers})
@@ -572,7 +620,7 @@ class RateLimitMiddleware:
                         [
                             (b"x-ratelimit-limit", str(self.max_requests).encode("ascii")),
                             (b"x-ratelimit-remaining", str(remaining).encode("ascii")),
-                            (b"x-ratelimit-reset", str(int(reset_at)).encode("ascii")),
+                            (b"x-ratelimit-reset", str(math.ceil(reset_at)).encode("ascii")),
                         ]
                     )
                     msg = dict(msg)
@@ -716,7 +764,16 @@ class ResponseCacheMiddleware:
 
 class TrustedHostMiddleware:
     def __init__(self, allowed_hosts: list[str]):
-        self.allowed_hosts = [h.lower() for h in allowed_hosts]
+        self.allowed_hosts = _host_patterns(allowed_hosts)
+
+    def _host_ok(self, host: str) -> bool:
+        if "*" in self.allowed_hosts:
+            return True
+        m = _HOST_NAME.fullmatch(host)  # all of it: url_for() builds links from the whole header
+        if m is None and host:
+            return False
+        name = m.group(1).lower() if m else ""
+        return any(_match_host(pattern, name) for pattern in self.allowed_hosts)
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -725,8 +782,7 @@ class TrustedHostMiddleware:
                 return
 
             headers = _headers_to_map(scope.get("headers"))
-            host = ((headers.get("host") or [""])[-1]).split(":", 1)[0].strip().lower()
-            if not any(_match_host(pattern, host) for pattern in self.allowed_hosts):
+            if not self._host_ok((headers.get("host") or [""])[-1].strip()):
                 if scope.get("type") == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
