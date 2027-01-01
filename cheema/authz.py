@@ -158,7 +158,10 @@ def _make_check(
                     request=req,
                     details={"required": list(wanted), "missing": missing},
                 )
-            raise HTTPError(status, "Forbidden", {"required": list(wanted), "mode": "any" if any_of else "all"})
+            detail: dict[str, Any] = {"required": list(wanted), "mode": "any" if any_of else "all"}
+            if kind == "scopes" and user is not None:  # the words of every other scope check
+                raise HTTPError(status, "Insufficient scope" if status == 403 else "Forbidden", {**detail, "missing": missing})
+            raise HTTPError(status, "Forbidden", detail)
         _principal.set(principal)
         return principal
 

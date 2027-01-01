@@ -307,15 +307,15 @@ def test_require_scopes_lets_in_who_has_what_it_asks_for(options, value):
     assert answer([Depends(who), Depends(check)]) == OK
 
 
-FORBIDDEN = {"error": "Forbidden", "detail": {"required": ["a", "b"], "mode": "all"}}
+REFUSED = {"error": "Insufficient scope", "detail": {"required": ["a", "b"], "mode": "all", "missing": ["b"]}}
 
 
 def test_require_scopes_refuses_the_same_way_whoever_looked_the_user_up():
     who = as_user({"scope": "a"})
     nobody = as_user(None)
     for first in ([], [Depends(who), Depends(nobody)]):
-        assert answer([*first, Depends(require_scopes("a", "b", user=who))]) == (403, FORBIDDEN)
-        assert answer([*first, Depends(require_scopes("a", "b", user=who, status=404))]) == (404, FORBIDDEN)
+        assert answer([*first, Depends(require_scopes("a", "b", user=who))]) == (403, REFUSED)
+        assert answer([*first, Depends(require_scopes("a", "b", user=who, status=404))]) == (404, {**REFUSED, "error": "Forbidden"})
         assert answer([*first, Depends(require_scopes("a", "b", user=nobody))])[0] == 401
 
 
