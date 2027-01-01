@@ -6,6 +6,9 @@ import json
 import mimetypes
 import os
 import re
+import signal
+import threading
+import weakref
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -406,33 +409,78 @@ async def _client_left(receive: Callable[[], Any]) -> None:
     while (await receive()).get("type") != "http.disconnect":
         await asyncio.sleep(0.1)  # a server only has the disconnect left to report; don't spin if not
 
-async def stream_until_disconnect(response: StreamingResponse, send, receive, *, quiet: float = 0.0) -> None:
+# One event for each event loop with an event stream open, set when the server is told to stop.
+_stop_events: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event]" = weakref.WeakKeyDictionary()
+
+def _tell_streams() -> None:
+    for loop, stop in list(_stop_events.items()):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(stop.set)
+
+def _server_stop_event() -> Optional[asyncio.Event]:
+    """An event set when the process gets SIGINT or SIGTERM, or ``None`` if that can't be seen.
+
+    A server waits for open requests before it runs the app's shutdown, and ASGI has no message for
+    "stopping", so the signal is the only sign. The handler already installed (the server's) is
+    still called. With none installed, the signals are left alone."""
+    loop = asyncio.get_running_loop()
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            if number is None:  # SIGBREAK is Windows' own
+                continue
+            current = signal.getsignal(number)
+            if not callable(current) or getattr(current, "_cheema_stop", False):
+                continue
+
+            def handler(signum, frame, previous=current):
+                _tell_streams()
+                previous(signum, frame)
+
+            setattr(handler, "_cheema_stop", True)
+            signal.signal(number, handler)
+            _stop_events.pop(loop, None)  # a server that has just started on this loop
+    stop = _stop_events.get(loop)
+    if stop is None:
+        stop = _stop_events[loop] = asyncio.Event()
+    return stop
+
+async def stream_until_disconnect(response: StreamingResponse, send, receive, *, quiet: float = 0.0, linger: float = 0.0) -> None:
     """Send ``response``, and stop its content if the client leaves first. The background task
     runs either way. Only for a request whose body has been read: this takes what is left.
 
     With ``quiet``, for an event stream, the content is stopped only once the client has left *and*
     no event has come for that many seconds. ``receive=None`` is a client that can't be watched,
-    because the body was never read: a quiet stream is then ended, whole, as before 1.5.0."""
+    because the body was never read: a quiet stream is then ended, whole, as before 1.5.0. With
+    ``linger``, an event stream that has been quiet that long is also ended, whole, once the server
+    is told to stop, so that it doesn't hold the server open."""
     clock = asyncio.get_running_loop().time
-    if quiet:
-        response._last_event = clock()
+    response._last_event = clock()
+    stop = _server_stop_event() if linger else None
     streaming = asyncio.ensure_future(response._stream(send))
     watching = asyncio.ensure_future(_client_left(receive) if receive is not None else asyncio.sleep(0))
+    stopping = asyncio.ensure_future(stop.wait()) if stop is not None else None
+    left = ended = False
     try:
-        await asyncio.wait((streaming, watching), return_when=asyncio.FIRST_COMPLETED)
-        left = watching.done() and watching.exception() is None and not streaming.done()
-        while left and quiet:
+        while not streaming.done():
+            left = watching.done() and watching.exception() is None
+            closing = stopping is not None and stopping.done()
             idle = clock() - response._last_event
-            if idle >= quiet:
+            if (left and idle >= quiet) or (closing and idle >= linger):
+                ended = True
                 break
-            await asyncio.wait((streaming,), timeout=quiet - idle)
-            left = not streaming.done()
-        if not left:
+            if watching.done() and not left and stopping is None:  # nothing left to wait for
+                break
+            waits = [t for t in (streaming, watching, stopping) if t is not None and not t.done()]
+            due = [after - idle for after, waiting in ((quiet, left), (linger, closing)) if waiting]
+            await asyncio.wait(waits, timeout=min(due) if due else None, return_when=asyncio.FIRST_COMPLETED)
+        if not ended:
             await streaming
     finally:
-        streaming.cancel()
-        watching.cancel()
-        await asyncio.gather(streaming, watching, return_exceptions=True)
+        tasks = [t for t in (streaming, watching, stopping) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     if not streaming.cancelled():
         streaming.result()  # raises what the content raised
     else:
@@ -442,7 +490,7 @@ async def stream_until_disconnect(response: StreamingResponse, send, receive, *,
             await content.aclose()
         elif inspect.isgenerator(content):
             content.close()
-        if receive is None:  # the client may well still be there
+        if receive is None or not left:  # the client may well still be there
             await send({"type":"http.response.body","body":b"","more_body":False})
     await response._run_background()
 

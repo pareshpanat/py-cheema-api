@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import threading
 import time
 
@@ -346,6 +347,51 @@ def test_a_client_gone_before_the_stream_starts_is_not_an_error(stops):
     asyncio.run(main("/s"))
     asyncio.run(main("/b"))
     assert ran == [True]
+
+
+@pytest.fixture
+def server_handler():
+    """A SIGTERM handler such as a server installs, put back afterwards."""
+    got: list = []
+    before = {n: signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)}
+    signal.signal(signal.SIGTERM, lambda number, frame: got.append(number))
+    yield got
+    for number, handler in before.items():
+        signal.signal(number, handler)
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_quiet_event_stream_does_not_hold_up_a_stopping_server(stops, server_handler):
+    closed: list = []
+    app = _quiet_app(closed, stop_streams_on_disconnect=stops)
+
+    async def main():
+        asyncio.get_running_loop().call_later(0.2, signal.raise_signal, signal.SIGTERM)
+        return await _call(app, "/s")  # the client stays
+
+    for run in range(2):  # a server started again in the same process is seen too
+        assert b"data: first" in asyncio.run(main())
+    assert closed == [True, True]
+    assert server_handler == [signal.SIGTERM] * 2  # the server's own handler still runs
+
+
+def test_a_stream_still_sending_events_is_not_cut_when_the_server_stops(server_handler):
+    app = Cheema()
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            for n in range(10):
+                await asyncio.sleep(0.03)
+                yield str(n)
+
+        return EventSourceResponse(gen(), ping_interval=0.2)
+
+    async def main():
+        asyncio.get_running_loop().call_later(0.05, signal.raise_signal, signal.SIGTERM)
+        return await _call(app, "/s")
+
+    assert b"data: 9" in asyncio.run(main())
 
 
 def test_one_reply_can_keep_a_quiet_stream_after_the_client_left():

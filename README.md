@@ -152,7 +152,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ### v1.5.1
 
-A fix for a serious bug in 1.5.0. Upgrade if you use `EventSourceResponse`.
+Fixes for two serious bugs in 1.5.0. Upgrade if you use `EventSourceResponse`.
 
 **Fixed**
 
@@ -160,11 +160,16 @@ A fix for a serious bug in 1.5.0. Upgrade if you use `EventSourceResponse`.
   `max_concurrency` slots. With default settings, 200 of them stopped the server from answering.
   Such a stream is now stopped once no event has come for `ping_interval` (15 seconds by default),
   as 1.4.0 did, while a quiet stream with its client still there stays open.
+- A quiet event stream with its client still there kept the server from stopping, so a restart or
+  deploy hung until the process was killed. On SIGINT or SIGTERM such a stream now ends once it has
+  been quiet for `ping_interval`, as in 1.4.0, and the client can reconnect. The server's own signal
+  handler still runs.
 - A client that left before a watched stream started no longer logs an error or skips the reply's
   background task.
 
 There are no breaking changes. On 1.5.0 and unable to upgrade yet?
-`Cheema(stop_streams_on_disconnect=True)` covers event streams requested without a body.
+`Cheema(stop_streams_on_disconnect=True)` covers the first bug for event streams requested without a
+body, and `uvicorn --timeout-graceful-shutdown 5` the second.
 
 ### v1.5.0
 

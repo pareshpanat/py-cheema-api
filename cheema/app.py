@@ -3055,8 +3055,8 @@ class Cheema:
                 if stop is None:
                     await resp.send(send)
                 else:
-                    watch, quiet = stop
-                    await stream_until_disconnect(resp, send, watch, quiet=quiet)
+                    watch, quiet, linger = stop
+                    await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger)
             except BaseException as exc:
                 failed = exc
                 raise
@@ -3068,9 +3068,10 @@ class Cheema:
                 if self._inflight_http <= 0:
                     self._drain_event.set()
 
-    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> Optional[tuple[Any, float]]:
+    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> Optional[tuple[Any, float, float]]:
         """Whether to stop ``resp`` when its client leaves. ``None`` is no. Else what to watch the
-        client with (``None`` if it can't be) and how long the content must also have been quiet."""
+        client with (``None`` if it can't be), how long the content must also have been quiet, and how
+        long a quiet event stream stays once the server is told to stop (0: not ended for that)."""
         if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
             return None
         wanted = resp.stop_on_disconnect
@@ -3089,16 +3090,16 @@ class Cheema:
         if req._body is None and req._form_multi is None:
             length = self._request_header(req, b"content-length")
             if self._request_header(req, b"transfer-encoding") or (length or "0") != "0":
-                return (None, pings) if pings else None
+                return (None, pings, pings) if pings else None
             # HTTP/2 and later can send a body without saying how long it is.
             if length is None and not str(req.scope.get("http_version", "1.1")).startswith("1") and req.method not in ("GET", "HEAD"):
-                return (None, pings) if pings else None
+                return (None, pings, pings) if pings else None
             try:
                 await req.body(receive)  # nothing to read: keeps a later read from waiting on us
             except HTTPError:  # the client has left already
                 receive = _disconnected
         req.scope["cheema.wait_for_disconnect"] = True  # for the test client, as a server behaves
-        return receive, quiet
+        return receive, quiet, pings
 
     async def _final_handler(self, req:Request, receive, send)->Response:
         return await self._handle(req, receive, send)

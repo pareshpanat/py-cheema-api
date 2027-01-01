@@ -508,6 +508,11 @@ of the `max_concurrency` slots. An event stream with pings (`ping_interval`) is 
 its client has gone and no event has come for that long, it is stopped. For a request whose body
 nothing has read, where the client can't be watched, it ends after that quiet time in any case.
 
+A server waits for open requests before it stops. On SIGINT or SIGTERM, an event stream with pings
+that has been quiet for `ping_interval` is ended, client or not, unless the reply sets
+`stop_on_disconnect` to `False`. A stream that keeps sending events is left alone, as is any other
+streaming reply: give the server its own limit, such as `uvicorn --timeout-graceful-shutdown`.
+
 `Cheema(stop_streams_on_disconnect=True)` stops any streaming reply as soon as its client leaves: the
 generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the last chunk
 doesn't run for a stopped stream; background tasks and dependency cleanup do. Set
