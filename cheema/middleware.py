@@ -632,6 +632,11 @@ class RateLimitMiddleware:
         return wrapped
 
 
+def _session_changes(scope: dict) -> int:
+    state = session_state(scope)
+    return state["changes"] if state is not None else 0
+
+
 class ResponseCacheMiddleware:
     def __init__(
         self,
@@ -651,27 +656,38 @@ class ResponseCacheMiddleware:
         self.key_func = key_func
         self.cache_statuses = set(cache_statuses or {200})
         self.cache = cache if cache is not None else MemoryCache(max_entries=max_entries)
+        self._warned_key = False
 
-    def _key(self, scope: dict):
+    def _key(self, scope: dict) -> Optional[str]:
         # No NUL: it marks the key of a copy kept for a Vary header, which no request may name.
-        return self._request_key(scope).replace("\x00", "%00")
+        key = self._request_key(scope)
+        return None if key is None else key.replace("\x00", "%00")
 
-    def _request_key(self, scope: dict):
+    def _request_key(self, scope: dict) -> Optional[str]:
         if self.key_func is not None:
             try:
                 return str(self.key_func(scope))
-            except Exception:
-                return "__cache_key_error__"
+            except Exception as exc:
+                # Without a key there is no telling whose reply it is, so it isn't cached.
+                if not self._warned_key:
+                    self._warned_key = True
+                    log_event("response_cache.key_failed", level=30, path=scope.get("path", ""), error_kind=type(exc).__name__, error_message=str(exc))
+                return None
         method = scope.get("method", "GET")
-        path = scope.get("path", "")
-        query = scope.get("query_string", b"")
+        # Quoted, so that a "?" in it can't pass for the start of the query.
+        path = quote(scope.get("path", ""), safe=_PATH_SAFE, errors="surrogatepass")
+        query = scope.get("query_string", b"").decode("latin1")
         headers = _headers_to_map(scope.get("headers"))
         accept = (headers.get("accept") or [""])[-1]
         # The host, for apps that answer by host name, and the encodings, so that a client that
         # takes no gzip isn't sent a compressed copy.
         host = (headers.get("host") or [""])[-1].lower()
         encoding = ",".join(headers.get("accept-encoding") or []).lower()
-        return f"{method}:{path}?{query.decode('latin1')}|accept={accept}|host={host}|accept-encoding={encoding}"
+        root = scope.get("root_path") or ""
+        if "|" in query or "|" in accept or "|" in host or "|" in encoding:  # it separates them
+            query, accept, host, encoding = (part.replace("|", "%7C") for part in (query, accept, host, encoding))
+        key = f"{method}:{path}?{query}|accept={accept}|host={host}|accept-encoding={encoding}"
+        return f"{key}|root={root}" if root else key  # mounted apps may share one cache
 
     @staticmethod
     def _variant(key: str, names, headers_map: dict) -> str:
@@ -694,6 +710,9 @@ class ResponseCacheMiddleware:
                 await app(scope, receive, send)
                 return
             cache_key = self._key(scope)
+            if cache_key is None:
+                await app(scope, receive, send)
+                return
             cached = await self.cache.get(cache_key)
             if cached is not None and cached[0] == "vary":  # this address has a copy per header value
                 cached = await self.cache.get(self._variant(cache_key, cached[1], headers_map))
@@ -704,60 +723,62 @@ class ResponseCacheMiddleware:
                 return
 
             start_msg: Optional[dict[str, Any]] = None
-            body_chunks: list[bytes] = []
             streaming = False
-            complete = False
+            session_before = _session_changes(scope)
 
             async def capture_send(msg):
-                nonlocal start_msg, streaming, complete
+                nonlocal start_msg, streaming
                 typ = msg.get("type")
                 if typ == "http.response.start":
                     start_msg = dict(msg)
                     return
                 if typ == "http.response.body":
                     if not streaming and not msg.get("more_body"):
-                        body_chunks.append(bytes(msg.get("body", b"")))
-                        complete = True
+                        # The whole reply: send it now, since background tasks may still run before the app returns.
+                        streaming = True
+                        body = bytes(msg.get("body", b""))
+                        await store(start_msg, body)
+                        await send(start_msg)
+                        await send({"type": "http.response.body", "body": body, "more_body": False})
                         return
                     if not streaming:  # a stream isn't stored, so don't hold it back
                         streaming = True
                         await send(start_msg)
                 await send(msg)
 
+            async def store(start_msg: dict[str, Any], body: bytes):
+                status = int(start_msg.get("status", 200))
+                headers = list(start_msg.get("headers", []))
+                header_map = {k.lower(): v for k, v in headers}
+                # A header may be repeated, so read every copy of these two.
+                cache_control = b",".join(v for k, v in headers if k.lower() == b"cache-control").decode("latin1").lower()
+                vary = sorted({
+                    name.strip().lower()
+                    for k, v in headers if k.lower() == b"vary"
+                    for name in v.decode("latin1").split(",") if name.strip()
+                })
+                should_cache = (
+                    status in self.cache_statuses
+                    and "no-store" not in cache_control
+                    and "private" not in cache_control
+                    and "no-cache" not in cache_control  # would have to be checked again before reuse
+                    and "*" not in vary
+                    and b"set-cookie" not in header_map
+                    # A SessionMiddleware or CSRFMiddleware around this one adds its cookie later.
+                    and _session_changes(scope) == session_before
+                    and not (scope.get("cheema.session_state") or {}).get("csrf_read")
+                )
+                if should_cache:
+                    key = cache_key
+                    if vary:
+                        await self.cache.set(cache_key, ("vary", vary), ttl=self.ttl_seconds)
+                        key = self._variant(cache_key, vary, headers_map)
+                    await self.cache.set(key, (status, headers, body), ttl=self.ttl_seconds)
+
             await app(scope, receive, capture_send)
-            if streaming or start_msg is None:
-                return
-
-            status = int(start_msg.get("status", 200))
-            headers = list(start_msg.get("headers", []))
-            body = b"".join(body_chunks)
-            header_map = {k.lower(): v for k, v in headers}
-            # A header may be repeated, so read every copy of these two.
-            cache_control = b",".join(v for k, v in headers if k.lower() == b"cache-control").decode("latin1").lower()
-            vary = sorted({
-                name.strip().lower()
-                for k, v in headers if k.lower() == b"vary"
-                for name in v.decode("latin1").split(",") if name.strip()
-            })
-            set_cookie = b"set-cookie" in header_map
-            should_cache = (
-                complete
-                and status in self.cache_statuses
-                and "no-store" not in cache_control
-                and "private" not in cache_control
-                and "no-cache" not in cache_control  # would have to be checked again before reuse
-                and "*" not in vary
-                and not set_cookie
-            )
-            if should_cache:
-                key = cache_key
-                if vary:
-                    await self.cache.set(cache_key, ("vary", vary), ttl=self.ttl_seconds)
-                    key = self._variant(cache_key, vary, headers_map)
-                await self.cache.set(key, (status, headers, body), ttl=self.ttl_seconds)
-
-            await send(start_msg)
-            await send({"type": "http.response.body", "body": body, "more_body": False})
+            if not streaming and start_msg is not None:  # the app sent no body at all
+                await send(start_msg)
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
         return wrapped
 
