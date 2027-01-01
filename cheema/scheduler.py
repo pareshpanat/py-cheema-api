@@ -39,6 +39,9 @@ from datetime import datetime, timedelta, tzinfo
 from datetime import timezone as dt_timezone
 from typing import Any, Callable, Optional, Protocol, Union
 
+from ._handlers import CANCELLED_INSIDE
+from .annotations import signature
+from .jobstore import OwnThread, open_sqlite
 from .logs import log_event
 
 __all__ = [
@@ -69,6 +72,30 @@ _MACROS = {
 _FIELDS = (("minute", 0, 59, None), ("hour", 0, 23, None), ("day of month", 1, 31, None), ("month", 1, 12, _MONTHS), ("day of week", 0, 7, _DAYS))
 
 
+class _LocalZone(tzinfo):
+    """The server's own zone, asked for each date, so clock changes later in the year count."""
+
+    def utcoffset(self, dt: Optional[datetime]) -> Optional[timedelta]:
+        return None if dt is None else dt.replace(tzinfo=None).astimezone().utcoffset()
+
+    def dst(self, dt: Optional[datetime]) -> Optional[timedelta]:
+        return None
+
+    def tzname(self, dt: Optional[datetime]) -> Optional[str]:
+        return "local" if dt is None else dt.replace(tzinfo=None).astimezone().tzname()
+
+    def fromutc(self, dt: datetime) -> datetime:
+        local = dt.replace(tzinfo=dt_timezone.utc).astimezone()
+        wall = local.replace(tzinfo=self, fold=0)
+        # In the hour that the clocks repeat, fold=1 is the second time round.
+        return wall if wall.utcoffset() == local.utcoffset() else wall.replace(fold=1)
+
+    def __repr__(self) -> str:
+        return "local"
+
+    __str__ = __repr__
+
+
 def _resolve_tz(value: Union[str, tzinfo, None]) -> tzinfo:
     if value is None:
         return dt_timezone.utc
@@ -77,8 +104,7 @@ def _resolve_tz(value: Union[str, tzinfo, None]) -> tzinfo:
     if str(value).upper() in ("UTC", "Z"):
         return dt_timezone.utc
     if str(value).lower() == "local":
-        local = datetime.now().astimezone().tzinfo
-        return local if local is not None else dt_timezone.utc
+        return _LocalZone()
     from zoneinfo import ZoneInfo
 
     try:
@@ -128,7 +154,8 @@ class CronExpression:
 
     Fields take ``*``, numbers, ranges (``1-5``), lists (``1,15``), steps (``*/10``, ``8-18/2``)
     and names (``jan``, ``mon-fri``). Day of week runs 0-6 from Sunday, and 7 is Sunday too. As in
-    classic cron, when both day fields are set a day matches either. ``@hourly``, ``@daily``,
+    classic cron, when both day fields are set a day matches either; ``*`` and ``*/1`` don't count as
+    set, a step such as ``*/2`` does. ``@hourly``, ``@daily``,
     ``@weekly``, ``@monthly`` and ``@yearly`` work too. Times are wall-clock times in ``timezone``
     (UTC by default): a time the clocks skip in spring doesn't run that day, and a time the
     clocks repeat in autumn runs once.
@@ -144,8 +171,8 @@ class CronExpression:
         sets = [_parse_field(p, *spec) for p, spec in zip(parts, _FIELDS)]
         self.minutes, self.hours, self.days, self.months, weekdays = sets
         self.weekdays = {d % 7 for d in weekdays}
-        self._any_day = parts[2] in ("*", "?")
-        self._any_weekday = parts[4] in ("*", "?")
+        self._any_day = parts[2] in ("*", "?", "*/1")
+        self._any_weekday = parts[4] in ("*", "?", "*/1")
         self.tz = _resolve_tz(timezone)
         self.timezone = getattr(self.tz, "key", None) or str(self.tz)
         if not any(self._day_possible(m) for m in self.months):
@@ -293,13 +320,11 @@ class SQLiteLock:
         self.table = table
         self._conn: Optional[sqlite3.Connection] = None
         self._guard = threading.Lock()
+        self._thread = OwnThread("cheema-lock")
 
     def _connection(self) -> sqlite3.Connection:
         if self._conn is None:
-            conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(f"CREATE TABLE IF NOT EXISTS {self.table} (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL)")
-            self._conn = conn
+            self._conn = open_sqlite(self.path, 10.0, f"CREATE TABLE IF NOT EXISTS {self.table} (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL)")
         return self._conn
 
     def _acquire(self, key: str, owner: str, ttl: float) -> bool:
@@ -325,19 +350,23 @@ class SQLiteLock:
             self._connection().execute(f"DELETE FROM {self.table} WHERE key = ? AND owner = ?", (key, owner))
 
     async def connect(self) -> None:
-        await asyncio.to_thread(self._connection)
+        await self._thread.run(self._connection)
 
     async def close(self) -> None:
-        with self._guard:
-            conn, self._conn = self._conn, None
-        if conn is not None:
-            conn.close()
+        def _close() -> None:
+            with self._guard:
+                conn, self._conn = self._conn, None
+                if conn is not None:
+                    conn.close()
+
+        await self._thread.run(_close)
+        self._thread.stop()
 
     async def acquire(self, key: str, owner: str, ttl: float) -> bool:
-        return await asyncio.to_thread(self._acquire, key, owner, ttl)
+        return await self._thread.run(self._acquire, key, owner, ttl)
 
     async def release(self, key: str, owner: str) -> None:
-        await asyncio.to_thread(self._release, key, owner)
+        await self._thread.run(self._release, key, owner)
 
 
 _RELEASE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
@@ -464,6 +493,9 @@ class Scheduler:
     ``lock`` decides how far "once" reaches (see the module docs). ``misfire_grace`` is how late a
     run may start before it's skipped; ``shutdown_timeout`` is how long ``stop`` waits for running
     jobs before cancelling them.
+
+    ``name`` tells schedulers that share a lock apart: give each its own (the default is ``"scheduler"``),
+    or jobs with the same name share their runs. Apps that share a Redis set ``RedisLock(prefix=...)``.
     """
 
     def __init__(self, *, lock: Optional[Any] = None, name: str = "scheduler", misfire_grace: float = 60.0, shutdown_timeout: float = 30.0, clock: Callable[[], float] = time.time):
@@ -476,6 +508,7 @@ class Scheduler:
         self._owner = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self._running = False
         self._runs: set["asyncio.Task[Any]"] = set()
+        self._threads: set["asyncio.Task[Any]"] = set()  # threads whose run was cancelled and that still work
         self._connected = False
 
     # -- registering ----------------------------------------------------------------------------
@@ -484,7 +517,7 @@ class Scheduler:
         if not callable(fn):
             raise TypeError("a scheduled job must be callable")
         try:
-            required = [p for p in inspect.signature(fn).parameters.values() if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
+            required = [p for p in signature(fn).parameters.values() if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
         except (TypeError, ValueError):
             required = []
         if required:
@@ -566,6 +599,8 @@ class Scheduler:
 
     async def close(self) -> None:
         await self.stop()
+        for task in list(self._threads):
+            task.cancel()  # no lock to keep or give back after this; what these threads hold runs out by itself
         closer = getattr(self.lock, "close", None)
         if closer is not None and self._connected:
             await closer()
@@ -612,8 +647,8 @@ class Scheduler:
     # -- the loop -------------------------------------------------------------------------------
     async def _loop(self, job: ScheduledJob) -> None:
         try:
-            if job.run_on_start:
-                self._spawn(job, self._clock(), key=f"start:{job.name}")
+            if job.run_on_start and not job.paused:
+                self._spawn(job, self._clock(), key=self._key(f"start:{job.name}"))
             while self._running:
                 now = self._clock()
                 slot = job.trigger.next_slot(now)
@@ -642,15 +677,20 @@ class Scheduler:
         self._runs.add(task)
         task.add_done_callback(self._runs.discard)
 
+    def _key(self, key: str) -> str:
+        # Only other names go into the key, so workers on an older version still share the usual ones.
+        return key if self.name == "scheduler" else f"{self.name}:{key}"
+
     async def _run(self, job: ScheduledJob, slot: float, *, manual: bool = False, key: Optional[str] = None) -> str:
-        ttl = _lock_ttl(job)
+        # Each worker draws its own jitter: the slot's lock must outlive the last one that may still try.
+        ttl = max(_lock_ttl(job), job.jitter + self.misfire_grace + 60.0)
         if key is not None:
             if not await self._take(key, 60.0):
                 return "taken"
-        elif not manual and not await self._take(f"slot:{job.name}:{int(slot * 1000)}", ttl):
+        elif not manual and not await self._take(self._key(f"slot:{job.name}:{int(slot * 1000)}"), ttl):
             return "taken"
-        running_key = f"running:{job.name}"
-        lock_ttl = job.timeout + 60 if job.timeout else ttl
+        running_key = self._key(f"running:{job.name}")
+        lock_ttl = RUNNING_TTL
         renewer: Optional[asyncio.Task] = None
         if not job.overlap:
             # Count the run before waiting on the shared lock, so a second run in this process
@@ -673,24 +713,27 @@ class Scheduler:
         job.last_run = started
         perf = time.perf_counter()
         status = "succeeded"
+        work: Optional["asyncio.Future[Any]"] = None
+        in_thread = False
         try:
             work = _start(job.fn)
-            try:
-                done, _ = await asyncio.wait({work}, timeout=job.timeout)
-            except asyncio.CancelledError:
-                work.cancel()
-                raise
+            in_thread = not isinstance(work, asyncio.Task)
+            done, _ = await asyncio.wait({work}, timeout=job.timeout)
             if work in done:
-                result = work.result()
-                if inspect.isawaitable(result):
-                    await result
+                result = _result(work)
+                if inspect.isawaitable(result):  # a function that handed back a coroutine, such as a lambda
+                    work, in_thread = asyncio.ensure_future(result), False
+                    left = None if job.timeout is None else max(0.0, job.timeout - (time.perf_counter() - perf))
+                    done, _ = await asyncio.wait({work}, timeout=left)
+            if work in done:
+                _result(work)
                 job.last_error = None
             else:
                 status = "timed_out"
                 job.failures += 1
                 job.last_error = f"took longer than {job.timeout:g} s"
                 log_event("scheduler.timed_out", level=40, job=job.name, timeout_seconds=job.timeout)
-                if isinstance(work, asyncio.Task):
+                if not in_thread:
                     work.cancel()
                 # A thread can't be stopped. Keep the run counted, and the lock held, until it
                 # ends, so the next slot doesn't start a second copy next to it.
@@ -700,6 +743,8 @@ class Scheduler:
         except asyncio.CancelledError:
             status = "cancelled"
             job.last_error = "cancelled at shutdown"
+            if work is not None and not in_thread:
+                work.cancel()
             raise
         except Exception as exc:
             status = "failed"
@@ -707,20 +752,42 @@ class Scheduler:
             job.last_error = f"{type(exc).__name__}: {exc}"[:500]
             log_event("scheduler.failed", level=40, job=job.name, error_kind=type(exc).__name__, error_message=str(exc))
         finally:
-            if renewer is not None:
-                renewer.cancel()
-            job.running -= 1
             job.runs += 1
             job.last_duration = time.perf_counter() - perf
             job.last_status = status
-            if not job.overlap:
-                try:
-                    await asyncio.shield(self._give_back(running_key))
-                except Exception:
-                    pass
+            if status == "cancelled" and in_thread and work is not None and not work.done():
+                # The caller is gone but the thread works on. Count it, and keep its lock, until it
+                # ends, so no second copy starts next to it.
+                rest = asyncio.create_task(self._outlast(job, work, renewer, running_key))
+                self._threads.add(rest)
+                rest.add_done_callback(self._threads.discard)
+                if renewer is not None:
+                    rest.add_done_callback(lambda _: renewer.cancel())
+            else:
+                await self._ended(job, renewer, running_key)
         if status == "succeeded":
             log_event("scheduler.ran", level=10, job=job.name, seconds=round(job.last_duration, 6), manual=manual)
         return status
+
+    async def _ended(self, job: ScheduledJob, renewer: Optional["asyncio.Task[Any]"], running_key: str) -> None:
+        if renewer is not None:
+            renewer.cancel()
+        job.running -= 1
+        if not job.overlap:
+            try:
+                await asyncio.shield(self._give_back(running_key))
+            except Exception:
+                pass
+
+    async def _outlast(self, job: ScheduledJob, work: "asyncio.Future[Any]", renewer: Optional["asyncio.Task[Any]"], running_key: str) -> None:
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:  # the scheduler closed
+            job.running -= 1
+            raise
+        if not work.cancelled():
+            work.exception()
+        await self._ended(job, renewer, running_key)
 
     def _skip(self, job: ScheduledJob) -> str:
         job.skipped += 1
@@ -748,6 +815,10 @@ class Scheduler:
             log_event("scheduler.lock_failed", level=30, key=key, error=repr(exc))
 
 
+# A run renews its lock every third of this, so a worker that was killed holds the job up for a minute at most.
+RUNNING_TTL = 60.0
+
+
 def _lock_ttl(job: ScheduledJob) -> float:
     period = job.trigger.seconds if isinstance(job.trigger, Every) else 60.0
     return float(min(max(2 * period, 300.0), 86400.0))
@@ -763,6 +834,13 @@ def _start(fn: Callable[[], Any]) -> "asyncio.Future[Any]":
         return asyncio.ensure_future(fn())
     loop = asyncio.get_running_loop()
     return loop.run_in_executor(None, functools.partial(contextvars.copy_context().run, fn))
+
+
+def _result(work: "asyncio.Future[Any]") -> Any:
+    try:
+        return work.result()
+    except asyncio.CancelledError as exc:  # the job's own: this task isn't the one being cancelled
+        raise RuntimeError(CANCELLED_INSIDE) from exc
 
 
 async def _sleep_until(clock: Callable[[], float], deadline: float) -> None:
