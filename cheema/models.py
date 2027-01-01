@@ -170,6 +170,8 @@ _REPLY: ContextVar[bool] = ContextVar("cheema_reply_validation", default=False)
 
 
 def _is_class_var(annotation: Any) -> bool:
+    if isinstance(annotation, str):  # one that names something not defined yet
+        return annotation.split("[", 1)[0].strip() in ("ClassVar", "typing.ClassVar")
     return annotation is ClassVar or get_origin(annotation) is ClassVar
 
 
@@ -582,6 +584,8 @@ def compile_model_validator(model_cls: type[Model]):
             fi = ann_fi
         alias = fi.alias if fi is not None and fi.alias else None
         compiled.append((name, alias, base_tp, fi, real_default))
+    # A ``ClassVar`` belongs to the class: a client can't set it.
+    class_vars = set() if _model_config(model_cls).get("class_var_fields") else {name for name, _, tp, _, _ in compiled if _is_class_var(tp)}
 
     def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ()):
         fast = _FAST_MODELS.get(model_cls, _MISSING)
@@ -609,6 +613,14 @@ def compile_model_validator(model_cls: type[Model]):
         out = _ValidatedModel()
         errors: list = []  # one field's error doesn't hide the next one's
         for field_name, alias, tp, fi, default_value in compiled:
+            if field_name in class_vars:
+                if default_value is _MISSING:
+                    # A reply may still carry a value for it; a request's is ignored.
+                    if not (_REPLY.get() and (field_name in raw or alias in raw)):
+                        continue
+                elif not _REPLY.get():
+                    out[field_name] = default_value
+                    continue
             try:
                 optional = is_optional(tp)
                 base = unwrap_optional(tp)
@@ -1015,12 +1027,34 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
 
 # Classes whose schema is being built, to stop self-referential types recursing.
 _SCHEMA_STACK: ContextVar[tuple[type, ...]] = ContextVar("cheema_schema_stack", default=())
+# While a document is built: the schema name given to each class, so two that share a name don't.
+_COMPONENT_NAMES: ContextVar[Optional[dict[type, str]]] = ContextVar("cheema_component_names", default=None)
+
+
+def component_name(cls: type) -> str:
+    """The class's schema name: its own name, or with its module added when another took that."""
+    names = _COMPONENT_NAMES.get()
+    if names is None:
+        return cls.__name__
+    found = names.get(cls)
+    if found is None:
+        taken = set(names.values())
+        found = cls.__name__
+        if found in taken:
+            found = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{cls.__module__}.{cls.__qualname__}")
+        number = 2
+        base = found
+        while found in taken:
+            found = f"{base}_{number}"
+            number += 1
+        names[cls] = found
+    return found
 
 
 def model_to_json_schema(model_cls: type[Model]) -> Dict[str, Any]:
     stack = _SCHEMA_STACK.get()
     if model_cls in stack:
-        return {"$ref": f"#/components/schemas/{model_cls.__name__}"}
+        return {"$ref": f"#/components/schemas/{component_name(model_cls)}"}
     token = _SCHEMA_STACK.set((*stack, model_cls))
     try:
         return _model_schema(model_cls)
@@ -1033,9 +1067,12 @@ def _model_schema(model_cls: type[Model]) -> Dict[str, Any]:
     required = []
     props = {}
     schema_by_alias = _get_schema_by_alias(model_cls)
+    class_var_fields = _model_config(model_cls).get("class_var_fields")
     for name, tp in annotations.items():
         base_tp, ann_fi = _split_annotated(tp)
         dv = getattr(model_cls, name, _MISSING)
+        if dv is _MISSING and not class_var_fields and _is_class_var(base_tp):
+            continue  # belongs to the class, and no client sends it
         fi = dv if isinstance(dv, FieldInfo) else ann_fi
         has_default = dv is not _MISSING and not isinstance(dv, FieldInfo)
         optional = is_optional(base_tp)
@@ -1072,7 +1109,7 @@ def type_to_schema(tp: Any, fi: Optional[FieldInfo]) -> Dict[str, Any]:
             for arg in members:
                 if isinstance(arg, type) and issubclass(arg, Model):
                     for tag in _discriminator_tags_for_arg(arg, fi.discriminator):
-                        mapping[str(tag)] = f"#/components/schemas/{arg.__name__}"
+                        mapping[str(tag)] = f"#/components/schemas/{component_name(arg)}"
             if mapping:
                 disc["mapping"] = mapping
             schema["discriminator"] = disc
