@@ -245,10 +245,11 @@ def test_a_paused_job_does_not_run_at_start():
 @pytest.mark.skipif(sys.version_info < (3, 14), reason="deferred annotations are Python 3.14+")
 def test_a_job_annotated_with_a_type_checking_name_can_be_added():
     space = {"__name__": "jobs_of_someone"}
-    exec(textwrap.dedent("""
+    source = textwrap.dedent("""
         def job(limit: OnlyForTheTypeChecker = None): ...
         def needs(limit: OnlyForTheTypeChecker): ...
-    """), space)
+    """)
+    exec(compile(source, "jobs", "exec", dont_inherit=True), space)  # this file's __future__ import would make text of them
     s = Scheduler()
     s.add(space["job"], Every(10))
     with pytest.raises(TypeError, match="limit"):
