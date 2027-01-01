@@ -171,3 +171,10 @@ def test_what_passes_cannot_read_another_table_on_sqlite():
         except LLMOutputError:
             continue
         assert "SECRET" not in str(db.execute(checked).fetchall()), query
+
+
+def test_parentheses_in_parentheses_give_an_answer():
+    body = "SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9"
+    check_sql(f"WITH RECURSIVE n(i) AS ((({body}))) SELECT * FROM n", tables=TABLES)
+    with pytest.raises(LLMOutputError):
+        check_sql("WITH RECURSIVE n(i) AS " + "(" * 2000 + body + ")" * 2000 + " SELECT * FROM n", tables=TABLES)

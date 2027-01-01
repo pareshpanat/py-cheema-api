@@ -407,24 +407,27 @@ def _sql_self_reads(tokens: list[tuple[str, str]], opening: int) -> Optional[int
     That is after its last ``UNION``. Before it, or without one, some databases read the real
     table of that name.
     """
-    depth, last, groups = 0, None, 0
-    for i in range(opening, len(tokens)):
-        if tokens[i] in _SQL_OPEN:
-            depth += 1
-            groups += depth == 2
-        elif tokens[i] in _SQL_CLOSE:
-            depth -= 1
-            if depth == 0:
-                if groups == 1 and tokens[opening + 1] == tokens[opening] and tokens[i - 1] == tokens[i]:
-                    return _sql_self_reads(tokens, opening + 1)  # the whole body in parentheses once more
-                return last
-        elif depth == 1:
-            groups = 2  # more than one group, as far as the line above is concerned
-            if tokens[i] == ("word", "union"):
-                # DuckDB doesn't count UNION BY NAME as recursive.
-                last = None if ("word", "by") in tokens[i + 1 : i + 3] else i
-            elif tokens[i] in (("word", "except"), ("word", "intersect")):
-                last = None
+    for start in range(opening, opening + 20):  # once more for each pair of parentheses around the whole body
+        depth, last, groups = 0, None, 0
+        for i in range(start, len(tokens)):
+            if tokens[i] in _SQL_OPEN:
+                depth += 1
+                groups += depth == 2
+            elif tokens[i] in _SQL_CLOSE:
+                depth -= 1
+                if depth == 0:
+                    if groups == 1 and tokens[start + 1] == tokens[start] and tokens[i - 1] == tokens[i]:
+                        break
+                    return last
+            elif depth == 1:
+                groups = 2  # more than one group, as far as the line above is concerned
+                if tokens[i] == ("word", "union"):
+                    # DuckDB doesn't count UNION BY NAME as recursive.
+                    last = None if ("word", "by") in tokens[i + 1 : i + 3] else i
+                elif tokens[i] in (("word", "except"), ("word", "intersect")):
+                    last = None
+        else:
+            return None
     return None
 
 
