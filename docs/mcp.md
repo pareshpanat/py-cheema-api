@@ -27,19 +27,23 @@ async def get_order(order_id: int, user=Depends(require_scopes("orders:read", us
     return await load_order(order_id)
 ```
 
-An agent connected to `/mcp` now sees one tool, `get_order`, that takes `order_id` and
-returns an `Order`. When it calls the tool, the endpoint sends `GET /orders/42` through the
-app with the agent's `Authorization` header, so a token without `orders:read` is refused
-exactly as it would be from a browser.
+An agent connected to `/mcp` now sees one tool, `get_order`, that takes `order_id` and returns an
+`Order`. When it calls the tool, the endpoint sends `GET /orders/42` through the app with the
+agent's `Authorization` header, so a token without `orders:read` is refused exactly as it would be
+from a browser. The call always runs this route, whatever the argument looks like. A value with a
+`/` needs a `{name:path}` parameter; for any other it is a tool error, as no HTTP request could
+carry it either.
 
 ## Choosing routes
 
-Nothing is exposed until you say so. A route joins in one of three ways:
+Nothing is exposed until you say so. A route joins in one of four ways:
 
 - `@mcp.expose()` on the route. It works above or below the route decorator.
 - `include=[...]`: route names or operation ids.
 - `include_tags=[...]`: every GET route with one of these tags.
 - `include_paths=[...]`: every GET route whose path matches a pattern such as `"/reports/*"`.
+
+A mark counts for the endpoint that made it; with several endpoints, mark the route with each.
 
 `exclude=[...]` keeps routes out, even when a tag or pattern includes them. A name in
 `include` or `exclude`, or a pattern in `include_paths`, that matches no route stops the app
@@ -61,6 +65,10 @@ on the route itself:
 
 ```python
 mcp = app.add_mcp("/mcp", allow_writes=True, auth=auth, resource_url=RESOURCE_URL)
+
+
+class Note(Model):
+    text: str
 
 
 @mcp.expose()
@@ -101,6 +109,7 @@ parameter, or takes a form or file body, can't be a tool.
 | 2xx with a JSON object | `structuredContent` with the object, plus the JSON as text |
 | 2xx with other JSON or text | the body as text |
 | 2xx with binary content | a short note with its size and type |
+| 3xx | a tool error that names the address |
 | 4xx or 5xx | a tool error (`isError: true`) with the status and body, so the agent can read why |
 
 Unknown or missing arguments come back as a tool error naming the arguments the tool takes.
@@ -150,7 +159,9 @@ async def order_items(order_id: int, db=Depends(get_db)):
     return await db.fetch_all("SELECT * FROM items WHERE order_id = ?", [order_id])
 ```
 
-- `{name}` parts of the URI make it a template; they are passed to the function.
+- `{name}` parts of the URI make it a template; they are passed to the function. They are
+  percent-decoded; an encoded `/` (`%2F`) is left as sent. A URI may be 8,192 characters long.
+- A `def` resource or prompt runs in a thread, as a `def` route does.
 - Lists, generators, DataFrames, Arrow tables and DB-API cursors stop at `max_rows` rows
   (1,000 by default). A cut reply says so in its `_meta` (`cheema/rowLimit`).
 - `mime_type="text/csv"` sends rows as CSV, with formula escaping on. Text and JSON come back
@@ -214,9 +225,9 @@ async def yearly_report(year: int, progress: Progress = Depends(mcp_progress)):
 - It does nothing over plain HTTP, or when the client didn't ask for progress.
 - The reply is plain JSON as before unless the tool reports something. Then it is a stream of
   server-sent events that ends with the result, with a keep-alive comment every 15 seconds.
-- A tool that takes `Depends(mcp_progress)` may run for `timeout` (30 seconds by default, raise
-  it on `add_mcp()`), even when the app's `request_timeout` (10 seconds by default) is shorter.
-  Other tools, and the same route over plain HTTP, keep the app's limit.
+- A route that takes `Depends(mcp_progress)` may run for `timeout` (30 seconds by default, raise it
+  on `add_mcp()`) as a tool, even when the app's `request_timeout` (10 seconds by default) is
+  shorter. Other routes, and the same route over plain HTTP, keep the app's limit.
 - A client that closes the stream stops the tool on 2026-07-28. On older protocol versions the
   call runs to the end, as that protocol asks.
 - Progress from tools on other servers (`add_remote()`, Genie, Cortex) is passed on.
@@ -308,17 +319,18 @@ endpoint itself. `env`, `threaddump`, `loggers`,
 `prometheus` and `admin` are never offered, because they show secrets, change log levels or
 repeat other tools. The actuator has to run on the app's own port.
 
-`add_jobs()` offers `list_scheduled_jobs` (trigger, next and last run, last status and error)
-and `get_job_queues` (waiting, running, done and failed counts). A tool with nothing behind it,
-such as `get_job_queues` in an app with no job queue, isn't offered. `allow_run=True` adds
-`run_scheduled_job`, which runs one job now and returns its status; it needs
-`allow_writes=True` on `add_mcp()`. `scheduler="name"` limits the tools to one scheduler.
+`add_jobs()` offers `list_scheduled_jobs` (trigger, next and last run, last status and error) and
+`get_job_queues` (waiting, running, done and failed counts). A tool with nothing behind it, such as
+`get_job_queues` in an app with no job queue, isn't offered. `allow_run=True` adds
+`run_scheduled_job`, which runs one job now and returns its status, or `running` when the job takes
+longer than the call may wait; the job then goes on. It needs `allow_writes=True` on `add_mcp()`.
+`scheduler="name"` limits the tools to one scheduler.
 
-`add_commands([...])` offers `@app.command()` functions by name, with `-` turned into `_`.
-Commands can change data, so this needs `allow_writes=True`. The arguments come from the
-function's parameters (those without a default are required), and the reply holds the
-command's result. A command that returns an `int` reports it as `exit_code`, and anything but
-0 comes back as a tool error.
+`add_commands([...])` offers `@app.command()` functions by name, with `-` turned into `_`. Commands
+can change data, so this needs `allow_writes=True`. The arguments come from the function's
+parameters (those without a default are required), and the reply holds the command's result. A
+command that returns an `int` reports it as `exit_code`, and anything but 0 comes back as a tool
+error. `sys.exit(n)` ends the command with that exit code.
 
 These tools are audited and limited like every other tool call.
 
@@ -328,6 +340,8 @@ The endpoint can also offer tools that live on another MCP server, so an agent c
 app reaches them with the same sign-in, audit log and limits as your own tools.
 
 ```python
+import os
+
 mcp = app.add_mcp("/mcp", auth=auth, resource_url="https://api.example.com/mcp")
 
 # Ask questions of a Databricks Genie space: genie_* tools
@@ -364,11 +378,12 @@ How it works:
   you vouch for it with `read_only=True` or `read_only=[names]`. Any other tool is offered only
   with `allow_writes=True` on `add_mcp()`, and skipped tools are logged as `mcp.remote_tool_skipped`.
 - Signing in to the other server: `token=` is sent as a bearer token. It can be a string, or a
-  function (async or not) that returns a fresh token, for OAuth tokens that expire. A function
-  that takes one argument gets the incoming `Request`, so the other server can answer as each user:
-  exchange the caller's identity for a token of their own there (OAuth token exchange or
-  on-behalf-of). The agent's own token is never passed on as it is, because it was issued for your
-  endpoint, not for the other server. Each token gets its own session and its own tool list.
+  function (async or not) that returns a fresh token, for OAuth tokens that expire. A function that
+  takes an argument (or only an optional one named `request`) gets the incoming `Request`, so the
+  other server can answer as each user: exchange the caller's identity for a token of their own
+  there (OAuth token exchange or on-behalf-of). The agent's own token is never passed on as it is,
+  because it was issued for your endpoint, not for the other server. Each token gets its own session
+  and its own tool list.
 - If the other server can't be reached, your own tools are still listed, the failure is logged as
   `mcp.remote_unavailable`, and a call returns a tool error. Listing waits at most 15 seconds, and
   after a failure the server isn't asked again for 30 seconds (the last good list is used).
@@ -378,8 +393,8 @@ How it works:
 - It uses only the standard library and speaks the `initialize` handshake (2025-11-25 and older),
   keeping the session id the server hands out.
 
-`add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_",
-timeout=120)` points at Databricks' managed MCP server for a Genie space
+`add_databricks_genie(space_id, *, host=None, token=None, connection=None, prefix="genie_", include="*", timeout=120, pin=True, pins=None)`
+points at Databricks' managed MCP server for a Genie space
 (`https://<workspace>/api/2.0/mcp/genie/<space_id>`). The space id is on the space's Settings tab,
 and a workspace admin has to turn on managed MCP servers. Pass `connection=` a
 `DatabricksSQLDatabase` to reuse its host and access token. Genie only reads data, so its tools are
@@ -387,9 +402,8 @@ offered as read-only (Databricks documents that it queries data and doesn't writ
 tool, `query_space_<space_id>`, takes a question and an optional `conversation_id` to continue a
 conversation, so it is offered as `genie_query_space_<space_id>`.
 
-`add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None,
-token_type=None, prefix="cortex_", read_only=None, timeout=900)` points at a
-Snowflake-managed MCP server made with `CREATE MCP SERVER`. Pass `connection=` a
+`add_snowflake_cortex(database, schema, server, *, account=None, token=None, connection=None, token_type=None, prefix="cortex_", include="*", read_only=None, timeout=900, pin=True, pins=None)`
+points at a Snowflake-managed MCP server made with `CREATE MCP SERVER`. Pass `connection=` a
 `SnowflakeDatabase` to reuse its account. Snowflake doesn't mark tools read-only, so name the ones
 that only read (Cortex Analyst and Cortex Search tools) in `read_only=[...]`. A SQL execution or
 agent tool needs `allow_writes=True`. The user behind the token needs a default warehouse, and a
@@ -424,8 +438,8 @@ off.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `max_result` | 256,000 bytes | Longer replies are cut, with a note saying so |
-| `timeout` | 30 seconds | Slower calls stop and return a tool error; the endpoint itself is allowed this long even when the app's `request_timeout` is shorter |
+| `max_result` | 256,000 bytes | Longer replies are cut, with a note saying so. A cut reply of a tool with an output schema is marked as an error, because clients refuse a success without its data |
+| `timeout` | 30 seconds | Slower calls stop and return a tool error. Functions offered with `@mcp.tool()`, `@mcp.resource()`, `add_ops()`, `add_jobs()` and `add_commands()`, prompts, and routes that report progress may run this long even when the app's `request_timeout` is shorter; other routes keep `request_timeout` |
 | `allowed_origins` | none | Requests with an `Origin` header are refused with 403 unless listed, which blocks DNS rebinding from web pages |
 | `forward_headers` | none | Extra request headers sent on to the route, such as `["x-tenant"]`; `Authorization` is always sent and `Cookie` never |
 
@@ -477,10 +491,11 @@ narrow them. Give `audience=` to `jwt_auth` too: a token that carries `aud` is r
   for them in one step. Other 403s, such as a role check, stay tool errors.
 - **Token refused by the route:** a 401 from the route becomes a 401 challenge.
 
-`auth` takes any callable that gets the `Request` and returns the caller, such as
-`jwt_auth(...)` or `oauth2_bearer(...)`; returning `None` or raising `HTTPError` refuses the
-request. The caller's `Authorization` header still goes to each route, which runs its own
-checks as usual.
+`auth` takes any function, plain or async, that gets the `Request` and returns the caller, such as
+`jwt_auth(...)` or `oauth2_bearer(...)`. It may have `Depends()` or `Security()` parameters.
+Returning `None`, `False` or a `Response`, or raising `HTTPError`, refuses the request with a
+challenge. The caller's `Authorization` header still goes to each route, which runs its own checks
+as usual.
 
 ### Built-in sign-in
 
@@ -489,6 +504,8 @@ endpoint's address: it finds the sign-in page, registers itself, sends its user 
 a token carrying that user's scopes and roles (OAuth 2.1 authorization code with PKCE).
 
 ```python
+import os
+
 from cheema import averify_password, require_scopes
 from cheema.mcp import OAuthSignIn
 
@@ -559,11 +576,20 @@ object with `async` `put`, `get` and `pop`.
 
 - Failed sign-ins lock out with a `LoginGuard` (pass `guard=` to set limits or share one).
   Behind a proxy, use `ProxyHeadersMiddleware` so it sees the caller's address.
-- App-wide `dependencies=` don't run on the sign-in routes. `CSRFMiddleware` is told to let
-  them through at startup.
+- App-wide `dependencies=` run on `/mcp` after its own sign-in, and not on the metadata and sign-in
+  routes. `CSRFMiddleware` is told to let them through at startup.
 - A browser-based client also needs `CORSMiddleware` for the token and registration calls.
 - Not included: client ID metadata documents, a token revocation endpoint, and signing in
   through another provider (use `auth=` with your identity provider for that).
+
+In a mounted app, add the authorization server metadata to the outer app too, because clients look
+for it at the root. For `resource_url="https://api.example.com/v1/mcp"`, mounted at `/v1`:
+
+```python
+@app.get("/.well-known/oauth-authorization-server/v1/mcp")
+def sign_in_metadata():
+    return sign_in.metadata()
+```
 
 For tests and local work, `fixed_token_auth(token)` from `cheema.mcp` accepts one fixed
 bearer token of 16 characters or more. The app logs `mcp.fixed_token_auth` as a warning at
@@ -651,8 +677,9 @@ a question:
 - **2026-07-28:** the stateless revision. Each request carries its version in `_meta`; the
   `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers must match the body or the
   request gets 400 with error `-32020`. `server/discover` lists the supported versions.
-- **2025-11-25, 2025-06-18 and 2025-03-26:** clients start with `initialize`. No session ids
-  are issued.
+- **2025-11-25, 2025-06-18 and 2025-03-26:** clients start with `initialize`. A session id is given
+  only to a client that can answer questions, when some route takes `Depends(mcp_elicit)`. JSON-RPC
+  batches (only in 2025-03-26) aren't accepted.
 
 Methods: `server/discover`, `initialize`, `ping` (older clients), `tools/list`,
 `tools/call`, and, when the server has them, `resources/list`, `resources/templates/list`,
