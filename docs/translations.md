@@ -29,6 +29,10 @@ async def hello(name: str, t: Translator = use_translator()):
     return {"message": t("greeting", name=name), "cart": t("cart.items", count=3), "locale": t.locale}
 ```
 
+The reply depends on the visitor's language. Behind a cache (`ResponseCacheMiddleware`, a CDN) say
+so with `response.headers["vary"] = "accept-language, cookie"` on the injected `Response`, and on a
+route with `cache=` use `RouteCache(vary=("accept-language",))`.
+
 ## How the language is picked
 
 1. `?lang=fr` in the query string.

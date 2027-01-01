@@ -18,7 +18,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 - `default=` on `Query`/`Header`/`Cookie`/`Form`/`File`/`Host`/`Body` for optional params (e.g. `Query(default=10)`)
 - `Annotated` style for every marker and `Depends`, including reusable aliases such as `CurrentUser = Annotated[User, Depends(get_user)]`
 - Built-in validation with `Model` + `field()` (supports `Annotated`, `Literal`, `Enum`, `datetime`, `UUID`, `Decimal`)
-- Native `Model`/`field()` validated data supports both `item["field"]` and `item.field` access
+- Native `Model`/`field()` validated data supports both `item["field"]` and `item.field` access; a field named like a dict method (`items`, `keys`, `get`, ...) is read as `item["items"]`
 - Optional Pydantic v2 compatibility (request/response models + OpenAPI schema integration when installed)
 
 ### Dependency injection
@@ -41,7 +41,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 - Sign-in helpers: scrypt password hashing (`hash_password`, `verify_password`), a new session id on sign-in (`request.rotate_session()`) and `LoginGuard`, which locks out repeated failed sign-ins and can record them in the audit log
 - Role and scope checks on routes: `require_roles("admin", user=auth)`, `require_scopes("orders:write")`, any-of or all-of, nested claims and role hierarchies, with scopes shown in OpenAPI
 - Audit events: `app.audit("order.refunded", target=42)` and `@app.audit.audited(...)`, kept in memory, logs, a JSON-lines file or SQLite, searchable at `/actuator/auditevents`
-- A security check in production (`CHEEMA_ENV=production` or a `prod` profile) that warns at startup about weak secrets, open CORS, public docs, MCP without auth and debug settings with the fix for each; opt in to refusing to start, auth on every route unless `@public`, security headers and a host check with `SecurityPolicy.strict()`; `cheema security main:app` runs the check in CI
+- A security check in production (`CHEEMA_ENV=production` or a `prod` profile) that warns at startup about weak secrets, open CORS, public docs, MCP without auth and debug settings with the fix for each; opt in to refusing to start, auth on every route unless `@public` and security headers with `SecurityPolicy.strict()`; `cheema security main:app` runs the check in CI
 - Security helpers you call or switch on: safe outbound requests that refuse private and cloud metadata addresses (`cheema.outbound.fetch`), webhook signature checks with replay protection for Stripe, GitHub, Slack and Standard Webhooks (`cheema.webhooks.verify_webhook`), upload checks with real file type detection, zip bomb limits and safe file names (`cheema.uploads`), secrets hidden in logs and error replies (`Cheema(redact_secrets=True)`) and a tamper-evident audit log (`AuditLog(chain=True)`)
 - Guards for apps that call a language model (`cheema.llm`): mark user and fetched text as untrusted, and check model output before it reaches SQL (`check_sql`), a command (`safe_argv`), a URL (`check_url`) or a page (`safe_html`), with `redact_secrets` for logs
 
@@ -64,7 +64,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 - Multipart/form-data parsing with `UploadFile`
 - Multipart hardening: per-file/part/field limits + upload spooling to disk
 - Static file mounting
-- File hardening: `ETag`/`If-None-Match` + byte range (`206`/`416`) support
+- File hardening: `ETag`/`If-None-Match` + byte range (`206`/`416`) and `If-Range` support
 - SPA fallback routing on `mount_static(..., spa_fallback=True)`, serving `index.html` for extensionless client-side routes while still 404ing missing real assets
 
 ### App lifecycle and state
@@ -122,7 +122,7 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ### Agent tools (MCP)
 - `app.add_mcp("/mcp")` serves chosen routes as Model Context Protocol tools for Claude and other AI agents, with no extra packages
-- Routes join with `@mcp.expose()`, `include=[...]`, `include_tags=[...]` or `include_paths=["/reports/*"]`, and `exclude=[...]` keeps routes out; nothing is exposed by default and only GET and HEAD routes can be tools
+- Routes join with `@mcp.expose()`, `include=[...]`, `include_tags=[...]` or `include_paths=["/reports/*"]`, and `exclude=[...]` keeps routes out; nothing is exposed by default, and only GET and HEAD routes can be tools unless you allow writes
 - Tool names, descriptions and input and output schemas come from the route, its docstring and the same code that builds OpenAPI
 - Each call runs through the app with the caller's `Authorization` header, so the route's auth, scopes, roles, validation, middleware and rate limits apply
 - Speaks MCP 2026-07-28 and the older `initialize` handshake (2025-03-26 to 2025-11-25), with Origin checks, reply size caps and call timeouts

@@ -19,7 +19,7 @@
 ## Runtime features
 - Streaming responses and background tasks
 - Conditional/range file serving
-- WebSocket routes with dependency injection
+- WebSocket routes with dependency injection; their `BackgroundTasks` run after the handler ends, unless it failed
 - ConnectionManager for groups and broadcast
 - Request/app mutable state via `request.state` and `app.state`
 - Lifespan resource registration with cleanup (`app.add_state_resource(...)`)
@@ -27,7 +27,8 @@
 - `@retry`, `@timeout`, `CircuitBreaker` and `@bulkhead` around calls to other services (see [Retry, timeout and circuit breaker](resilience.md))
 
 ## Security
-- API key / Bearer / JWT / OAuth2 dependencies
+- API key / Basic / Bearer / JWT / OAuth2 dependencies
+- Gates (`auth=`, `docs_auth=`) for mounted apps, the docs pages and ops endpoints (see [Role and scope checks](access-control.md#gates-auth))
 - WS token/JWT helpers
 - Trusted host and session middleware
 
@@ -98,4 +99,4 @@
 - Retry and backoff policy via `RetryPolicy`
 - Delay/schedule support (`delay_seconds` / `run_at`)
 - Idempotency keys on enqueue
-- Adapter hooks for Celery/RQ/Redis queue bridges
+- Adapter hooks for Celery/RQ/Redis queue bridges; RQ delays and schedules need `rq worker --with-scheduler`
