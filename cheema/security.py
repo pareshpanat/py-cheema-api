@@ -47,8 +47,17 @@ def _extract_bearer_token(req: Request, *, auto_error: bool) -> Optional[str]:
         raise HTTPError(401, "Invalid Authorization header")
     return parts[1].strip()
 
+# Headers that carry an API key. A reply to a request that sends one may be that caller's own,
+# so the response caches leave it alone, as they do for ``Authorization`` and ``Cookie``.
+_API_KEY_HEADERS: set[str] = {"x-api-key"}
+
+def api_key_headers() -> frozenset[str]:
+    """``x-api-key`` and every header name given to :func:`api_key_auth`, in lower case."""
+    return frozenset(_API_KEY_HEADERS)
+
 def api_key_auth(header_name: str = "x-api-key", *, scheme_name: str = "ApiKeyAuth", auto_error: bool = True):
     header_key = header_name.lower()
+    _API_KEY_HEADERS.add(header_key)
     async def _dep(req: Request):
         val = req.headers.get(header_key)
         if not val:
