@@ -17,6 +17,7 @@ changes unless you opt in with ``SecurityPolicy``:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -235,6 +236,50 @@ def _route_is_covered(app: Any, route: Any, policy: SecurityPolicy) -> bool:
     return any(_is_auth_call(c) for c in _route_calls(route))
 
 
+def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
+    """The types a JSON body of this route is checked against, by the handler and by its dependencies."""
+    from .coerce import is_body_type, is_model_type, strip_type
+    from .deps import callable_plan
+
+    names = route.request_body_param_names or {route.request_body_param_name}
+    pending: list[Any] = []
+    for spec in route.param_specs or ():
+        if spec.kind == "dep":
+            pending.append(spec.dep.call)
+        elif spec.name in names:
+            yield spec.annotation
+    seen: set[int] = set()
+    while pending:
+        call = pending.pop()
+        for _ in range(2):  # a request looks an override up twice, so a chain of two is followed
+            call = app.dependency_overrides.get(call, call)
+        if id(call) in seen:
+            continue
+        seen.add(id(call))
+        for spec in callable_plan(call):
+            if spec.kind == "dep":
+                pending.append(spec.dep.call)
+                continue
+            model_body = (
+                spec.kind == "auto" and spec.default is inspect.Parameter.empty and route.method in ("POST", "PUT", "PATCH", "DELETE")
+                and spec.name not in route.path_param_names and is_body_type(spec.annotation)
+            )
+            marked_body = app.validate_dependency_bodies and spec.kind == "param" and spec.param.source == "body"
+            if model_body or marked_body:
+                base = strip_type(spec.annotation)
+                yield base if isinstance(base, type) and is_model_type(base) else spec.annotation
+
+
+def _accepts_unchecked_values(app: Any, route: Any, memo: dict[type, bool]) -> bool:
+    """Whether the route's JSON body has ``Annotated`` values that only ``validate_annotated=True`` checks."""
+    from .models import unchecked_annotated
+
+    try:
+        return any(unchecked_annotated(tp, memo) for tp in _json_body_types(app, route))
+    except Exception:  # a type the walk can't follow: this is only a notice
+        return False
+
+
 def _middlewares(app: Any) -> list[Any]:
     stack = app.middleware
     return [*getattr(stack, "_asgi_mws", []), *getattr(stack, "_http_mws", [])]
@@ -385,6 +430,21 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
             "requests for any Host header are served",
             f"set {HOSTS_ENV_VAR}=api.example.com or SecurityPolicy(allowed_hosts=[...])",
         )
+    if not app.validate_annotated:
+        memo: dict[type, bool] = {}
+        loose = [
+            f"{r.method} {r.path}  ({getattr(r.handler, '__qualname__', r.name)})"
+            for r in app._routes
+            if not r.internal and r.method != "WS" and _accepts_unchecked_values(app, r, memo)
+        ]
+        if loose:
+            add(
+                "annotated_not_validated",
+                "warning",
+                f"{len(loose)} route(s) take Annotated values in the body that aren't checked, so wrong values reach the handler",
+                "pass Cheema(validate_annotated=True). Requests with wrong values are then refused with 422, so try your clients first",
+                loose,
+            )
     if not _has_middleware(app, RateLimitMiddleware):
         add(
             "no_rate_limit",

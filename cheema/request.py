@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 from urllib.parse import parse_qs
 
 from .errors import HTTPError
+from .models import _CHECK_ANNOTATED, _TEXT_BODY
 
 MAX_QUERY_FIELDS = 2048
 
@@ -683,6 +684,8 @@ class Request:
         ctype, _ = _parse_content_type(content_type)
         if not ctype:
             ctype = "application/json"
+        if _CHECK_ANNOTATED.get():
+            _TEXT_BODY.set(not (ctype == "application/json" or ctype.endswith("+json")))
         if ctype == "application/json" or ctype.endswith("+json"):
             return await self.json(receive)
         if ctype == "application/x-www-form-urlencoded":
