@@ -220,5 +220,6 @@
   "basic_auth",
   "HTTPBasicCredentials",
   "OAuth2PasswordRequestForm",
-  "BackgroundTasks"
+  "BackgroundTasks",
+  "Subscriber"
 ]
