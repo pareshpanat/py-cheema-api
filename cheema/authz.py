@@ -3,12 +3,15 @@
 The user comes from a dependency you already have (``jwt_auth(...)``, ``oauth2_bearer(...)``
 or your own ``get_current_user``), or from ``request.state.user`` when no dependency is given.
 Roles and scopes are read from a dict key or an attribute, which may be a dotted path such as
-``realm_access.roles``, and may hold a list or a space- or comma-separated string.
+``realm_access.roles``, and may hold a list or a space- or comma-separated string. A key that is
+the whole name, such as ``https://app.example.com/roles``, comes before a path. Enum members
+count by their value.
 """
 
 from __future__ import annotations
 
 import contextvars
+import enum
 from typing import Any, Callable, Iterable, Optional
 
 from .deps import Depends, _CheckedByCaller
@@ -26,7 +29,13 @@ def current_principal() -> Any:
     return _principal.get()
 
 
+def _name(value: Any) -> str:
+    return str(value.value if isinstance(value, enum.Enum) else value)
+
+
 def _lookup(principal: Any, path: str) -> Any:
+    if isinstance(principal, dict) and path in principal:
+        return principal[path]
     node = principal
     for part in path.split("."):
         if node is None:
@@ -38,19 +47,29 @@ def _lookup(principal: Any, path: str) -> Any:
     return node
 
 
-def roles_of(principal: Any, claim: str = "roles") -> set[str]:
-    """The set of names at ``claim`` in ``principal``: a list, set or tuple, or a string split on spaces and commas."""
+_NOT_HELD = {"", "false", "0", "no", "off"}  # how a token or a form may say so in {"admin": "false"}
+
+
+def _held(principal: Any, claim: str) -> list[Any]:
+    """The names at ``claim`` in ``principal``, as they are there."""
     value = _lookup(principal, claim)
     if value is None:
-        return set()
+        return []
+    if isinstance(value, enum.Enum):
+        return [value]
     if isinstance(value, str):
-        return {part for part in value.replace(",", " ").split() if part}
+        return value.replace(",", " ").split()
     if isinstance(value, dict):
-        return {str(k) for k, v in value.items() if v}
+        return [k for k, v in value.items() if v and not (isinstance(v, str) and v.strip().lower() in _NOT_HELD)]
     try:
-        return {str(v) for v in value}
+        return list(value)
     except TypeError:
-        return {str(value)}
+        return [value]
+
+
+def roles_of(principal: Any, claim: str = "roles") -> set[str]:
+    """The set of names at ``claim`` in ``principal``: a list, set or tuple, or a string split on spaces and commas."""
+    return {_name(v) for v in _held(principal, claim)}
 
 
 class RoleHierarchy:
@@ -60,7 +79,7 @@ class RoleHierarchy:
     """
 
     def __init__(self, includes: dict[str, Iterable[str]]):
-        self.includes = {str(k): tuple(str(r) for r in v) for k, v in includes.items()}
+        self.includes = {_name(k): tuple(_name(r) for r in v) for k, v in includes.items()}
 
     def expand(self, roles: Iterable[str]) -> set[str]:
         out: set[str] = set()
@@ -96,12 +115,14 @@ def _make_check(
 ) -> Callable[..., Any]:
     if not names:
         raise ValueError(f"require_{kind}() needs at least one name")
-    wanted = tuple(str(n) for n in names)
+    wanted = tuple(_name(n) for n in names)
 
     def held_and_missing(principal: Any) -> tuple[bool, list[str]]:
         # Called by hand, nothing looked the user up: ``principal`` is still ``Depends(user)``.
         try:
-            have = set() if isinstance(principal, Depends) else roles_of(principal, claim)
+            held = [] if isinstance(principal, Depends) else _held(principal, claim)
+            have = {_name(v) for v in held}
+            have.update(str(v) for v in held if isinstance(v, enum.Enum))  # a check may say "Role.ADMIN"
         except Exception:
             if kind != "scopes":
                 raise

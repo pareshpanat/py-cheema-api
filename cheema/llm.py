@@ -881,7 +881,7 @@ def _redact_value(value: Any, replacement: str, done: dict[int, Any]) -> Any:
             result = plain
         else:
             try:  # a namedtuple takes its items one by one
-                result = type(value)(*items) if hasattr(value, "_fields") else type(value)(items)  # type: ignore[call-arg]
+                result = type(value)(*items) if hasattr(value, "_fields") else type(value)(items)
             except Exception:
                 result = plain
     done[id(value)] = result
