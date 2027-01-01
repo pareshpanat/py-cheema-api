@@ -329,12 +329,10 @@ class GZipMiddleware:
 
             start_msg: Optional[dict[str, Any]] = None
             body_chunks: list[bytes] = []
-            stream_more = False
-
             passthrough = False
 
             async def capture_send(msg):
-                nonlocal start_msg, stream_more, passthrough
+                nonlocal start_msg, passthrough
                 msg_type = msg.get("type")
                 if msg_type == "http.response.start":
                     if _is_event_stream(msg):  # events must go out as they happen
@@ -347,14 +345,17 @@ class GZipMiddleware:
                     if passthrough:
                         await send(msg)
                         return
+                    if msg.get("more_body"):  # a stream isn't compressed, so don't hold it back
+                        passthrough = True
+                        await send(start_msg)
+                        await send(msg)
+                        return
                     body_chunks.append(bytes(msg.get("body", b"")))
-                    if msg.get("more_body"):
-                        stream_more = True
                     return
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if start_msg is None:
+            if passthrough or start_msg is None:
                 return
 
             raw = b"".join(body_chunks)
@@ -364,11 +365,11 @@ class GZipMiddleware:
             content_type = header_map.get(b"content-type", b"").decode("latin1").lower()
 
             should_skip = (
-                stream_more
-                or len(raw) < self.minimum_size
+                len(raw) < self.minimum_size
                 or b"content-encoding" in header_map
                 or status < 200
-                or status in (204, 304)
+                # 206: Content-Range counts the bytes as they are, so they can't be compressed.
+                or status in (204, 206, 304)
                 or content_type.startswith("text/event-stream")
             )
             if should_skip:
@@ -425,12 +426,10 @@ class CompressionMiddleware:
 
             start_msg: Optional[dict[str, Any]] = None
             body_chunks: list[bytes] = []
-            stream_more = False
-
             passthrough = False
 
             async def capture_send(msg):
-                nonlocal start_msg, stream_more, passthrough
+                nonlocal start_msg, passthrough
                 msg_type = msg.get("type")
                 if msg_type == "http.response.start":
                     if _is_event_stream(msg):  # events must go out as they happen
@@ -443,14 +442,17 @@ class CompressionMiddleware:
                     if passthrough:
                         await send(msg)
                         return
+                    if msg.get("more_body"):  # a stream isn't compressed, so don't hold it back
+                        passthrough = True
+                        await send(start_msg)
+                        await send(msg)
+                        return
                     body_chunks.append(bytes(msg.get("body", b"")))
-                    if msg.get("more_body"):
-                        stream_more = True
                     return
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if start_msg is None:
+            if passthrough or start_msg is None:
                 return
 
             raw = b"".join(body_chunks)
@@ -460,11 +462,11 @@ class CompressionMiddleware:
             content_type = header_map.get(b"content-type", b"").decode("latin1").lower()
 
             should_skip = (
-                stream_more
-                or len(raw) < self.minimum_size
+                len(raw) < self.minimum_size
                 or b"content-encoding" in header_map
                 or status < 200
-                or status in (204, 304)
+                # 206: Content-Range counts the bytes as they are, so they can't be compressed.
+                or status in (204, 206, 304)
                 or content_type.startswith("text/event-stream")
             )
             if should_skip:
@@ -643,26 +645,27 @@ class ResponseCacheMiddleware:
 
             start_msg: Optional[dict[str, Any]] = None
             body_chunks: list[bytes] = []
-            stream_more = False
-            complete = False  # a stream stopped because its client left has no last message
+            streaming = False
+            complete = False
 
             async def capture_send(msg):
-                nonlocal start_msg, stream_more, complete
+                nonlocal start_msg, streaming, complete
                 typ = msg.get("type")
                 if typ == "http.response.start":
                     start_msg = dict(msg)
                     return
                 if typ == "http.response.body":
-                    body_chunks.append(bytes(msg.get("body", b"")))
-                    if msg.get("more_body"):
-                        stream_more = True
-                    else:
+                    if not streaming and not msg.get("more_body"):
+                        body_chunks.append(bytes(msg.get("body", b"")))
                         complete = True
-                    return
+                        return
+                    if not streaming:  # a stream isn't stored, so don't hold it back
+                        streaming = True
+                        await send(start_msg)
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if start_msg is None:
+            if streaming or start_msg is None:
                 return
 
             status = int(start_msg.get("status", 200))
@@ -673,7 +676,6 @@ class ResponseCacheMiddleware:
             set_cookie = b"set-cookie" in header_map
             should_cache = (
                 complete
-                and not stream_more
                 and status in self.cache_statuses
                 and "no-store" not in cache_control
                 and "private" not in cache_control
