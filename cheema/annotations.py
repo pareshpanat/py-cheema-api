@@ -83,6 +83,26 @@ def has_later_names(ann: Any, _seen: Optional[set[int]] = None) -> bool:
     return any(has_later_names(a, seen) for a in args)
 
 
+def later_fields(ann: Any, _seen: Optional[set[int]] = None) -> list[str]:
+    """``Class.field`` for each field inside `ann` that names something not defined yet."""
+    seen = _seen if _seen is not None else set()
+    if isinstance(ann, type):
+        if id(ann) in seen or ann.__module__ in ("builtins", "typing") or hasattr(ann, "model_validate"):
+            return []
+        seen.add(id(ann))
+        found: list[str] = []
+        for name, field_type in inherited_annotations(ann).items():
+            if is_unresolved(field_type):
+                found.append(f"{ann.__name__}.{name}")
+            else:
+                found.extend(later_fields(field_type, seen))
+        return found
+    if is_unresolved(ann) or get_origin(ann) is Literal:
+        return []
+    args = get_args(ann)[:1] if get_origin(ann) is Annotated else get_args(ann)
+    return [name for arg in args for name in later_fields(arg, seen)]
+
+
 def resolve_name(ann: Any, fn: Any, localns: Optional[Mapping[str, Any]] = None) -> Any:
     """`ann` with its names looked up where `fn` was written; unchanged if they aren't there."""
     return _evaluate(ann, _globals_for(fn), localns)
