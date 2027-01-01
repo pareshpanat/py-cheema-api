@@ -8,6 +8,7 @@ from cheema import (
     CSVResponse,
     NDJSONResponse,
     SQLiteDatabase,
+    TestClient,
     bulkhead,
     use_database,
 )
@@ -216,3 +217,17 @@ def test_a_query_given_up_inside_a_loop_leaves_the_loop_alone(tmp_path, place):
         await db.close()
 
     asyncio.run(main())
+
+
+def test_a_backend_of_the_apps_own_may_hand_out_connections_of_another(tmp_path):
+    class PerTenant:
+        name = "main"
+
+        def __init__(self):
+            self.inner = _sqlite(tmp_path, "file")
+            self.connect, self.close, self.ping, self.acquire = self.inner.connect, self.inner.close, self.inner.ping, self.inner.acquire
+
+    db = PerTenant()
+    with TestClient(_app(db, REPLIES["ndjson"], "SELECT 1 AS x")) as client:
+        assert [client.get("/rows").text for _ in range(3)] == ['{"x":1}\n'] * 3
+        assert db.inner.info()["in_use"] == 0

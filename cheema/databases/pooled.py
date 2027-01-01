@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 import weakref
-from typing import Any, AsyncIterator, Callable, Coroutine, Optional
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Coroutine, Optional
 
 from .base import BaseDatabase, db_logger
 
@@ -322,7 +322,7 @@ class ThreadedConnection(PooledConnection):
                     link.dirty = link.dirty or not finished
                 db._record(sql, time.perf_counter() - spent, error)
 
-    async def _detached_rows(self, sql: str, params: Any, batch_size: int) -> AsyncIterator[dict[str, Any]]:
+    async def _detached_rows(self, sql: str, params: Any, batch_size: int) -> AsyncGenerator[dict[str, Any], None]:
         """Run the query, give the connection back, and read the result without it."""
         db = self._db
 

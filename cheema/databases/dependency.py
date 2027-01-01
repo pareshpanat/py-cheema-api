@@ -32,7 +32,7 @@ def _sources(result: Any) -> list[Any]:
     return [result, getattr(result, "content", None), getattr(getattr(result, "_rows", None), "source", None)]
 
 
-def _reply_reads(req: Request, db: Any, conn: Any) -> bool:
+def _reply_reads(req: Request, conn: Any) -> bool:
     """Whether the reply reads from ``conn`` itself: an ``iterate()`` that hasn't ended, or ``conn.raw``."""
     if not isinstance(conn, PooledConnection) or "cheema.handler_result" not in req.scope or req.scope.get("cheema.handler_error") is not None:
         return False
@@ -47,7 +47,7 @@ def _reply_reads(req: Request, db: Any, conn: Any) -> bool:
         return streamed
     if not conn._link.raw_read:
         return False
-    tables = [s for s in _sources(result) if is_table(s)]
+    db, tables = conn._db, [s for s in _sources(result) if is_table(s)]
     if db._detaches:  # it can be read next to what others do
         db._readers.update(tables)
         return False
@@ -55,8 +55,9 @@ def _reply_reads(req: Request, db: Any, conn: Any) -> bool:
     return bool(tables) or (streamed and db._lends)
 
 
-async def _keep_for_reply(req: Request, db: Any, conn: Any) -> None:
+async def _keep_for_reply(req: Request, conn: Any) -> None:
     """Give ``conn`` back once the reply has been sent, instead of now."""
+    db = conn._db  # the database added to the app may be a wrapper of its own around this one
     await db._lend(conn._link)
     conn._kept = True
     reads = [ref() for ref in conn._reads]
@@ -144,8 +145,8 @@ def use_database(name: str = "main", *, transaction: bool = False):
                     try:
                         yield conn
                     finally:
-                        if _reply_reads(req, db, conn):
-                            await _keep_for_reply(req, db, conn)
+                        if _reply_reads(req, conn):
+                            await _keep_for_reply(req, conn)
                     return
                 tx = conn.transaction()
                 await tx.__aenter__()
@@ -174,7 +175,7 @@ def use_database(name: str = "main", *, transaction: bool = False):
                         except BaseException as raised:
                             if raised is not error:
                                 raise
-                    if _reply_reads(req, db, conn):
-                        await _keep_for_reply(req, db, conn)
+                    if _reply_reads(req, conn):
+                        await _keep_for_reply(req, conn)
 
     return Depends(_dep)
