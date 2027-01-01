@@ -2543,8 +2543,10 @@ class Cheema:
             if self._migrations is not None and self._migrate_at_startup:
                 await timed("migrations", self._run_startup_migrations)
             await timed("lifespan", self._enter_lifespan)
+            handlers_ran = False
             try:
                 await timed("startup_handlers", lambda: self._run_event_handlers(self._startup_handlers))
+                handlers_ran = True
                 await timed("mounts", self._startup_mounts)
                 await timed("job_workers", self._start_job_workers)
                 if self._after_startup and self._run_after_startup:
@@ -2561,7 +2563,15 @@ class Cheema:
                 try:
                     await self._shutdown_mounts()
                 finally:
-                    await self._exit_lifespan()
+                    try:
+                        if handlers_ran:
+                            for fn in self._shutdown_handlers:
+                                try:
+                                    await call_callable(fn)
+                                except Exception:
+                                    pass  # the error that stopped the startup is the one to show
+                    finally:
+                        await self._exit_lifespan()
                 raise
         except BaseException:
             try:
@@ -2629,22 +2639,19 @@ class Cheema:
 
     async def _invoke_resource_factory(self, fn: Callable[..., Any]):
         try:
-            sig = signature(fn)
-            if len(sig.parameters) == 0:
-                return await call_callable(fn)
-            return await call_callable(fn, self)
-        except (TypeError, ValueError):
-            return await call_callable(fn, self)
+            takes_app = len(signature(fn).parameters) > 0
+        except (TypeError, ValueError):  # a builtin that can't be looked at
+            takes_app = True
+        return await (call_callable(fn, self) if takes_app else call_callable(fn))
 
     async def _invoke_resource_cleanup(self, fn: Callable[..., Any], value: Any):
         try:
             sig = signature(fn)
-            n = len(sig.parameters)
-            if n <= 1:
-                return await call_callable(fn, value)
-            return await call_callable(fn, value, self)
+            sig.bind(value, self)
+            takes_app = len(sig.parameters) > 1
         except (TypeError, ValueError):
-            return await call_callable(fn, value)
+            takes_app = False
+        return await (call_callable(fn, value, self) if takes_app else call_callable(fn, value))
 
     async def _startup_state_resources(self):
         self._state_resource_values = []
