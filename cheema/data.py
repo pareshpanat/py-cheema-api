@@ -304,10 +304,12 @@ def _quoted(cell: str, original: Any) -> str:
 
 
 def _without_formulas(cells: list[Any], originals: Sequence[Any]) -> list[Any]:
-    for index, cell in enumerate(cells):
+    for cell in cells:  # most rows have none, and this runs for every one
         if isinstance(cell, str) and cell[:1] in _FORMULA_STARTS:
-            cells[index] = _quoted(cell, originals[index])
-    return cells
+            break
+    else:
+        return cells
+    return [_quoted(c, o) if isinstance(c, str) and c[:1] in _FORMULA_STARTS else c for c, o in zip(cells, originals)]
 
 
 def _own_cell(value: Any, encoders: Optional[dict[type, Encoder]], own: dict[type, Encoder]) -> Any:
