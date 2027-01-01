@@ -767,6 +767,13 @@ def _redact_query(query: str, names: frozenset) -> str:
 _CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
+def one_line(text: str) -> str:
+    """``text`` with its control characters escaped."""
+    if text.isprintable():
+        return text
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}" if ord(m.group()) < 256 else f"\\u{ord(m.group()):04x}", text)
+
+
 def _full_path(scope: Mapping[str, Any]) -> str:
     """The path the client asked for, with ``root_path`` in front once, whether or not ``path`` holds it."""
     root, path = scope.get("root_path") or "", scope.get("path", "")
@@ -886,9 +893,7 @@ class LoggingMiddleware:
             "protocol": "HTTP/" + str(scope.get("http_version", "1.1")),
         }
         level = logging.ERROR if status_code >= 500 else logging.INFO
-        message = f'{method} {path}{"?" + query if query else ""} {status_code} {duration_ms:.1f}ms'
-        if not message.isprintable():
-            message = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}" if ord(m.group()) < 256 else f"\\u{ord(m.group()):04x}", message)
+        message = one_line(f'{method} {path}{"?" + query if query else ""} {status_code} {duration_ms:.1f}ms')
         extra: dict[str, Any] = {"http": http}
         if error is not None:
             extra["error_kind"] = type(error).__name__

@@ -90,6 +90,7 @@ from .logs import (
     error_logger,
     install_log_redaction,
     log_event,
+    one_line,
 )
 from .middleware import MiddlewareStack
 from .models import (
@@ -539,6 +540,17 @@ def _trim_result(returned: Any, reply: Any, trim: _ReplyTrim, response_class: Op
             yield one(row)
 
     return rows()
+
+
+def _own_response(response: Response) -> Response:
+    """A copy for one request: a handler may return the same object each time, and the cookies,
+    headers and tasks that a request adds must not reach the next visitor."""
+    try:
+        own = copy.copy(response)
+        own.headers = copy.copy(response.headers)
+    except Exception:  # a class of the app's own that can't be copied
+        return response
+    return own
 
 
 def _default_class_for(response_class: Any, result: Any) -> Optional[type]:
@@ -2755,7 +2767,7 @@ class Cheema:
     def _log_unhandled(self, req: Request | WebSocket, exc: BaseException) -> None:
         if error_logger.isEnabledFor(40):
             method = req.scope.get("method") or "WS"
-            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, method, req.path, exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
+            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, method, one_line(req.path), exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
 
     async def _error_reply(self, req: Request, exc: Exception) -> Response:
         """The reply to an error. One that an exception handler raises itself is answered too."""
@@ -3192,6 +3204,7 @@ class Cheema:
 
     def _to_response(self, result:Any, req: Optional[Request]=None, status_code_override: Optional[int]=None, response_class_override: Optional[type]=None)->Response:
         if isinstance(result, Response):
+            result = _own_response(result)
             if isinstance(result, FileResponse) and req is not None:
                 result.prepare_for_request(req.headers, method=req.method)
             return result
