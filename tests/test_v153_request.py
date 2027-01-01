@@ -141,6 +141,15 @@ def raw_get(app, path, headers, type_="http"):
     return sent[0]["status"], sent[1]["body"]
 
 
+def test_cookies_do_not_use_the_slow_unquote_of_older_pythons(monkeypatch):
+    def slow(value):
+        raise AssertionError("quadratic before Python 3.11.10 and 3.12.6")
+
+    monkeypatch.setattr("http.cookies._unquote", slow)
+    assert _cookie_value('"a b\\"c\\\\d\\073"') == 'a b"c\\d;'
+    assert len(_cookie_value('"' + '\\"' * 30_000 + '"')) == 30_000
+
+
 def test_cookies_may_come_on_several_lines():
     app = cookie_app()
     app.use_asgi(SessionMiddleware("s" * 40))

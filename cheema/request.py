@@ -108,11 +108,15 @@ def note_csrf_read(scope: dict) -> None:
         state["csrf_read"] = True
 
 
+_COOKIE_ESCAPE = re.compile(r"\\(?:([0-3][0-7][0-7])|(.))")
+
+
 def _cookie_value(raw: str) -> str:
     """Undo the quotes and escapes of a value ``set_cookie()`` wrote, and only of such a value."""
     if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
         return raw
-    value = http.cookies._unquote(raw)
+    # Not http.cookies._unquote(), which takes seconds for a long value on older Python versions.
+    value = _COOKIE_ESCAPE.sub(lambda m: chr(int(m[1], 8)) if m[1] else m[2], raw[1:-1])
     return value if http.cookies._quote(value) == raw else raw
 
 
