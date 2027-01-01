@@ -11,7 +11,14 @@ from typing import Annotated, Any, Callable, Dict, Set, Union, get_args, get_ori
 from uuid import UUID
 
 from .coerce import is_body_type, is_model_type, model_params, strip_type
-from .deps import _BODY_METHODS, Param, ParamSpec, callable_plan
+from .deps import (
+    _BODY_METHODS,
+    Param,
+    ParamSpec,
+    _is_list_annotation,
+    _without_annotated,
+    callable_plan,
+)
 from .logs import log_event
 from .models import (
     _COMPONENT_NAMES,
@@ -283,6 +290,8 @@ def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], na
                 ann = p.annotation
             if kind in ("form", "file"):
                 schema = _schema_for_param(ann, components, seen)
+                if kind == "form":
+                    schema = _as_read(schema, ann)
                 if p.kind == "param" and p.param is not None and p.param.schema:
                     schema = dict(p.param.schema)
                 elif p.kind == "param" and p.param is not None:
@@ -293,7 +302,7 @@ def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], na
                 if _spec_required(p):
                     form_required.append(param_name)
                 continue
-            schema = model_ref_any(ann)
+            schema = _as_read(model_ref_any(ann), ann)
             if p.kind == "param" and p.param is not None and p.param.schema:
                 schema = dict(p.param.schema)
             elif p.kind == "param" and p.param is not None:
@@ -599,6 +608,14 @@ def _schema_for_param(tp: Any, components: dict[str, Any], seen: set[type]):
 
 
 _NUMBER_KEYS = (("gt", "exclusiveMinimum"), ("ge", "minimum"), ("lt", "exclusiveMaximum"), ("le", "maximum"))
+
+
+def _as_read(schema: dict[str, Any], ann: Any) -> dict[str, Any]:
+    """The schema of a query, header, cookie or form parameter. Only ``list[...]`` takes several
+    values; a plain ``list``, a set or a tuple is handed the text of one."""
+    if schema.get("type") == "array" and not _is_list_annotation(_without_annotated(ann)):
+        return {"type": "string"}
+    return schema
 
 
 def _apply_param_constraints(schema: dict[str, Any], param: Param) -> dict[str, Any]:
