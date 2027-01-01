@@ -567,9 +567,13 @@ def _response_class_options(response_class: type) -> tuple[bool, int]:
 
 
 def _head_only(response: Response) -> Response:
-    """The status and headers of a GET reply, for an automatic HEAD."""
+    """The status and headers of a GET reply, for a HEAD request."""
     if isinstance(response, FileResponse):
-        return response
+        if type(response).send is not FileResponse.send:  # a subclass that sends its own way
+            return response
+        if response.status not in (204, 304) and not any(k.lower() == b"content-length" for k, _ in response.headers or []):
+            response._set_base_headers()
+        return Response(status=response.status, headers=list(response.headers or []), body=b"", background=response.background)
     headers = list(response.headers or [])
     if type(response).send is Response.send and response.status not in (204, 304) and not any(k.lower() == b"content-length" for k, _ in headers):
         headers.append((b"content-length", str(len(bytes(response.body))).encode("ascii")))
@@ -2695,21 +2699,58 @@ class Cheema:
             value = await call_callable(fn, req, exc)
             return self._to_response(value, req=req)
         if isinstance(exc, HTTPError):
-            extra = error_headers(exc)
-            message, detail = exc.message, exc.detail
-            if self._redact_secrets:
-                from .llm import redact_value
-
-                message, detail = redact_value(message), redact_value(detail)
-            if self._problem_details:
-                payload = problem_from_error(exc.status, message, detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
-                return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
-            return JSONResponse({"error":message,"detail":detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
+            return self._http_error_reply(req, exc)
+        status, message = 500, "Internal Server Error"
         if isinstance(exc, TimeoutError):
-            return self._error_response(408, "Request Timeout", req.path)
+            status, message = 408, "Request Timeout"
+        if status == 500 or not req.scope.get("cheema.timed_out"):  # the app's own timeout is an error too
+            self._log_unhandled(req, exc)
+        by_status = self._exception_handlers.get(status)
+        if by_status is not None:
+            value = await call_callable(by_status, req, exc)
+            return self._to_response(value, req=req, status_code_override=status)
+        return self._error_response(status, message, req.path)
+
+    def _http_error_reply(self, req: Request, exc: HTTPError) -> Response:
+        extra = error_headers(exc)
+        message, detail = exc.message, exc.detail
+        if self._redact_secrets:
+            from .llm import redact_value
+
+            message, detail = redact_value(message), redact_value(detail)
+        if self._problem_details:
+            payload = problem_from_error(exc.status, message, detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
+            return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
+        return JSONResponse({"error":message,"detail":detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
+
+    def _log_unhandled(self, req: Request | WebSocket, exc: BaseException) -> None:
         if error_logger.isEnabledFor(40):
-            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, req.method, req.path, exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
+            method = req.scope.get("method") or "WS"
+            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, method, req.path, exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
+
+    async def _error_reply(self, req: Request, exc: Exception) -> Response:
+        """The reply to an error. One that an exception handler raises itself is answered too."""
+        try:
+            return await self._handle_exception(req, exc)
+        except Exception as raised:
+            error = raised
+        try:
+            if isinstance(error, HTTPError):
+                if isinstance(exc, HTTPError):  # its handler passed the error on, or chose another
+                    return self._http_error_reply(req, error)
+                return await self._handle_exception(req, error)
+        except Exception as raised:
+            error = raised
+            if isinstance(error, HTTPError):
+                return self._http_error_reply(req, error)
+        self._log_unhandled(req, error)
         return self._error_response(500, "Internal Server Error", req.path)
+
+    async def _refuse(self, req: Request, status: int, message: str) -> Response:
+        """An error the app itself answers with, through ``exception_handler(status)`` when there is one."""
+        if status in self._exception_handlers:
+            return await self._handle_exception(req, HTTPError(status, message))
+        return self._error_response(status, message, req.path)
 
     def _error_response(self, status: int, message: str, path: Optional[str] = None) -> Response:
         if self._problem_details:
@@ -2775,14 +2816,12 @@ class Cheema:
                     if not any(k.lower() == b"allow" for k, _ in response.headers or []):
                         response.headers = [*list(response.headers or []), (b"allow", ", ".join(sorted(allowed)).encode("latin1"))]
                     return response
-            if 404 in self._exception_handlers:
-                return await self._handle_exception(req, HTTPError(404, "Not Found"))
-            return self._error_response(404, "Not Found", req.path)
+            return await self._refuse(req, 404, "Not Found")
         req.path_params=m.params
         route=m.handler
         if route is not None and not route.path_param_names and req.path != route.path:
             req.scope["cheema.route"] = "__unmatched__"
-            return self._error_response(404, "Not Found", req.path)
+            return await self._refuse(req, 404, "Not Found")
         req.scope["cheema.route"] = route.path if route is not None else req.path
         cache_state = None
         response_class: Optional[type] = None
@@ -3279,65 +3318,61 @@ class Cheema:
         req=Request(scope, multipart_limits=self._multipart_limits)
         self._inflight_http += 1
         self._drain_event.clear()
-        # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
-        async with (nullcontext() if "cheema.mcp_call" in scope else self._sem):
-            try:
-                limit = self.request_timeout
-                if self._path_timeouts:
-                    path = scope.get("path", "")
-                    root = scope.get("root_path", "")
-                    if root and path.startswith(root):
-                        path = path[len(root):] or "/"
-                    longer = self._path_timeouts.get(path)
-                    if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
-                        limit = max(limit, longer)
-                agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
-                if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
-                    limit = max(limit, agent_call["timeout"])
-                if limit is None or limit <= 0:
-                    resp=await self._http_handler(req, receive, send)
-                else:
-                    async with asyncio.timeout(limit):  # without the cost of a wrapping context manager
-                        resp=await self._http_handler(req, receive, send)
-            except Exception as exc:
-                resp=await self._handle_exception(req, exc)
-            except BaseException:
-                # An agent's tool call stopped to ask its user something; the MCP endpoint
-                # reads the question and ignores this reply.
-                call = scope.get("cheema.mcp_call")
-                state = call.get("state") if isinstance(call, dict) else None
-                if state is not None and state.stopped:
-                    resp = Response(status=409, headers=[(b"content-length", b"0")], body=b"")
-                else:
-                    # A cancelled request (a tool call that timed out or was abandoned) is no
-                    # longer in flight; shutdown must not wait for it.
-                    self._inflight_http -= 1
-                    if self._inflight_http <= 0:
-                        self._drain_event.set()
+        try:
+            # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
+            async with (nullcontext() if "cheema.mcp_call" in scope else self._sem):
+                failed: Optional[BaseException] = None
+                clock = None
+                try:
+                    try:
+                        limit = self.request_timeout
+                        if self._path_timeouts:
+                            longer = self._path_timeouts.get(scope.get("path", ""))
+                            if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
+                                limit = max(limit, longer)
+                        agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
+                        if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
+                            limit = max(limit, agent_call["timeout"])
+                        if limit is None or limit <= 0:
+                            resp=await self._http_handler(req, receive, send)
+                        else:
+                            async with asyncio.timeout(limit) as clock:  # without the cost of a wrapping context manager
+                                resp=await self._http_handler(req, receive, send)
+                    except Exception as exc:
+                        if clock is not None and clock.expired():
+                            scope["cheema.timed_out"] = True
+                        resp=await self._error_reply(req, exc)
+                    except BaseException:
+                        # An agent's tool call stopped to ask its user something; the MCP endpoint
+                        # reads the question and ignores this reply.
+                        call = scope.get("cheema.mcp_call")
+                        state = call.get("state") if isinstance(call, dict) else None
+                        if state is None or not state.stopped:
+                            raise
+                        resp = Response(status=409, headers=[(b"content-length", b"0")], body=b"")
+                    if scope.get("cheema.head_only") or (isinstance(resp, FileResponse) and req.method == "HEAD"):
+                        resp = _head_only(resp)
+                    stop = await self._stops_with_client(resp, req, receive) if isinstance(resp, StreamingResponse) else None
+                    if stop is None:
+                        await resp.send(send)
+                    else:
+                        watch, quiet, linger = stop
+                        gone = None
+                        if watch is not None:
+                            gone = scope["cheema.client_gone"] = asyncio.Event()
+                        await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger, gone=gone)
+                except BaseException as exc:
+                    failed = exc
                     raise
-            failed: Optional[BaseException] = None
-            try:
-                if req.scope.get("cheema.head_only"):
-                    resp = _head_only(resp)
-                stop = await self._stops_with_client(resp, req, receive) if isinstance(resp, StreamingResponse) else None
-                if stop is None:
-                    await resp.send(send)
-                else:
-                    watch, quiet, linger = stop
-                    gone = None
-                    if watch is not None:
-                        gone = req.scope["cheema.client_gone"] = asyncio.Event()
-                    await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger, gone=gone)
-            except BaseException as exc:
-                failed = exc
-                raise
-            finally:
-                deferred = req.scope.pop("cheema.deferred_cleanups", None)
-                if deferred:
-                    await run_cleanups(deferred, failed)
-                self._inflight_http -= 1
-                if self._inflight_http <= 0:
-                    self._drain_event.set()
+                finally:
+                    deferred = scope.pop("cheema.deferred_cleanups", None)
+                    if deferred:
+                        await run_cleanups(deferred, failed)
+        finally:
+            # Also for a request cancelled while it waits for a slot: shutdown must not wait for it.
+            self._inflight_http -= 1
+            if self._inflight_http <= 0:
+                self._drain_event.set()
 
     async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> Optional[tuple[Any, float, float]]:
         """Whether to stop ``resp`` when its client leaves. ``None`` is no. Else what to watch the
@@ -3397,20 +3432,35 @@ class Cheema:
             ws.scope["cheema.handler_error"] = exc
             await ws.close(1008)
             return
+        finished = False
         try:
             call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
             await call_callable(route.handler, **call_kwargs)
+            finished = True
         except HTTPError as exc:
             ws.scope["cheema.handler_error"] = exc
             await ws.close(1008)
         except Exception as exc:
             ws.scope["cheema.handler_error"] = exc
+            finished = _client_left(ws, exc)
+            if not finished:
+                self._log_unhandled(ws, exc)
             await ws.close(1011)
         finally:
-            if self.dependency_cleanup:
-                await run_cleanups(cleanups, ws.scope.get("cheema.handler_error"))
-            else:
-                await close_dependencies(cleanups, ws.scope.get("cheema.handler_error"))
+            try:
+                if self.dependency_cleanup:
+                    await run_cleanups(cleanups, ws.scope.get("cheema.handler_error"))
+                else:
+                    await close_dependencies(cleanups, ws.scope.get("cheema.handler_error"))
+            finally:
+                tasks = ws.scope.get("cheema.background")
+                if finished and tasks is not None and tasks.tasks:
+                    # The client has left, or is told so first: a task may take long.
+                    try:
+                        if not ws.closed:
+                            await ws.close(1000)
+                    finally:
+                        await tasks()
         if not ws.closed:
             await ws.close(1000)
 
@@ -3419,11 +3469,15 @@ class Cheema:
         if kind not in ("http", "websocket"):
             return True, None
         req = Request(scope, multipart_limits=self._multipart_limits)
+        result: Any = False
+        error: Optional[Exception] = None
         try:
             result = await ask_gate(gate, req)
-        except HTTPError as exc:
-            result = exc
-        if result is not False and not isinstance(result, (HTTPError, Response)):
+        except Exception as exc:
+            if kind != "http" and not isinstance(exc, HTTPError):
+                raise
+            error = exc
+        if error is None and result is not False and not isinstance(result, Response):
             return True, result
         if kind == "websocket":
             message = await receive()
@@ -3432,8 +3486,8 @@ class Cheema:
             return False, None
         if isinstance(result, Response):
             resp = self._to_response(result, req=req)
-        elif isinstance(result, HTTPError):
-            resp = await self._handle_exception(req, result)
+        elif error is not None or 401 in self._exception_handlers:
+            resp = await self._error_reply(req, error or HTTPError(401, "Unauthorized"))
         else:
             resp = self._error_response(401, "Unauthorized", req.path)
         await resp.send(send)
@@ -3527,6 +3581,17 @@ def _scope_host(scope: dict) -> str:
             host = v.decode("latin1").split(":", 1)[0].strip().lower()
             return host
     return ""
+
+def _client_left(ws: WebSocket, exc: Exception) -> bool:
+    """Whether a WebSocket handler stopped because the connection ended, which is no error."""
+    if type(exc).__name__ == "ClientDisconnected":  # what uvicorn raises from a send
+        return True
+    if not ws.closed:
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError)):  # receive_with_idle_timeout() closes and raises
+        return True
+    return isinstance(exc, RuntimeError) and ("WebSocket disconnected" in str(exc) or "websocket.close" in str(exc))
+
 
 def _host_matches(pattern: str, host: str) -> bool:
     if not pattern:
