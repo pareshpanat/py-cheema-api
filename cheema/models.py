@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import copy
+import math
 import re
 import types
+from collections import deque
+from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, is_dataclass
 from dataclasses import fields as dataclass_fields
@@ -28,9 +32,14 @@ from .annotations import (
     inherited_annotations,
     is_unresolved,
     names_state,
+    signature,
 )
 from .errors import HTTPError
-from .pydantic_compat import is_pydantic_model_class, validate_pydantic_model
+from .pydantic_compat import (
+    is_pydantic_model_class,
+    is_pydantic_model_instance,
+    validate_pydantic_model,
+)
 
 _MISSING = object()
 
@@ -73,7 +82,8 @@ def field_validator(*field_names: str, mode: str = "after"):
         raise ValueError("field_validator mode must be 'before' or 'after'")
 
     def deco(fn):
-        fn.__cheema_field_validator__ = {"fields": tuple(field_names), "mode": mode}
+        # ``@classmethod`` below this decorator: the mark has to be on the function inside it.
+        getattr(fn, "__func__", fn).__cheema_field_validator__ = {"fields": tuple(field_names), "mode": mode}
         return fn
 
     return deco
@@ -85,7 +95,7 @@ def model_validator(*, mode: str = "after"):
         raise ValueError("model_validator mode must be 'before' or 'after'")
 
     def deco(fn):
-        fn.__cheema_model_validator__ = {"mode": mode}
+        getattr(fn, "__func__", fn).__cheema_model_validator__ = {"mode": mode}
         return fn
 
     return deco
@@ -197,41 +207,128 @@ def _reply_only_fields(model_cls: type[Model]) -> dict[str, Any]:
     return {n: t for n, t in inherited_annotations(model_cls).items() if n not in own and not _is_class_var(t)}
 
 
-def _invoke_callable(fn, *args):
+def _bind_validator(fn: Any, model_cls: type[Model]) -> Any:
+    """``fn`` as a call with the value alone, whether or not it was written with a ``cls`` first."""
+    if isinstance(fn, classmethod):
+        return fn.__get__(None, model_cls)
+    if isinstance(fn, staticmethod):
+        fn = fn.__func__
     try:
-        return fn(*args)
-    except TypeError:
-        if len(args) >= 2:
-            return fn(*args[1:])
-        raise
+        signature(fn).bind(model_cls, None)
+    except (TypeError, ValueError):  # it takes the value only, or is a builtin that doesn't say
+        return fn
+    return lambda value: fn(model_cls, value)
+
+
+def _marked_functions(model_cls: type[Model], mark: str) -> list[tuple[Any, dict[str, Any]]]:
+    """The validators of a model and its parents, parents' first.
+
+    Each counts once, and one that a subclass defines again is replaced.
+    """
+    found: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for cls in reversed(model_cls.__mro__):
+        for name in sorted(vars(cls)):
+            obj = vars(cls)[name]
+            meta = getattr(getattr(obj, "__func__", obj), mark, None)
+            if not isinstance(meta, dict):
+                continue
+            found.pop(name, None)
+            found[name] = (_bind_validator(obj, model_cls), meta)
+    return list(found.values())
 
 
 def _collect_field_validators(model_cls: type[Model]):
     out: dict[str, dict[str, list[Any]]] = {}
-    for cls in reversed(model_cls.__mro__):
-        for name in dir(cls):
-            obj = getattr(cls, name, None)
-            meta = getattr(obj, "__cheema_field_validator__", None)
-            if not isinstance(meta, dict):
-                continue
-            mode = meta.get("mode", "after")
-            for field_name in meta.get("fields", ()):
-                bucket = out.setdefault(field_name, {"before": [], "after": []})
-                bucket[mode].append(obj)
+    for fn, meta in _marked_functions(model_cls, "__cheema_field_validator__"):
+        for field_name in meta.get("fields", ()):
+            bucket = out.setdefault(field_name, {"before": [], "after": []})
+            bucket[meta.get("mode", "after")].append(fn)
     return out
 
 
 def _collect_model_validators(model_cls: type[Model]):
-    out = {"before": [], "after": []}
-    for cls in reversed(model_cls.__mro__):
-        for name in dir(cls):
-            obj = getattr(cls, name, None)
-            meta = getattr(obj, "__cheema_model_validator__", None)
-            if not isinstance(meta, dict):
-                continue
-            mode = meta.get("mode", "after")
-            out[mode].append(obj)
+    out: dict[str, list[Any]] = {"before": [], "after": []}
+    for fn, meta in _marked_functions(model_cls, "__cheema_model_validator__"):
+        out[meta.get("mode", "after")].append(fn)
     return out
+
+
+# Values that are safe to hand to every request.
+_PLAIN = frozenset({type(None), str, int, float, bool, bytes, complex, Decimal, datetime, date, time, UUID})
+
+
+def _copied(value: Any) -> Any:
+    """``value`` with its lists, dicts and sets made anew. Other objects, a connection say, stay shared."""
+    cls = value.__class__
+    if cls in _PLAIN:
+        return value
+    if cls is list:
+        return [_copied(v) for v in value]
+    if cls is dict or cls is _ValidatedModel:
+        return cls((k, _copied(v)) for k, v in value.items())
+    if cls is set:
+        return set(value)
+    if cls is tuple:
+        items = [_copied(v) for v in value]
+        return value if all(a is b for a, b in zip(items, value)) else tuple(items)
+    if isinstance(value, (list, dict, set, deque, bytearray)) or is_pydantic_model_instance(value):
+        return copy.deepcopy(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        new = None
+        for f in dataclass_fields(value):
+            old = getattr(value, f.name, None)
+            made = _copied(old)
+            if made is not old:
+                new = copy.copy(value) if new is None else new
+                object.__setattr__(new, f.name, made)
+        return value if new is None else new
+    return value
+
+
+def default_copier(default: Any) -> Any:
+    """What makes a request's own copy of a default, or ``None`` when one object can serve them all.
+
+    Without it a handler that appends to a default list changes it for everyone.
+    """
+    if default.__class__ in _PLAIN:
+        return None
+    try:
+        if _copied(default) is default:
+            return None
+    except Exception:  # something in it can't be copied
+        return None
+    if default.__class__ in (list, dict, set) and all(v.__class__ in _PLAIN for v in (default.values() if isinstance(default, dict) else default)):
+        return default.copy
+    return lambda: _copied(default)
+
+
+def _own_default(default: Any) -> Any:
+    """A dataclass field's default, for one request."""
+    if default.__class__ in _PLAIN:
+        return default
+    from .deps import Param  # it imports this module
+
+    if isinstance(default, Param):
+        default = default.default
+    elif isinstance(default, FieldInfo):
+        default = None
+    make = default_copier(default)
+    return default if make is None else make()
+
+
+def _class_default(model_cls: type[Model], name: str) -> Any:
+    """What the class sets for a field: its default or ``field()``, or ``_MISSING``."""
+    for cls in model_cls.__mro__:
+        # A field may be named ``schema``, or like something every class has, such as ``mro``.
+        if cls is not Model and cls is not object and name in vars(cls):
+            break
+    else:
+        return _MISSING
+    value = getattr(model_cls, name, _MISSING)
+    from .deps import Param  # it imports this module
+
+    # ``x: int = Body(ge=1)`` is meant for a handler parameter. Only its default counts here.
+    return value.default if isinstance(value, Param) else value
 
 
 _VALIDATOR_CACHE: Dict[type, Any] = {}
@@ -307,7 +404,7 @@ def _build_fast_model(model_cls: type[Model]):
     steps = []
     for name, tp in _model_fields(model_cls).items():
         base_tp, ann_fi = _split_annotated(tp)
-        dv = getattr(model_cls, name, _MISSING)
+        dv = _class_default(model_cls, name)
         fi = None
         default = _MISSING
         if isinstance(dv, FieldInfo):
@@ -363,7 +460,10 @@ def _generate_fast_model(model_cls: type[Model], steps: tuple, populate_by_name:
             lines += _field_lines(i, node, optional)
         lines.append("    else:")
         if default is not _MISSING:
-            lines.append(f"        out[name{i}] = default{i}")
+            make = default_copier(default)
+            if make is not None:
+                namespace[f"make{i}"] = make
+            lines.append(f"        out[name{i}] = default{i}" if make is None else f"        out[name{i}] = make{i}()")
         elif optional:
             lines.append(f"        out[name{i}] = None")
         else:
@@ -450,9 +550,12 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
         inner = _fast_node(args[1], None) if len(args) == 2 else (lambda v: v)
         if inner is None:
             return None
+        least, most = (fi.min_items, fi.max_items) if fi else (None, None)
 
         def dct(v):
             if not isinstance(v, dict):
+                raise _Slow
+            if (least is not None and len(v) < least) or (most is not None and len(v) > most):
                 raise _Slow
             return {str(k): inner(x) for k, x in v.items()}
 
@@ -494,6 +597,8 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
         ge, le, gt, lt = (fi.ge, fi.le, fi.gt, fi.lt) if fi else (None, None, None, None)
         constrained = any(c is not None for c in (ge, le, gt, lt))
         is_int = tp is int
+        if not is_int:  # a float compares with a Decimal limit as the number that was written
+            ge, le, gt, lt = (float(c) if isinstance(c, Decimal) else c for c in (ge, le, gt, lt))
 
         def num(v):
             c = v.__class__
@@ -505,9 +610,12 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
             elif c is bool or not isinstance(v, (int,) if is_int else (int, float)):
                 raise _Slow
             if not is_int:
-                v = float(v)
-            if constrained:
-                if (ge is not None and v < ge) or (le is not None and v > le) or (gt is not None and v <= gt) or (lt is not None and v >= lt):
+                try:
+                    v = float(v)
+                except OverflowError:
+                    raise _Slow from None
+            if constrained:  # ``not v >= ge``: NaN is within no limit
+                if (ge is not None and not v >= ge) or (le is not None and not v <= le) or (gt is not None and not v > gt) or (lt is not None and not v < lt):
                     raise _Slow
             return v
 
@@ -523,12 +631,19 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
         b._inline = "bool"
         return b
     if tp is bytes:
+        shortest, longest = (fi.min_len, fi.max_len) if fi else (None, None)
+
         def by(v):
-            if isinstance(v, bytes):
-                return v
             if isinstance(v, str):
-                return v.encode("utf-8")
-            raise _Slow
+                try:
+                    v = v.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise _Slow from None
+            elif not isinstance(v, bytes):
+                raise _Slow
+            if (shortest is not None and len(v) < shortest) or (longest is not None and len(v) > longest):
+                raise _Slow
+            return v
 
         return by
     if tp is datetime or tp is date or tp is time or tp is UUID:
@@ -549,7 +664,7 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
                 raise _Slow from None
 
         return parsed
-    if tp is Decimal:
+    if tp is Decimal or (fi and (fi.min_items is not None or fi.max_items is not None)):
         return None
     return lambda v: v  # unknown plain type: validate_value passes it through untouched
 
@@ -571,9 +686,10 @@ def compile_model_validator(model_cls: type[Model]):
     model_validators = _collect_model_validators(model_cls)
 
     compiled = []
+    none: dict[str, list[Any]] = {"before": [], "after": []}
     for name, tp in annotations.items():
         base_tp, ann_fi = _split_annotated(tp)
-        dv = getattr(model_cls, name, _MISSING)
+        dv = _class_default(model_cls, name)
         fi = None
         real_default = _MISSING
         if isinstance(dv, FieldInfo):
@@ -583,23 +699,28 @@ def compile_model_validator(model_cls: type[Model]):
         if ann_fi is not None:
             fi = ann_fi
         alias = fi.alias if fi is not None and fi.alias else None
-        compiled.append((name, alias, base_tp, fi, real_default))
+        hooks = field_validators.get(name, none)
+        compiled.append((
+            name, alias, unwrap_optional(base_tp), is_optional(base_tp), fi,
+            real_default, default_copier(real_default), hooks["before"], hooks["after"],
+        ))
     # A ``ClassVar`` belongs to the class: a client can't set it.
-    class_vars = set() if _model_config(model_cls).get("class_var_fields") else {name for name, _, tp, _, _ in compiled if _is_class_var(tp)}
+    class_vars = set() if _model_config(model_cls).get("class_var_fields") else {name for name, tp in annotations.items() if _is_class_var(_split_annotated(tp)[0])}
 
-    def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ()):
-        fast = _FAST_MODELS.get(model_cls, _MISSING)
-        if fast is _MISSING:
-            fast = _fast_model(model_cls)
-        if fast is not None:
-            try:
-                return fast(data)
-            except _Slow:
-                pass  # re-run below to produce the exact error
+    def inner(data: Any, *, loc_prefix: tuple[Any, ...] = (), try_fast: bool = True):
+        if try_fast:
+            fast = _FAST_MODELS.get(model_cls, _MISSING)
+            if fast is _MISSING:
+                fast = _fast_model(model_cls)
+            if fast is not None:
+                try:
+                    return fast(data)
+                except _Slow:
+                    pass  # re-run below to produce the exact error
         raw = data
         for fn in model_validators["before"]:
             try:
-                raw = _invoke_callable(fn, model_cls, raw)
+                raw = _run_validator(fn, raw)
             except HTTPError as exc:
                 _with_prefixed_loc(exc, list(loc_prefix))
             except Exception as exc:
@@ -612,19 +733,16 @@ def compile_model_validator(model_cls: type[Model]):
 
         out = _ValidatedModel()
         errors: list = []  # one field's error doesn't hide the next one's
-        for field_name, alias, tp, fi, default_value in compiled:
+        for field_name, alias, base, optional, fi, default_value, make_default, before, after in compiled:
             if field_name in class_vars:
                 if default_value is _MISSING:
                     # A reply may still carry a value for it; a request's is ignored.
                     if not (_REPLY.get() and (field_name in raw or alias in raw)):
                         continue
                 elif not _REPLY.get():
-                    out[field_name] = default_value
+                    out[field_name] = default_value if make_default is None else make_default()
                     continue
             try:
-                optional = is_optional(tp)
-                base = unwrap_optional(tp)
-
                 present = False
                 source_key = field_name
                 if alias:
@@ -640,7 +758,7 @@ def compile_model_validator(model_cls: type[Model]):
 
                 if not present:
                     if default_value is not _MISSING:
-                        out[field_name] = default_value
+                        out[field_name] = default_value if make_default is None else make_default()
                         continue
                     if optional:
                         out[field_name] = None
@@ -654,11 +772,10 @@ def compile_model_validator(model_cls: type[Model]):
                     out[field_name] = None
                     continue
 
-                validators = field_validators.get(field_name, {"before": [], "after": []})
                 parsed = value
-                for fn in validators["before"]:
+                for fn in before:
                     try:
-                        parsed = _invoke_callable(fn, model_cls, parsed)
+                        parsed = _run_validator(fn, parsed)
                     except HTTPError as exc:
                         _with_prefixed_loc(exc, field_loc)
                     except Exception as exc:
@@ -666,9 +783,9 @@ def compile_model_validator(model_cls: type[Model]):
 
                 parsed = validate_value(field_name, parsed, base, fi, loc=field_loc)
 
-                for fn in validators["after"]:
+                for fn in after:
                     try:
-                        parsed = _invoke_callable(fn, model_cls, parsed)
+                        parsed = _run_validator(fn, parsed)
                     except HTTPError as exc:
                         _with_prefixed_loc(exc, field_loc)
                     except Exception as exc:
@@ -689,7 +806,7 @@ def compile_model_validator(model_cls: type[Model]):
         result = out
         for fn in model_validators["after"]:
             try:
-                maybe = _invoke_callable(fn, model_cls, result)
+                maybe = _run_validator(fn, result)
                 if maybe is not None:
                     result = maybe
             except HTTPError as exc:
@@ -698,6 +815,25 @@ def compile_model_validator(model_cls: type[Model]):
                 _validation_error(list(loc_prefix) or ["body"], str(exc), "value_error.model_validator")
         return result
 
+    def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ()):
+        fast = _FAST_MODELS.get(model_cls, _MISSING)
+        if fast is _MISSING:
+            fast = _fast_model(model_cls)
+        if fast is not None:
+            try:
+                return fast(data)
+            except _Slow:
+                pass
+        token = _TRIED.set(_Tried()) if _TRIED.get() is None else None
+        try:
+            return inner(data, loc_prefix=loc_prefix, try_fast=False)
+        except RecursionError:
+            _nested_too_deeply(loc_prefix)
+        finally:
+            if token is not None:
+                _TRIED.reset(token)
+
+    validate.inner = inner  # type: ignore[attr-defined]  # for a model inside another value
     if complete:
         _VALIDATOR_CACHE[model_cls] = validate
         _PROVISIONAL.pop(model_cls, None)
@@ -715,7 +851,7 @@ def _add_reply_only_fields(model_cls: type[Model], fields: dict[str, Any], filte
     from .response_filter import compile_response_filter  # it imports this module
 
     for name, tp in fields.items():
-        default = getattr(model_cls, name, _MISSING)
+        default = _class_default(model_cls, name)
         info = default if isinstance(default, FieldInfo) else _split_annotated(tp)[1]
         alias = info.alias if info is not None else None
         if alias and alias in raw:
@@ -723,7 +859,7 @@ def _add_reply_only_fields(model_cls: type[Model], fields: dict[str, Any], filte
         elif name in raw:
             value = raw[name]
         elif default is not _MISSING and not isinstance(default, FieldInfo):
-            out[name] = default
+            out[name] = _copied(default)
             continue
         else:
             continue
@@ -733,16 +869,51 @@ def _add_reply_only_fields(model_cls: type[Model], fields: dict[str, Any], filte
         out[name] = value if keep is None else keep(value)
 
 
+def _run_validator(fn: Any, value: Any) -> Any:
+    """Call a validator of the app, and note that it may have changed a value in place."""
+    tried = _TRIED.get()
+    if tried is not None:
+        tried.calls += 1
+    return fn(value)
+
+
+def _nested_too_deeply(loc_prefix: tuple[Any, ...]) -> None:
+    """Answer the ``RecursionError`` of a request's body. Called from an ``except``."""
+    if _REPLY.get():
+        raise  # noqa: PLE0704
+    _validation_error(list(loc_prefix) or ["body"], "Input is nested too deeply", "value_error.nesting")
+
+
 def compile_type_validator(tp: Any):
+    fi = None
+    while True:  # ``Annotated[Item, "a note"]`` and ``type X = ...`` stand for the type inside
+        if type(tp).__name__ == "TypeAliasType":
+            tp = tp.__value__
+        elif get_origin(tp) is Annotated:
+            tp, inner = _split_annotated(tp)
+            fi = fi or inner
+        else:
+            break
     if isinstance(tp, type) and issubclass(tp, Model):
         return compile_model_validator(tp)
     if is_pydantic_model_class(tp):
         def _validate_pyd(data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
+            if tp in _TYPE_VALIDATORS:
+                return validate_value("body", data, tp, None, loc=list(loc_prefix))
             return validate_pydantic_model(tp, data, loc_prefix=loc_prefix)
         return _validate_pyd
 
     def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
-        return validate_value("body", data, tp, None, loc=list(loc_prefix))
+        if data is None and _union_args(tp):  # a body that is null or wasn't sent, not a null inside one
+            return _validate_union(None, tp, list(loc_prefix), fi=fi)
+        token = _TRIED.set(_Tried()) if _TRIED.get() is None else None
+        try:
+            return validate_value("body", data, tp, fi, loc=list(loc_prefix))
+        except RecursionError:
+            _nested_too_deeply(loc_prefix)
+        finally:
+            if token is not None:
+                _TRIED.reset(token)
 
     return validate
 
@@ -786,6 +957,8 @@ def _validate_union(val: Any, tp: Any, loc: list[Any], fi: Optional[FieldInfo] =
         if disc not in val:
             _validation_error([*loc, disc], "Discriminator field required", "value_error.discriminator.missing")
         tag = val.get(disc)
+        if isinstance(tag, (list, dict)):  # can't be looked up, and is never a tag
+            tag = _MISSING
         mapping: dict[Any, Any] = {}
         for arg in args:
             for literal in _discriminator_tags_for_arg(arg, disc):
@@ -794,45 +967,282 @@ def _validate_union(val: Any, tp: Any, loc: list[Any], fi: Optional[FieldInfo] =
             _validation_error([*loc, disc], "Invalid discriminator tag", "value_error.discriminator.invalid", {"expected": sorted(str(x) for x in mapping.keys())})
         return validate_value("union", val, mapping[tag], None, loc=loc)
 
-    errors = []
-    for idx, arg in enumerate(args):
+    # A member that is a model with this same union inside would otherwise have everything below
+    # it checked again for each member, at every level: twice the work for each level of nesting.
+    tried = _TRIED.get() if len(args) > 1 and isinstance(val, (dict, list)) else None
+    known = key = None
+    if tried is not None:
+        if tried.depth:
+            try:
+                key = (id(val), tuple(args))  # not ``tp``: ``A | B`` equals ``B | A``
+                known = tried.recall(key, loc)
+            except TypeError:  # a type that can't be looked up
+                key = None
+        tried.depth += 1
+        calls = tried.calls
+    try:
+        if known is not None:
+            taken, out, errors = known
+        else:
+            taken = out = None
+            errors = []
+            for idx, arg in enumerate(args):
+                try:
+                    out = validate_value("union", val, arg, None, loc=loc)
+                    taken = arg
+                    break
+                except HTTPError as exc:
+                    if exc.status != 422:
+                        raise
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    variant_errors = detail.get("errors", [{"loc": loc, "msg": exc.message, "type": "value_error"}])
+                    errors.append((idx, arg, variant_errors))
+            if taken is None:
+                errors = _shortened([{"variant": idx, "type": str(arg), "errors": found} for idx, arg, found in errors])
+            if tried is not None and key is not None:
+                tried.found[key] = (val, loc, calls, (taken, out, errors))
+    finally:
+        if tried is not None:
+            tried.depth -= 1
+            if not tried.depth and tried.found:
+                tried.found = {}
+    if taken is None:
+        _validation_error(loc, "Input does not match any union variant", "value_error.union", {"variants": errors})
+    if fi is not None:
+        _check_union_limits(out, taken, fi, loc)
+    return out
+
+
+class _Tried:
+    """What the unions inside a union made of each value, so that it is found out once."""
+
+    depth = 0
+    calls = 0  # how often a validator of the app ran
+    again = 1000
+
+    def __init__(self) -> None:
+        self.found: dict[Any, Any] = {}
+
+    def recall(self, key: Any, loc: list[Any]) -> Any:
+        found = self.found.get(key)
+        if found is None or found[1] != loc:
+            return None
+        if found[2] != self.calls and self.again > 0:
+            # A validator may have changed the value in place meanwhile. It is checked anew for the
+            # next member, as if for the first time, until that has been done too often.
+            self.again -= 1
+            return None
+        return found[3]
+
+
+_TRIED: ContextVar[Optional[_Tried]] = ContextVar("cheema_union_tried", default=None)
+_MAX_UNION_ERRORS = 200
+
+
+def _error_count(errors: Any) -> int:
+    if not isinstance(errors, list):  # from an HTTPError that a validator raised
+        return 1
+    return len(errors) + sum(_error_count(v["errors"]) for err in errors for v in _inner_variants(err))
+
+
+def _inner_variants(err: Any) -> Any:
+    return err["ctx"]["variants"] if isinstance(err, dict) and err.get("type") == "value_error.union" and "ctx" in err else ()
+
+
+def _shortened(variants: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the errors of a union at a readable length: the unions furthest in don't list theirs.
+
+    Each level of nesting would otherwise multiply them.
+    """
+
+    def without(variants: Any, levels: int) -> list[dict[str, Any]]:
+        out = []
+        for variant in variants:
+            errors = variant["errors"]
+            if isinstance(errors, list):
+                errors = [brief(err, levels) if _inner_variants(err) else err for err in errors]
+            out.append({**variant, "errors": errors})
+        return out
+
+    def brief(err: dict[str, Any], levels: int) -> dict[str, Any]:
+        if levels:
+            return {**err, "ctx": {**err["ctx"], "variants": without(err["ctx"]["variants"], levels - 1)}}
+        return {k: v for k, v in err.items() if k != "ctx"}
+
+    out = variants
+    for levels in (4, 3, 2, 1, 0):
+        if sum(_error_count(v["errors"]) for v in out) <= _MAX_UNION_ERRORS:
+            break
+        out = without(variants, levels)
+    return out
+
+
+def _check_str(val: str, fi: FieldInfo, path: list[Any]) -> None:
+    if fi.min_len is not None and len(val) < fi.min_len:
+        _validation_error(path, "String too short", "value_error.string.min_length", {"min_length": fi.min_len})
+    if fi.max_len is not None and len(val) > fi.max_len:
+        _validation_error(path, "String too long", "value_error.string.max_length", {"max_length": fi.max_len})
+    if fi.regex is not None and re.search(fi.regex, val) is None:
+        _validation_error(path, "String does not match pattern", "value_error.string.pattern", {"pattern": fi.regex})
+
+
+def _check_bytes(val: bytes, fi: FieldInfo, path: list[Any]) -> None:
+    if fi.min_len is not None and len(val) < fi.min_len and not _REPLY.get():
+        _validation_error(path, "Value too short", "value_error.bytes.min_length", {"min_length": fi.min_len})
+    if fi.max_len is not None and len(val) > fi.max_len and not _REPLY.get():
+        _validation_error(path, "Value too long", "value_error.bytes.max_length", {"max_length": fi.max_len})
+
+
+def _check_list(val: Any, fi: FieldInfo, path: list[Any]) -> None:
+    if fi.min_items is not None and len(val) < fi.min_items:
+        _validation_error(path, "List has too few items", "value_error.list.min_items", {"min_items": fi.min_items})
+    if fi.max_items is not None and len(val) > fi.max_items:
+        _validation_error(path, "List has too many items", "value_error.list.max_items", {"max_items": fi.max_items})
+
+
+def _check_items(val: Any, fi: FieldInfo, path: list[Any]) -> None:
+    """``min_items`` and ``max_items`` of a dict, set, tuple or other collection."""
+    if not isinstance(val, (list, dict, tuple, set, frozenset, deque)):
+        return
+    if fi.min_items is not None and len(val) < fi.min_items and not _REPLY.get():
+        _validation_error(path, "Too few items", "value_error.min_items", {"min_items": fi.min_items})
+    if fi.max_items is not None and len(val) > fi.max_items and not _REPLY.get():
+        _validation_error(path, "Too many items", "value_error.max_items", {"max_items": fi.max_items})
+
+
+def _is_collection(tp: Any) -> bool:
+    cls = get_origin(tp) or tp
+    return isinstance(cls, type) and issubclass(cls, Iterable) and not issubclass(cls, (str, bytes, Enum))
+
+
+def _exact(limit: Any) -> Any:
+    """A float limit as the decimal it was written as: 0.1, not 0.1000000000000000055."""
+    return Decimal(repr(limit)) if isinstance(limit, float) else limit
+
+
+def _check_number(val: Any, fi: FieldInfo, path: list[Any]) -> None:
+    ge, le, gt, lt = fi.ge, fi.le, fi.gt, fi.lt
+    num = val
+    if val.__class__ is Decimal and not val.is_nan():
+        ge, le, gt, lt = (_exact(limit) for limit in (ge, le, gt, lt))
+    elif not isinstance(val, int):
+        num = float(val)  # a Decimal NaN can't be compared
+        ge, le, gt, lt = (float(limit) if isinstance(limit, Decimal) else limit for limit in (ge, le, gt, lt))
+    # ``not num >= ge``, so that NaN is within no limit
+    if ge is not None and not num >= ge and not _reply_may(val, fi):
+        _validation_error(path, "Value too small", "value_error.number.not_ge", {"ge": fi.ge})
+    if le is not None and not num <= le and not _reply_may(val, fi):
+        _validation_error(path, "Value too large", "value_error.number.not_le", {"le": fi.le})
+    if gt is not None and not num > gt and not _reply_may(val, fi):
+        _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
+    if lt is not None and not num < lt and not _reply_may(val, fi):
+        _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
+    if fi.multiple_of is not None and not _is_multiple(val, fi.multiple_of):
+        if val.__class__ is Decimal and _REPLY.get():
+            return
+        _validation_error(path, "Value is not a multiple", "value_error.number.multiple_of", {"multiple_of": fi.multiple_of})
+
+
+def _reply_may(val: Any, fi: FieldInfo) -> bool:
+    """A reply's numbers are compared as floats, and NaN is let through: the app made them itself."""
+    if not _REPLY.get() or isinstance(val, int):
+        return False
+    num = float(val)
+    ge, le, gt, lt = (None if limit is None else float(limit) for limit in (fi.ge, fi.le, fi.gt, fi.lt))
+    return not ((ge is not None and num < ge) or (le is not None and num > le) or (gt is not None and num <= gt) or (lt is not None and num >= lt))
+
+
+def _is_multiple(val: Any, step: Any) -> bool:
+    if val.__class__ is Decimal or (isinstance(step, Decimal) and isinstance(val, int)):
+        return _is_decimal_multiple(Decimal(val), Decimal(_exact(step)))
+    if isinstance(val, int) and (isinstance(step, int) or step.is_integer()):
+        return val % int(step) == 0
+    try:
+        times = float(val) / float(step)
+    except OverflowError:  # an int too large for a float
+        return False
+    if not math.isfinite(times):
+        return False
+    # 0.07 / 0.01 is 7.000000000000001: near enough, as binary can't hold either number exactly.
+    return times % 1 == 0 or abs(times - round(times)) <= min(abs(times) * 1e-15, 0.01)
+
+
+def _is_decimal_multiple(val: Decimal, step: Decimal) -> bool:
+    """Worked out on the digits, since ``%`` gives up on numbers of very different size."""
+    if not val.is_finite() or not step.is_finite():
+        return False
+    _, digits, exponent = val.as_tuple()
+    _, step_digits, step_exponent = step.as_tuple()
+    if len(digits) > 1000:
+        return False
+    number = int("".join(map(str, digits)))
+    unit = int("".join(map(str, step_digits)))
+    if number == 0:
+        return True
+    shift = int(exponent) - int(step_exponent)
+    if shift >= 0:
+        return number * pow(10, shift, unit) % unit == 0
+    return -shift <= len(digits) and number % (unit * 10**-shift) == 0
+
+
+def _check_union_limits(val: Any, tp: Any, fi: FieldInfo, path: list[Any]) -> None:
+    """The limits of a union's field, for the member that took the value."""
+    if _REPLY.get():
+        return
+    if tp is int or tp is float or tp is Decimal:
+        if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+            _check_number(val, fi, path)
+    elif tp is str:
+        if isinstance(val, str):
+            _check_str(val, fi, path)
+    elif tp is bytes:
+        if isinstance(val, bytes):
+            _check_bytes(val, fi, path)
+    elif get_origin(tp) is list:
+        if isinstance(val, list):
+            _check_list(val, fi, path)
+    elif _is_collection(tp) and not _is_typed_dict_class(tp):
+        _check_items(val, fi, path)
+
+
+def _with_type_validators(hooks: dict[str, list[Any]], name: str, val: Any, tp: Any, fi: Optional[FieldInfo], path: list[Any]) -> Any:
+    for fn in hooks["before"]:
         try:
-            return validate_value("union", val, arg, None, loc=loc)
-        except HTTPError as exc:
-            if exc.status != 422:
-                raise
-            detail = exc.detail if isinstance(exc.detail, dict) else {}
-            variant_errors = detail.get("errors", [{"loc": loc, "msg": exc.message, "type": "value_error"}])
-            errors.append({"variant": idx, "type": str(arg), "errors": variant_errors})
-    _validation_error(loc, "Input does not match any union variant", "value_error.union", {"variants": errors})
+            val = _run_validator(fn, val)
+        except Exception as exc:
+            _validation_error(path, str(exc), "value_error.type_validator")
+    out = validate_value(name, val, tp, fi, loc=path, hooks=False)
+    for fn in hooks["after"]:
+        try:
+            out = _run_validator(fn, out)
+        except Exception as exc:
+            _validation_error(path, str(exc), "value_error.type_validator")
+    return out
 
 
-def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc: Optional[list[Any]] = None):
+def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc: Optional[list[Any]] = None, hooks: bool = True):
     path = list(loc or [name])
-    if isinstance(tp, type):
+    if hooks and _TYPE_VALIDATORS and isinstance(tp, type):
         typed = _TYPE_VALIDATORS.get(tp)
         if typed:
-            for fn in typed["before"]:
-                try:
-                    val = _invoke_callable(fn, val)
-                except Exception as exc:
-                    _validation_error(path, str(exc), "value_error.type_validator")
+            return _with_type_validators(typed, name, val, tp, fi, path)
 
-    if isinstance(tp, type) and issubclass(tp, Model):
-        try:
-            return compile_model_validator(tp)(val, loc_prefix=tuple(path))
-        except HTTPError as exc:
-            raise exc
-    if is_pydantic_model_class(tp):
-        return validate_pydantic_model(tp, val, loc_prefix=tuple(path))
-    if _is_typed_dict_class(tp):
-        return _validate_typed_dict(val, tp, path)
-    if isinstance(tp, type) and is_dataclass(tp):
-        return _validate_dataclass(val, tp, path)
+    if isinstance(tp, type) and tp not in _PLAIN:
+        if issubclass(tp, Model):
+            return compile_model_validator(tp).inner(val, loc_prefix=tuple(path))
+        if is_pydantic_model_class(tp):
+            return _run_validator(lambda data: validate_pydantic_model(tp, data, loc_prefix=tuple(path)), val)
+        if _is_typed_dict_class(tp):
+            return _validate_typed_dict(val, tp, path)
+        if is_dataclass(tp):
+            return _validate_dataclass(val, tp, path)
 
     origin = get_origin(tp)
     args = get_args(tp)
-    if _union_args(tp):
+    members = _union_args(tp)
+    if members:
+        if val is None and type(None) in members:
+            return None
         return _validate_union(val, tp, path, fi=fi)
     if origin is Literal:
         return _validate_literal(val, tp, path)
@@ -840,24 +1250,14 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
         if not isinstance(val, list):
             _validation_error(path, "Input should be a list", "type_error.list")
         if fi:
-            if fi.min_items is not None and len(val) < fi.min_items:
-                _validation_error(path, "List has too few items", "value_error.list.min_items", {"min_items": fi.min_items})
-            if fi.max_items is not None and len(val) > fi.max_items:
-                _validation_error(path, "List has too many items", "value_error.list.max_items", {"max_items": fi.max_items})
+            _check_list(val, fi, path)
         inner = args[0] if args else Any
-        out = [validate_value(name, item, inner, None, loc=[*path, idx]) for idx, item in enumerate(val)]
-        if isinstance(tp, type):
-            typed = _TYPE_VALIDATORS.get(tp)
-            if typed:
-                for fn in typed["after"]:
-                    try:
-                        out = _invoke_callable(fn, out)
-                    except Exception as exc:
-                        _validation_error(path, str(exc), "value_error.type_validator")
-        return out
+        return [validate_value(name, item, inner, None, loc=[*path, idx]) for idx, item in enumerate(val)]
     if origin is dict:
         if not isinstance(val, dict):
             _validation_error(path, "Input should be an object", "type_error.object")
+        if fi:
+            _check_items(val, fi, path)
         inner = args[1] if len(args) == 2 else Any
         return {str(k): validate_value(name, v, inner, None, loc=[*path, str(k)]) for k, v in val.items()}
 
@@ -871,97 +1271,49 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
         if not isinstance(val, str):
             _validation_error(path, "Input should be a valid string", "type_error.string")
         if fi:
-            if fi.min_len is not None and len(val) < fi.min_len:
-                _validation_error(path, "String too short", "value_error.string.min_length", {"min_length": fi.min_len})
-            if fi.max_len is not None and len(val) > fi.max_len:
-                _validation_error(path, "String too long", "value_error.string.max_length", {"max_length": fi.max_len})
-            if fi.regex is not None and re.search(fi.regex, val) is None:
-                _validation_error(path, "String does not match pattern", "value_error.string.pattern", {"pattern": fi.regex})
+            _check_str(val, fi, path)
         return val
 
     if tp is bytes:
-        if isinstance(val, bytes):
-            return val
         if isinstance(val, str):
-            return val.encode("utf-8")
-        _validation_error(path, "Input should be bytes", "type_error.bytes")
+            try:
+                val = val.encode("utf-8")
+            except UnicodeEncodeError:  # half of a surrogate pair
+                pass
+        if not isinstance(val, bytes):
+            _validation_error(path, "Input should be bytes", "type_error.bytes")
+        if fi:
+            _check_bytes(val, fi, path)
+        return val
 
     if tp is int:
         if not isinstance(val, int) or isinstance(val, bool):
             _validation_error(path, "Input should be a valid integer", "type_error.integer")
         if fi:
-            if fi.ge is not None and val < fi.ge:
-                _validation_error(path, "Value too small", "value_error.number.not_ge", {"ge": fi.ge})
-            if fi.le is not None and val > fi.le:
-                _validation_error(path, "Value too large", "value_error.number.not_le", {"le": fi.le})
-            if fi.gt is not None and val <= fi.gt:
-                _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
-            if fi.lt is not None and val >= fi.lt:
-                _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
-            if fi.multiple_of is not None and (val % fi.multiple_of) != 0:
-                _validation_error(path, "Value is not a multiple", "value_error.number.multiple_of", {"multiple_of": fi.multiple_of})
-        out = val
-        if isinstance(tp, type):
-            typed = _TYPE_VALIDATORS.get(tp)
-            if typed:
-                for fn in typed["after"]:
-                    try:
-                        out = _invoke_callable(fn, out)
-                    except Exception as exc:
-                        _validation_error(path, str(exc), "value_error.type_validator")
-        return out
+            _check_number(val, fi, path)
+        return val
 
     if tp is float:
         if not isinstance(val, (int, float)) or isinstance(val, bool):
             _validation_error(path, "Input should be a valid number", "type_error.number")
-        num = float(val)
+        try:
+            num = float(val)
+        except OverflowError:  # an int with hundreds of digits
+            _validation_error(path, "Input should be a valid number", "type_error.number")
         if fi:
-            if fi.ge is not None and num < fi.ge:
-                _validation_error(path, "Value too small", "value_error.number.not_ge", {"ge": fi.ge})
-            if fi.le is not None and num > fi.le:
-                _validation_error(path, "Value too large", "value_error.number.not_le", {"le": fi.le})
-            if fi.gt is not None and num <= fi.gt:
-                _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
-            if fi.lt is not None and num >= fi.lt:
-                _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
-            if fi.multiple_of is not None and (num / fi.multiple_of) % 1 != 0:
-                _validation_error(path, "Value is not a multiple", "value_error.number.multiple_of", {"multiple_of": fi.multiple_of})
-        out = num
-        if isinstance(tp, type):
-            typed = _TYPE_VALIDATORS.get(tp)
-            if typed:
-                for fn in typed["after"]:
-                    try:
-                        out = _invoke_callable(fn, out)
-                    except Exception as exc:
-                        _validation_error(path, str(exc), "value_error.type_validator")
-        return out
+            _check_number(num, fi, path)
+        return num
 
     if tp is Decimal:
         try:
             dec = Decimal(str(val))
         except (InvalidOperation, ValueError):
             _validation_error(path, "Input should be a valid decimal", "type_error.decimal")
+        if dec.is_snan():  # any use of it raises
+            _validation_error(path, "Input should be a valid decimal", "type_error.decimal")
         if fi:
-            num = float(dec)
-            if fi.ge is not None and num < fi.ge:
-                _validation_error(path, "Value too small", "value_error.number.not_ge", {"ge": fi.ge})
-            if fi.le is not None and num > fi.le:
-                _validation_error(path, "Value too large", "value_error.number.not_le", {"le": fi.le})
-            if fi.gt is not None and num <= fi.gt:
-                _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
-            if fi.lt is not None and num >= fi.lt:
-                _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
-        out = dec
-        if isinstance(tp, type):
-            typed = _TYPE_VALIDATORS.get(tp)
-            if typed:
-                for fn in typed["after"]:
-                    try:
-                        out = _invoke_callable(fn, out)
-                    except Exception as exc:
-                        _validation_error(path, str(exc), "value_error.type_validator")
-        return out
+            _check_number(dec, fi, path)
+        return dec
 
     if tp is bool:
         if not isinstance(val, bool):
@@ -1013,16 +1365,9 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
         except ValueError:
             _validation_error(path, "Invalid UUID format", "value_error.uuid")
 
-    out = val
-    if isinstance(tp, type):
-        typed = _TYPE_VALIDATORS.get(tp)
-        if typed:
-            for fn in typed["after"]:
-                try:
-                    out = _invoke_callable(fn, out)
-                except Exception as exc:
-                    _validation_error(path, str(exc), "value_error.type_validator")
-    return out
+    if fi and _is_collection(tp):
+        _check_items(val, fi, path)
+    return val
 
 
 # Classes whose schema is being built, to stop self-referential types recursing.
@@ -1070,7 +1415,7 @@ def _model_schema(model_cls: type[Model]) -> Dict[str, Any]:
     class_var_fields = _model_config(model_cls).get("class_var_fields")
     for name, tp in annotations.items():
         base_tp, ann_fi = _split_annotated(tp)
-        dv = getattr(model_cls, name, _MISSING)
+        dv = _class_default(model_cls, name)
         if dv is _MISSING and not class_var_fields and _is_class_var(base_tp):
             continue  # belongs to the class, and no client sends it
         fi = dv if isinstance(dv, FieldInfo) else ann_fi
@@ -1253,16 +1598,25 @@ def _validate_dataclass(val: Any, tp: Any, loc: list[Any]):
     kwargs: dict[str, Any] = {}
     hints = inherited_annotations(tp)
     for f in dataclass_fields(tp):
+        if not f.init:  # the class sets it itself
+            continue
         if f.name not in val:
             if f.default is not MISSING:
-                kwargs[f.name] = f.default
+                kwargs[f.name] = _own_default(f.default)
                 continue
             if f.default_factory is not MISSING:
                 kwargs[f.name] = f.default_factory()
                 continue
             _validation_error([*loc, f.name], "Field required", "value_error.missing")
         kwargs[f.name] = validate_value(f.name, val[f.name], hints.get(f.name, f.type), None, loc=[*loc, f.name])
-    return tp(**kwargs)
+    if not hasattr(tp, "__post_init__"):
+        return tp(**kwargs)
+    try:
+        return _run_validator(lambda given: tp(**given), kwargs)
+    except (ValueError, AssertionError) as exc:
+        if _REPLY.get():
+            raise
+        _validation_error(loc, str(exc), "value_error")
 
 
 def _dataclass_to_schema(tp: Any):
