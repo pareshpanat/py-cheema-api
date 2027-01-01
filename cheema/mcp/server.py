@@ -200,8 +200,8 @@ class MCPServer:
                 raise ValueError("resource_url must be the one OAuthSignIn was given (or leave it out)")
             auth = oauth.auth
             resource_url = oauth.resource_url
-            authorization_servers = tuple(authorization_servers) or (oauth.issuer,)
-            scopes = tuple(scopes) or tuple(oauth.scopes)
+            authorization_servers = _names(authorization_servers) or (oauth.issuer,)
+            scopes = _names(scopes) or tuple(oauth.scopes)
         if elicitation_timeout <= 0:
             raise ValueError("elicitation_timeout must be greater than 0")
         if state_secret is not None and len(state_secret) < 32:
@@ -220,7 +220,7 @@ class MCPServer:
             parts = urlsplit(resource_url)
             if parts.scheme not in ("https", "http") or not parts.netloc or parts.fragment or parts.query:
                 raise ValueError("resource_url must be an absolute http(s) URL with no query or fragment")
-        forwarded = tuple(h.strip().lower() for h in forward_headers)
+        forwarded = tuple(h.strip().lower() for h in _names(forward_headers))
         for header in forwarded:
             if not _HEADER_NAME.match(header):
                 raise ValueError(f"forward_headers has an invalid header name: {header!r}")
@@ -231,17 +231,17 @@ class MCPServer:
         self.name = name or getattr(app, "_title", "py-cheema-api")
         self.version = version or getattr(app, "_version", "0.1.0")
         self.instructions = instructions
-        self.include = tuple(include)
-        self.include_tags = tuple(include_tags)
-        self.include_paths = tuple(include_paths)
-        self.exclude = tuple(exclude)
-        self.allowed_origins = {o.rstrip("/").lower() for o in allowed_origins}
+        self.include = _names(include)
+        self.include_tags = _names(include_tags)
+        self.include_paths = _names(include_paths)
+        self.exclude = _names(exclude)
+        self.allowed_origins = {o.rstrip("/").lower() for o in _names(allowed_origins)}
         self.max_result = int(max_result)
         self.timeout = float(timeout)
         self.auth = auth
         self.resource_url = resource_url.rstrip("/") if resource_url else None
-        self.authorization_servers = tuple(authorization_servers)
-        self.scopes = tuple(scopes)
+        self.authorization_servers = _names(authorization_servers)
+        self.scopes = tuple(name for item in _names(scopes) for name in item.split())
         self.audience = audience
         self.allow_writes = bool(allow_writes)
         self.forward_headers = forwarded
@@ -923,8 +923,12 @@ class MCPServer:
         server = self
         self._set_endpoint_timeout()
 
+        # With auth=, signing in comes first: a refusal by one of the app's own dependencies
+        # wouldn't tell the client where it can sign in. They run right after it.
+        app_dependencies = list(self.app._dependencies) if self.auth is not None else []
+
         async def mcp_endpoint(req: Request, raw: bytes = Body(default=b"", media_type="application/octet-stream")):
-            return await server.handle(req, raw)
+            return await server.handle(req, raw, dependencies=app_dependencies)
 
         async def mcp_other(req: Request):
             return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Method Not Allowed: the MCP endpoint takes POST"), status=405, headers=[(b"allow", b"POST")])
@@ -933,7 +937,13 @@ class MCPServer:
         # GET and DELETE only answer 405.
         for handler in (mcp_endpoint, mcp_other):
             _mark_gate(handler, "mcp")
-        self.app.post(self.path, name="cheema_mcp", include_in_schema=False)(mcp_endpoint)
+        saved = self.app._dependencies
+        try:
+            if app_dependencies:
+                self.app._dependencies = []
+            self.app.post(self.path, name="cheema_mcp", include_in_schema=False)(mcp_endpoint)
+        finally:
+            self.app._dependencies = saved
         self.app.get(self.path, name="cheema_mcp_get", include_in_schema=False)(mcp_other)
         self.app.delete(self.path, name="cheema_mcp_delete", include_in_schema=False)(mcp_other)
 
@@ -950,10 +960,15 @@ class MCPServer:
             if suffix:
                 meta_paths.append("/.well-known/oauth-protected-resource")
             taken = {r.path for r in self.app._routes if r.method.upper() == "GET"}
-            for i, meta_path in enumerate(meta_paths):
-                if meta_path in taken:
-                    continue
-                self.app.get(meta_path, name=f"cheema_mcp_resource_metadata_{len(self.app._mcp_servers)}_{i}", include_in_schema=False)(protected_resource_metadata)
+            # A client reads this to find out how to sign in, so app-wide dependencies stay off it.
+            self.app._dependencies = []
+            try:
+                for i, meta_path in enumerate(meta_paths):
+                    if meta_path in taken:
+                        continue
+                    self.app.get(meta_path, name=f"cheema_mcp_resource_metadata_{len(self.app._mcp_servers)}_{i}", include_in_schema=False)(protected_resource_metadata)
+            finally:
+                self.app._dependencies = saved
             if getattr(self.auth, _FIXED_TOKEN, False):
                 log_event("mcp.fixed_token_auth", level=30, message="the MCP endpoint uses a fixed token; use it only for tests and local work", path=self.path)
 
@@ -965,7 +980,7 @@ class MCPServer:
         if self.oauth is not None:
             self.oauth.install(self)
 
-    async def handle(self, req: Request, raw: bytes) -> Response:
+    async def handle(self, req: Request, raw: bytes, *, dependencies: Iterable[Depends] = ()) -> Response:
         headers = {k.lower(): v for k, v in req.headers.items()}
         origin = headers.get("origin")
         if origin is not None and origin.rstrip("/").lower() not in self.allowed_origins:
@@ -976,7 +991,24 @@ class MCPServer:
             try:
                 principal = await self._authenticate(req)
             except _AuthChallenge as challenge:
-                return self._challenge_response(challenge)
+                return self._challenge_response(challenge, req)
+        if not dependencies:
+            return await self._handle_message(req, raw, headers, principal)
+        specs = [ParamSpec(f"dep_{i}", "dep", None, dep, dep) for i, dep in enumerate(dependencies)]
+        _, cleanups = await resolve_dependencies(
+            specs, req=req, receive=req.scope["cheema.receive"], path_param_names=set(), validate_body_fn=None,
+            body_param_name=None, body_param_names=None, dep_cache={}, dependency_overrides=self.app.dependency_overrides,
+        )
+        failed: Optional[BaseException] = None
+        try:
+            return await self._handle_message(req, raw, headers, principal)
+        except BaseException as exc:
+            failed = exc
+            raise
+        finally:
+            await run_cleanups(cleanups, failed)
+
+    async def _handle_message(self, req: Request, raw: bytes, headers: dict[str, str], principal: Any) -> Response:
         try:
             message = json.loads(raw.decode("utf-8")) if raw else None
         except (ValueError, RecursionError):  # ValueError: not UTF-8, not JSON, or a number too long
@@ -1019,18 +1051,18 @@ class MCPServer:
         work = functools.partial(self._dispatch, method, params, req, modern=modern, principal=principal, state=state)
         if state is not None and "text/event-stream" in headers.get("accept", "") and (state.progress_token is not None or (state.can_ask and not modern)):
             return await self._stream_call(request_id, work, state, req, principal, modern=modern)
-        response, _ = await self._answer(request_id, method, work, modern=modern)
+        response, _ = await self._answer(request_id, method, work, req, modern=modern)
         if method == "initialize" and self._client_can_answer(params.get("capabilities")) and self._asks():
             # The older protocol says what a client can do only here; the session id carries it.
             response.headers = [*list(response.headers or []), (b"mcp-session-id", (_ELICIT_SESSION + secrets.token_urlsafe(18)).encode("ascii"))]
         return response
 
-    async def _answer(self, request_id: Any, method: str, work: Callable[[], Any], *, modern: bool) -> tuple[Response, dict[str, Any]]:
+    async def _answer(self, request_id: Any, method: str, work: Callable[[], Any], req: Request, *, modern: bool) -> tuple[Response, dict[str, Any]]:
         """Run one request and give its HTTP response and the JSON-RPC message inside it."""
         try:
             result = await work()
         except _AuthChallenge as challenge:
-            return self._challenge_response(challenge), p.error_body(request_id, p.INVALID_REQUEST, challenge.message)
+            return self._challenge_response(challenge, req), p.error_body(request_id, p.INVALID_REQUEST, challenge.message)
         except p.ProtocolError as exc:
             body = p.error_body(request_id, exc.code, exc.message, exc.data)
             return JSONResponse(body, status=exc.status), body
@@ -1424,10 +1456,12 @@ class MCPServer:
         meta["resource_name"] = self.name
         return meta
 
-    def _metadata_url(self) -> str:
+    def _metadata_url(self, root: str = "") -> str:
+        """Where the protected resource metadata is served. In a mounted app that is under ``root``."""
         assert self.resource_url is not None
         parts = urlsplit(self.resource_url)
-        return f"{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource{parts.path.rstrip('/')}"
+        prefix = root.rstrip("/") if parts.path.startswith(root.rstrip("/") + "/") else ""
+        return f"{parts.scheme}://{parts.netloc}{prefix}/.well-known/oauth-protected-resource{parts.path.rstrip('/')}"
 
     async def _authenticate(self, req: Request) -> Any:
         assert self.auth is not None
@@ -1449,8 +1483,8 @@ class MCPServer:
                 raise _AuthChallenge(401, self.scopes, "invalid_token", "The token was not issued for this MCP endpoint")
         return principal
 
-    def _challenge_response(self, challenge: "_AuthChallenge") -> Response:
-        parts = [f'resource_metadata="{self._metadata_url()}"']
+    def _challenge_response(self, challenge: "_AuthChallenge", req: Request) -> Response:
+        parts = [f'resource_metadata="{self._metadata_url(str(req.scope.get("root_path") or ""))}"']
         if challenge.scopes:
             parts.append(f'scope="{" ".join(challenge.scopes)}"')
         if challenge.error:
@@ -1512,7 +1546,7 @@ class MCPServer:
             body = body + b"\n[The route needs its own credential; send it with forward_headers on add_mcp().]"
         elif self.auth is not None and status == 401:
             raise _AuthChallenge(401, self.scopes, "invalid_token", "The route refused the token")
-        if self.auth is not None and status == 403 and tool.scopes and not tool.own_auth:
+        if self.auth is not None and status == 403 and tool.scopes and not tool.own_auth and not _has_scopes(principal, tool.scopes):
             raise _AuthChallenge(403, tool.scopes, "insufficient_scope", f"The {tool.name} tool needs these scopes: {' '.join(tool.scopes)}")
         return self._result(status, resp_headers, body, truncated)
 
