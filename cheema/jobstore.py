@@ -17,15 +17,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Collection, Optional, Protocol
 
+from ._handlers import json_default, run_handler
+from .annotations import signature
 from .databases.extras import _maybe_await, _need
 from .jobs import JobRecord, RetryPolicy, _call_job_handler, _run_at_timestamp
 from .logs import log_event
@@ -33,10 +37,39 @@ from .logs import log_event
 __all__ = ["JobQueue", "JobStore", "MemoryJobStore", "SQLiteJobStore", "RedisJobStore"]
 
 STATUSES = ("queued", "running", "succeeded", "failed")
+# How long a job waits for a worker that handles its name before any worker may put it on the failed list.
+UNHANDLED_AFTER = 7 * 86400.0
 
 
 def _dumps(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=json_default)
+
+
+def _storable(job: JobRecord) -> JobRecord:
+    """``job`` with a result and error that can be written down.
+
+    The work is done by now: failing to save what the handler returned would run it all again.
+    """
+    if job.result is not None:
+        try:
+            _dumps(job.result).encode("utf-8")
+        except Exception as exc:
+            log_event("job.result_dropped", level=30, job_id=job.id, job_name=job.name, error_kind=type(exc).__name__, error_message=str(exc))
+            job.result = None
+    if job.error is not None:
+        job.error = job.error.encode("utf-8", "replace").decode("utf-8")
+    return job
+
+
+def _for_others(job: JobRecord, names: Optional[Collection[str]], now: float) -> bool:
+    """True when a worker that handles ``names`` should leave ``job`` alone."""
+    return names is not None and job.name not in names and max(job.run_at, job.updated_at) > now - UNHANDLED_AFTER
+
+
+def _note_waiting(seen: set[str], name: str) -> None:
+    if name not in seen:
+        seen.add(name)
+        log_event("job.no_handler", level=30, job_name=name, message=f"a job named {name!r} is due, but no handler with that name is registered here; it waits for a worker that has one")
 
 
 def _policy_to_dict(policy: RetryPolicy) -> dict[str, Any]:
@@ -96,6 +129,9 @@ class JobStore(Protocol):
     ``claim`` hands one due job to one worker and leases it until ``lease_until``; a job whose lease
     runs out (its worker died) is due again. ``complete``, ``retry`` and ``fail`` only apply while
     ``worker`` still holds the lease, and return False otherwise.
+
+    With ``names``, ``claim`` only hands out jobs with one of those names, so queues with different
+    handlers can share a store. A store whose ``claim`` doesn't take it is asked without.
     """
 
     kind: str
@@ -106,7 +142,7 @@ class JobStore(Protocol):
 
     async def add(self, job: JobRecord) -> str: ...
 
-    async def claim(self, worker: str, lease_until: float, now: float) -> Optional[JobRecord]: ...
+    async def claim(self, worker: str, lease_until: float, now: float, names: Optional[Collection[str]] = None) -> Optional[JobRecord]: ...
 
     async def extend(self, job_id: str, worker: str, lease_until: float) -> bool: ...
 
@@ -139,6 +175,7 @@ class MemoryJobStore:
         self._jobs: dict[str, JobRecord] = {}
         self._idempotency: dict[str, str] = {}
         self._lock = asyncio.Lock()
+        self._waiting: set[str] = set()
 
     async def connect(self) -> None:
         return None
@@ -155,12 +192,17 @@ class MemoryJobStore:
                 self._idempotency[job.idempotency_key] = job.id
             return job.id
 
-    async def claim(self, worker: str, lease_until: float, now: float) -> Optional[JobRecord]:
+    async def claim(self, worker: str, lease_until: float, now: float, names: Optional[Collection[str]] = None) -> Optional[JobRecord]:
         async with self._lock:
             due = [
                 j for j in self._jobs.values()
                 if (j.status == "queued" and j.run_at <= now) or (j.status == "running" and (j.lease_until or 0) < now)
             ]
+            if names is not None:
+                mine = [j for j in due if not _for_others(j, names, now)]
+                for name in {j.name for j in due} - {j.name for j in mine}:
+                    _note_waiting(self._waiting, name)
+                due = mine
             if not due:
                 return None
             job = min(due, key=lambda j: (j.run_at, j.created_at))
@@ -239,12 +281,55 @@ _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _SQLITE_COLUMNS = "id, name, payload, status, attempts, retry, run_at, lease_until, worker, idempotency_key, error, result, created_at, updated_at"
 
 
+def open_sqlite(path: str, timeout: float, *statements: str) -> sqlite3.Connection:
+    """Open ``path`` in WAL mode and run ``statements``, waiting up to ``timeout`` seconds for other processes.
+
+    Switching a new file to WAL doesn't wait for SQLite's busy timeout, so several workers that start
+    together would see "database is locked".
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        conn = sqlite3.connect(path, timeout=timeout, isolation_level=None, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            for statement in statements:
+                conn.execute(statement)
+            return conn
+        except BaseException as exc:
+            conn.close()
+            if not isinstance(exc, sqlite3.OperationalError) or "locked" not in str(exc) or time.monotonic() > deadline:
+                raise
+        time.sleep(random.uniform(0.01, 0.05))
+
+
+class OwnThread:
+    """One worker thread for a store's blocking calls.
+
+    asyncio's shared pool also runs plain handlers. When those fill it, a lease or a lock couldn't be
+    renewed until one of them ends.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._pool: Optional[ThreadPoolExecutor] = None
+
+    async def run(self, fn: Callable[..., Any], *args: Any) -> Any:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=self._name)
+        return await asyncio.get_running_loop().run_in_executor(self._pool, fn, *args)
+
+    def stop(self) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False)
+
+
 class SQLiteJobStore:
     """Jobs in a SQLite file, with the standard library's ``sqlite3``.
 
     Every process on the machine that opens the same file shares the queue: the API and any number
     of ``cheema worker`` processes. Claims use ``BEGIN IMMEDIATE`` so two workers never get the same
-    job. Calls run in worker threads. ``table`` names the table (default ``cheema_jobs``).
+    job. Calls run in a thread of the store's own. ``table`` names the table (default ``cheema_jobs``).
     """
 
     kind = "sqlite"
@@ -259,28 +344,30 @@ class SQLiteJobStore:
         self.busy_timeout = float(busy_timeout)
         self._conn: Optional[sqlite3.Connection] = None
         self._lock = threading.Lock()
+        self._thread = OwnThread("cheema-jobs")
+        self._waiting: set[str] = set()
 
     async def connect(self) -> None:
-        await asyncio.to_thread(self._open)
+        await self._thread.run(self._open)
 
     def _open(self) -> None:
         if self._conn is not None:
             return
         directory = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(directory, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout * 1000)}")
         t = self.table
-        conn.execute(
+        conn = open_sqlite(
+            self.path,
+            self.busy_timeout,
+            f"PRAGMA busy_timeout={int(self.busy_timeout * 1000)}",
             f"CREATE TABLE IF NOT EXISTS {t} ("
             "id TEXT PRIMARY KEY, name TEXT NOT NULL, payload TEXT, status TEXT NOT NULL, "
             "attempts INTEGER NOT NULL DEFAULT 0, retry TEXT NOT NULL, run_at REAL NOT NULL, "
             "lease_until REAL, worker TEXT, idempotency_key TEXT UNIQUE, error TEXT, result TEXT, "
-            "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+            "created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+            f"CREATE INDEX IF NOT EXISTS {t}_due ON {t} (status, run_at)",
         )
-        conn.execute(f"CREATE INDEX IF NOT EXISTS {t}_due ON {t} (status, run_at)")
+        conn.row_factory = sqlite3.Row
         self._conn = conn
 
     async def close(self) -> None:
@@ -290,7 +377,8 @@ class SQLiteJobStore:
                 if conn is not None:
                     conn.close()
 
-        await asyncio.to_thread(_close)
+        await self._thread.run(_close)
+        self._thread.stop()
 
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -302,7 +390,8 @@ class SQLiteJobStore:
             with self._lock:
                 return fn(self._db())
 
-        return await asyncio.to_thread(_call)
+        self._db()  # say "isn't connected" here, without starting a thread for it
+        return await self._thread.run(_call)
 
     @staticmethod
     def _row(row: Optional[sqlite3.Row]) -> Optional[JobRecord]:
@@ -349,16 +438,21 @@ class SQLiteJobStore:
 
         return await self._run(_add)
 
-    async def claim(self, worker: str, lease_until: float, now: float) -> Optional[JobRecord]:
+    async def claim(self, worker: str, lease_until: float, now: float, names: Optional[Collection[str]] = None) -> Optional[JobRecord]:
         t = self.table
 
         def _claim(conn: sqlite3.Connection) -> Optional[JobRecord]:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    f"SELECT id FROM {t} WHERE (status = 'queued' AND run_at <= ?) OR (status = 'running' AND lease_until < ?) ORDER BY run_at, created_at LIMIT 1",
-                    (now, now),
-                ).fetchone()
+                due = "((status = 'queued' AND run_at <= ?) OR (status = 'running' AND lease_until < ?))"
+                row = conn.execute(f"SELECT id, name FROM {t} WHERE {due} ORDER BY run_at, created_at LIMIT 1", (now, now)).fetchone()
+                if row is not None and names is not None and row["name"] not in names:
+                    # Another queue's job is first: look past those, but not past one nobody took for days.
+                    _note_waiting(self._waiting, row["name"])
+                    row = conn.execute(
+                        f"SELECT id FROM {t} WHERE {due} AND (name IN ({', '.join('?' * len(names))}) OR max(run_at, updated_at) <= ?) ORDER BY run_at, created_at LIMIT 1",
+                        (now, now, *names, now - UNHANDLED_AFTER),
+                    ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")
                     return None
@@ -381,6 +475,7 @@ class SQLiteJobStore:
 
     async def _finish(self, job: JobRecord, worker: str) -> bool:
         t = self.table
+        _storable(job)
         keep_worker = worker if job.status == "succeeded" else None
         return await self._run(
             lambda conn: conn.execute(
@@ -424,12 +519,58 @@ def _text(value: Any) -> Any:
     return value.decode("utf-8") if isinstance(value, bytes) else value
 
 
+# A job's record is one key and each status has a sorted set of job ids. These scripts change both in one
+# step, so a worker that dies half way can't leave a job in no set at all.
+_ADD_SCRIPT = """
+if ARGV[4] ~= '' then  -- an entry of the adapter's list
+  if redis.call('lindex', KEYS[4], 0) ~= ARGV[4] then return false end
+  redis.call('lpop', KEYS[4])
+end
+if KEYS[3] ~= KEYS[1] then
+  local first = redis.call('get', KEYS[3])
+  if first then return first end
+  redis.call('set', KEYS[3], ARGV[1])
+end
+redis.call('set', KEYS[1], ARGV[2])
+redis.call('zadd', KEYS[2], ARGV[3], ARGV[1])
+return ARGV[1]
+"""
+_MOVE_SCRIPT = """
+if redis.call('get', KEYS[1]) ~= ARGV[2] then return -1 end
+if redis.call('zrem', KEYS[2], ARGV[1]) + redis.call('zrem', KEYS[3], ARGV[1]) == 0 then return 0 end
+if ARGV[3] ~= '' then
+  redis.call('set', KEYS[1], ARGV[3])
+  redis.call('zadd', KEYS[4], ARGV[4], ARGV[1])
+end
+return 1
+"""
+_SKIP_SCRIPT = """
+if redis.call('lindex', KEYS[1], 0) ~= ARGV[1] then return 0 end
+redis.call('lpop', KEYS[1])
+return 1
+"""
+_EXPIRE_SCRIPT = """
+local lease = redis.call('zscore', KEYS[1], ARGV[1])
+if not lease or tonumber(lease) > tonumber(ARGV[2]) then return 0 end
+redis.call('zrem', KEYS[1], ARGV[1])
+redis.call('zadd', KEYS[2], ARGV[2], ARGV[1])
+return 1
+"""
+_NO_SCRIPT = object()
+_BAD_RECORD = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
+_NO_SCRIPT_SIGNS = ("same slot", "same key slot", "crossslot", "unknown command", "no permission", "noperm", "can't run")
+
+
 class RedisJobStore:
     """Jobs in Redis (``pip install 'py-cheema-api[redis]'``), shared by workers on any machine.
 
     Pass a ``url``, a redis-py asyncio ``client`` or a connected ``RedisDatabase``. Keys start with
     ``prefix``. Jobs that ``RedisQueueAdapter`` pushed onto ``adapter_list`` (``"cheema:jobs"`` by
     default) are picked up too; pass ``adapter_list=None`` to leave that list alone.
+
+    Each change of a job is one Lua script, so a worker that dies can't lose it half way. Where Redis
+    refuses scripts the steps run one by one. On Redis Cluster, put the prefix in braces
+    (``prefix="{jobs}"``) so the keys share a slot and the scripts work.
     """
 
     kind = "redis"
@@ -444,6 +585,10 @@ class RedisJobStore:
         self._database = database
         self._client: Any = None
         self._owns_client = False
+        self._no_scripts: set[str] = set()
+        self._waiting: set[str] = set()
+        self._others: dict[str, tuple[str, float]] = {}  # jobs of other queues: id -> name, when they stop waiting
+        self._rest_until = 0.0
 
     def _k(self, *parts: str) -> str:
         return ":".join((self.prefix, *parts))
@@ -475,22 +620,65 @@ class RedisJobStore:
         return self._client
 
     async def _load(self, job_id: str) -> Optional[JobRecord]:
+        return (await self._read(job_id))[1]
+
+    async def _read(self, job_id: str) -> tuple[Any, Optional[JobRecord]]:
+        """A job's record as stored, and as a ``JobRecord``."""
         raw = await _maybe_await(self.client.get(self._k("job", job_id)))
-        if raw is None:
-            return None
-        return _record_from_dict(json.loads(_text(raw)))
+        return raw, self._parse(raw)
+
+    @staticmethod
+    def _parse(raw: Any) -> Optional[JobRecord]:
+        return None if raw is None else _record_from_dict(json.loads(_text(raw)))
+
+    async def _each(self, command: str, calls: list[tuple[Any, ...]]) -> list[Any]:
+        """Run one command with each of ``calls``' arguments, in few round trips where the client has pipelines."""
+        open_pipeline = getattr(self.client, "pipeline", None)
+        if open_pipeline is None:
+            return [await _maybe_await(getattr(self.client, command)(*args)) for args in calls]
+        out: list[Any] = []
+        for at in range(0, len(calls), 100):
+            pipe = open_pipeline(transaction=False)
+            for args in calls[at: at + 100]:
+                getattr(pipe, command)(*args)
+            out.extend(await pipe.execute())
+        return out
 
     async def _save(self, job: JobRecord) -> None:
         await _maybe_await(self.client.set(self._k("job", job.id), _dumps(_record_to_dict(job))))
 
+    async def _script(self, name: str, script: str, keys: list[str], *args: Any) -> Any:
+        """Run a script, or return ``_NO_SCRIPT`` when this client or server can't."""
+        run = getattr(self.client, "eval", None)
+        if run is None or name in self._no_scripts:
+            return _NO_SCRIPT
+        try:
+            return await _maybe_await(run(script, len(keys), *keys, *args))
+        except Exception as exc:
+            if not self._refused(name, exc):
+                raise
+            return _NO_SCRIPT
+
+    def _refused(self, step: str, exc: Exception) -> bool:
+        """True if Redis won't run ``step`` as a script here, now or later."""
+        reason = str(exc).lower()
+        if not any(sign in reason for sign in _NO_SCRIPT_SIGNS):
+            return False
+        self._no_scripts.add(step)
+        log_event("job.redis_scripts_refused", level=30, step=step, error_kind=type(exc).__name__, error_message=str(exc), message="Redis refused a script, so jobs move in separate steps and a worker killed at the wrong moment can lose one")
+        return True
+
     async def add(self, job: JobRecord) -> str:
-        c = self.client
-        if job.idempotency_key:
-            key = self._k("idem", job.idempotency_key)
-            if not await _maybe_await(c.set(key, job.id, nx=True)):
-                existing = await _maybe_await(c.get(key))
-                return str(_text(existing)) if existing is not None else job.id
-        await self._save(job)
+        body = _dumps(_record_to_dict(job)).encode("utf-8")  # before anything is written, so a payload that can't be saved uses up no key
+        c, record = self.client, self._k("job", job.id)
+        key = self._k("idem", job.idempotency_key) if job.idempotency_key else record
+        done = await self._script("add", _ADD_SCRIPT, [record, self._k("queued"), key], job.id, body, job.run_at, "")
+        if done is not _NO_SCRIPT:
+            return str(_text(done))
+        if job.idempotency_key and not await _maybe_await(c.set(key, job.id, nx=True)):
+            existing = await _maybe_await(c.get(key))
+            return str(_text(existing)) if existing is not None else job.id
+        await _maybe_await(c.set(record, body))
         await _maybe_await(c.zadd(self._k("queued"), {job.id: job.run_at}))
         return job.id
 
@@ -498,51 +686,137 @@ class RedisJobStore:
         if not self.adapter_list:
             return
         for _ in range(100):
-            raw = await _maybe_await(self.client.lpop(self.adapter_list))
+            # An entry stays on the list until its job is saved, in one step with taking it off.
+            peek = "take" not in self._no_scripts and getattr(self.client, "eval", None) is not None
+            try:
+                raw = await _maybe_await(self.client.lindex(self.adapter_list, 0) if peek else self.client.lpop(self.adapter_list))
+            except Exception as exc:
+                if not peek or not self._refused("take", exc):
+                    raise
+                continue
             if raw is None:
                 return
             try:
-                body = json.loads(_text(raw))
-                run_at_text = body.get("run_at")
-                run_at = _run_at_timestamp(delay_seconds=body.get("delay_seconds"), run_at=datetime.fromisoformat(run_at_text) if run_at_text else None)
-                job = JobRecord(id=uuid.uuid4().hex, name=str(body["job_name"]), payload=body.get("payload"), run_at=run_at, retry_policy=RetryPolicy(), idempotency_key=body.get("idempotency_key"))
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                value = json.loads(_text(raw))
+                run_at_text = value.get("run_at")
+                run_at = _run_at_timestamp(delay_seconds=value.get("delay_seconds"), run_at=datetime.fromisoformat(run_at_text) if run_at_text else None)
+                job = JobRecord(id=uuid.uuid4().hex, name=str(value["job_name"]), payload=value.get("payload"), run_at=run_at, retry_policy=RetryPolicy(), idempotency_key=value.get("idempotency_key"))
+                body = _dumps(_record_to_dict(job)).encode("utf-8")
+                record = self._k("job", job.id)
+                key = self._k("idem", job.idempotency_key) if job.idempotency_key else record
+            except _BAD_RECORD as exc:
+                if peek and await self._script("take", _SKIP_SCRIPT, [self.adapter_list], raw) != 1:
+                    continue  # another worker took it
                 log_event("job.invalid", level=30, source=self.adapter_list, error_kind=type(exc).__name__, error_message=str(exc))
                 continue
-            await self.add(job)
+            if peek:
+                await self._script("take", _ADD_SCRIPT, [record, self._k("queued"), key, self.adapter_list], job.id, body, job.run_at, raw)
+            else:
+                await self.add(job)
 
-    async def claim(self, worker: str, lease_until: float, now: float) -> Optional[JobRecord]:
-        c = self.client
+    async def claim(self, worker: str, lease_until: float, now: float, names: Optional[Collection[str]] = None) -> Optional[JobRecord]:
+        c, queued, running = self.client, self._k("queued"), self._k("running")
         await self._drain_adapter_list()
         now = max(now, time.time())  # jobs taken from the adapter list just now are due
-        expired = await _maybe_await(c.zrangebyscore(self._k("running"), "-inf", now, start=0, num=20))
+        expired = await _maybe_await(c.zrangebyscore(running, "-inf", now, start=0, num=20))
         for raw_id in expired or []:
             job_id = str(_text(raw_id))
-            if await _maybe_await(c.zrem(self._k("running"), job_id)):
-                await _maybe_await(c.zadd(self._k("queued"), {job_id: now}))
-        due = await _maybe_await(c.zrangebyscore(self._k("queued"), "-inf", now, start=0, num=10))
-        for raw_id in due or []:
-            job_id = str(_text(raw_id))
-            if not await _maybe_await(c.zrem(self._k("queued"), job_id)):
-                continue
-            job = await self._load(job_id)
-            if job is None:
-                continue
-            job.status, job.attempts, job.lease_until, job.worker, job.updated_at = "running", job.attempts + 1, lease_until, worker, now
-            await self._save(job)
-            await _maybe_await(c.zadd(self._k("running"), {job_id: lease_until}))
-            return job
+            if await self._script("expire", _EXPIRE_SCRIPT, [running, queued], job_id, now) is _NO_SCRIPT:
+                if await _maybe_await(c.zrem(running, job_id)):
+                    await _maybe_await(c.zadd(queued, {job_id: now}))
+        if names is not None and time.monotonic() < self._rest_until:
+            return None
+        began, start, size = time.monotonic(), 0, 10
+        while True:
+            due = await _maybe_await(c.zrangebyscore(queued, "-inf", now, start=start, num=size)) or []
+            ids = [str(_text(raw_id)) for raw_id in due]
+            if names is not None:
+                ids = [i for i in ids if not (i in self._others and self._others[i][1] > now and self._others[i][0] not in names)]
+            # Beyond the first few, everything so far was another queue's: read the rest in bulk.
+            bulk = dict(zip(ids, await self._each("get", [(self._k("job", i),) for i in ids]))) if start else {}
+            for job_id in ids:
+                try:
+                    raw, job = (bulk[job_id], self._parse(bulk[job_id])) if start else await self._read(job_id)
+                except _BAD_RECORD as exc:
+                    log_event("job.invalid", level=40, job_id=job_id, error_kind=type(exc).__name__, error_message=str(exc))
+                    await _maybe_await(c.zrem(queued, job_id))
+                    continue
+                if job is None:
+                    await _maybe_await(c.zrem(queued, job_id))
+                    continue
+                if job.status == "running" and (job.lease_until or 0) > now:
+                    continue  # its worker renewed the lease just now
+                if _for_others(job, names, now):
+                    if len(self._others) >= 100_000:
+                        self._others.clear()
+                    self._others[job_id] = (job.name, max(job.run_at, job.updated_at) + UNHANDLED_AFTER)
+                    _note_waiting(self._waiting, job.name)
+                    continue
+                job = await self._take(job_id, raw, job, worker, lease_until + time.monotonic() - began, now)
+                if job is not None:
+                    return job
+            if len(due) < size:
+                break
+            start, size = start + len(due), 1000
+        # Reading past a long line of other queues' jobs is work: rest in proportion to it.
+        took = time.monotonic() - began
+        if took > 0.05:
+            self._rest_until = time.monotonic() + min(10 * took, 5.0)
         return None
 
-    async def _owned(self, job_id: str, worker: str) -> Optional[JobRecord]:
-        current = await self._load(job_id)
-        if current is None or current.status != "running" or current.worker != worker:
+    async def _take(self, job_id: str, raw: Any, job: JobRecord, worker: str, lease_until: float, now: float) -> Optional[JobRecord]:
+        """Move a queued job to ``running`` under ``worker``'s lease. None when another worker was first."""
+        queued, running = self._k("queued"), self._k("running")
+        keys = [self._k("job", job_id), queued, queued, running]
+        if job.status in ("succeeded", "failed"):  # done already; only a stray entry is left
+            if await self._script("move", _MOVE_SCRIPT, keys, job_id, raw, "", 0) is _NO_SCRIPT:
+                await _maybe_await(self.client.zrem(queued, job_id))
             return None
-        return current
+
+        def lease(j: JobRecord) -> JobRecord:
+            j.status, j.attempts, j.lease_until, j.worker, j.updated_at = "running", j.attempts + 1, lease_until, worker, now
+            return j
+
+        lease(job)
+        moved = await self._script("move", _MOVE_SCRIPT, keys, job_id, raw, _dumps(_record_to_dict(job)), lease_until)
+        if moved is not _NO_SCRIPT:
+            return job if moved == 1 else None
+        if not await _maybe_await(self.client.zrem(queued, job_id)):
+            return None
+        fresh = await self._load(job_id)
+        if fresh is None:
+            return None
+        await self._save(lease(fresh))
+        await _maybe_await(self.client.zadd(running, {job_id: lease_until}))
+        return fresh
+
+    def _owns(self, job: Optional[JobRecord], worker: str) -> bool:
+        return job is not None and job.status == "running" and job.worker == worker
+
+    async def _update(self, job_id: str, worker: str, change: Callable[[JobRecord], tuple[bytes, float]], to: str) -> Any:
+        """Write a new record for a job this worker holds and put it in the set ``to``: True, False, or ``_NO_SCRIPT``."""
+        keys = [self._k("job", job_id), self._k("running"), self._k("queued"), self._k(to)]
+        for _ in range(5):
+            raw, current = await self._read(job_id)
+            if current is None or not self._owns(current, worker):
+                return False
+            body, score = change(current)
+            moved = await self._script("move", _MOVE_SCRIPT, keys, job_id, raw, body, score)
+            if moved is _NO_SCRIPT or moved >= 0:
+                return moved if moved is _NO_SCRIPT else moved == 1
+            # The record changed since it was read, by our own lease renewal most likely.
+        return False
 
     async def extend(self, job_id: str, worker: str, lease_until: float) -> bool:
-        current = await self._owned(job_id, worker)
-        if current is None:
+        def change(current: JobRecord) -> tuple[bytes, float]:
+            current.lease_until = lease_until
+            return _dumps(_record_to_dict(current)).encode("utf-8"), lease_until
+
+        done = await self._update(job_id, worker, change, "running")
+        if done is not _NO_SCRIPT:
+            return bool(done)
+        current = await self._load(job_id)
+        if current is None or not self._owns(current, worker):
             return False
         current.lease_until = lease_until
         await self._save(current)
@@ -550,14 +824,26 @@ class RedisJobStore:
         return True
 
     async def _finish(self, job: JobRecord, worker: str) -> bool:
-        if await self._owned(job.id, worker) is None:
-            return False
-        if not await _maybe_await(self.client.zrem(self._k("running"), job.id)):
-            return False
+        _storable(job)
         job.lease_until = None
         job.worker = worker if job.status == "succeeded" else None
-        await self._save(job)
         score = job.run_at if job.status == "queued" else job.updated_at
+
+        def change(current: JobRecord) -> tuple[bytes, float]:
+            try:
+                return _dumps(_record_to_dict(job)).encode("utf-8"), score
+            except Exception:  # the handler put something in the payload that JSON can't hold
+                job.payload = current.payload
+                return _dumps(_record_to_dict(job)).encode("utf-8"), score
+
+        done = await self._update(job.id, worker, change, job.status)
+        if done is not _NO_SCRIPT:
+            return bool(done)
+        current = await self._load(job.id)
+        if current is None or not self._owns(current, worker) or not await _maybe_await(self.client.zrem(self._k("running"), job.id)):
+            return False
+        body, score = change(current)
+        await _maybe_await(self.client.set(self._k("job", job.id), body))
         await _maybe_await(self.client.zadd(self._k(job.status), {job.id: score}))
         return True
 
@@ -578,12 +864,16 @@ class RedisJobStore:
         return out
 
     async def replay(self, job_id: str, now: float) -> bool:
-        if not await _maybe_await(self.client.zrem(self._k("failed"), job_id)):
-            return False
-        job = await self._load(job_id)
-        if job is None:
+        failed, queued = self._k("failed"), self._k("queued")
+        raw, job = await self._read(job_id)
+        if job is None or job.status != "failed":
             return False
         job.status, job.attempts, job.error, job.run_at, job.updated_at = "queued", 0, None, now, now
+        moved = await self._script("move", _MOVE_SCRIPT, [self._k("job", job_id), failed, failed, queued], job_id, raw, _dumps(_record_to_dict(job)), now)
+        if moved is not _NO_SCRIPT:
+            return bool(moved == 1)
+        if not await _maybe_await(self.client.zrem(failed, job_id)):
+            return False
         await self._save(job)
         await _maybe_await(self.client.zadd(self._k("queued"), {job_id: now}))
         return True
@@ -592,17 +882,23 @@ class RedisJobStore:
         return {s: int(await _maybe_await(self.client.zcard(self._k(s))) or 0) for s in STATUSES}
 
     async def prune(self, before: float) -> int:
-        ids = await _maybe_await(self.client.zrangebyscore(self._k("succeeded"), "-inf", before, start=0, num=1000))
-        removed = 0
-        for raw_id in ids or []:
-            job_id = str(_text(raw_id))
-            job = await self._load(job_id)
-            await _maybe_await(self.client.delete(self._k("job", job_id)))
-            if job is not None and job.idempotency_key:
-                await _maybe_await(self.client.delete(self._k("idem", job.idempotency_key)))
-            await _maybe_await(self.client.zrem(self._k("succeeded"), job_id))
-            removed += 1
-        return removed
+        removed, started = 0, time.monotonic()
+        while True:
+            ids = await _maybe_await(self.client.zrangebyscore(self._k("succeeded"), "-inf", before, start=0, num=1000)) or []
+            old = [str(_text(raw_id)) for raw_id in ids]
+            jobs = []
+            for raw in await self._each("get", [(self._k("job", i),) for i in old]):
+                try:
+                    jobs.append(self._parse(raw))
+                except _BAD_RECORD:
+                    continue
+            await self._each("delete", [(self._k("job", i),) for i in old])
+            await self._each("delete", [(self._k("idem", j.idempotency_key),) for j in jobs if j is not None and j.idempotency_key])
+            await self._each("zrem", [(self._k("succeeded"), i) for i in old])
+            removed += len(old)
+            # A worker does this between two jobs: leave the rest of a very long list for next time.
+            if len(ids) < 1000 or time.monotonic() - started > 5.0:
+                return removed
 
 
 # --- the queue ----------------------------------------------------------------------------
@@ -613,11 +909,14 @@ class JobQueue:
 
     - ``@queue.job("name")`` or ``queue.register("name", fn)`` adds a handler. Handlers take the
       payload (or ``payload``, ``job`` and ``queue`` by name), like ``InMemoryJobQueue``.
+    - Workers only take jobs they have a handler for, so several queues can share a store. A job
+      whose name no worker knows waits, with a warning in the log, and fails after 7 days.
     - ``await queue.enqueue("name", payload, delay_seconds=..., retry=RetryPolicy(...), idempotency_key=...)``
     - A job that runs out of retries is ``"failed"``: list them with ``failed_jobs()`` and run one
       again with ``replay(job_id)``.
     - Workers hold a lease of ``lease_seconds`` on a job and renew it while the handler runs. If a
-      worker dies, the job is handed out again once the lease runs out.
+      worker dies, the job is handed out again once the lease runs out. That counts as an attempt, so
+      it needs ``max_retries`` of at least 1: without, the job goes to the failed list instead.
     - Succeeded jobs are deleted ``keep_succeeded`` seconds after they finish (``None`` keeps them).
     """
 
@@ -636,6 +935,7 @@ class JobQueue:
         self._connected = False
         self._active = 0
         self._last_prune = 0.0
+        self._claim_takes_names: Optional[bool] = None
         self.worker_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.processed = 0
         self.succeeded = 0
@@ -686,7 +986,8 @@ class JobQueue:
     async def stop(self) -> None:
         """Stop taking jobs; wait up to ``stop_timeout`` for running ones, then cancel them.
 
-        A cancelled job keeps its lease and is handed out again once the lease runs out.
+        A cancelled job keeps its lease and is handed out again once the lease runs out, or goes to the
+        failed list if it has no retries left.
         """
         if not self._running and not self._tasks:
             return
@@ -763,7 +1064,13 @@ class JobQueue:
         """Claim and run one due job. Returns False when no job was due."""
         await self.connect()
         now = time.time()
-        job = await self.store.claim(self.worker_id, now + self.lease_seconds, now)
+        if self._claim_takes_names is None:
+            try:
+                self._claim_takes_names = "names" in signature(self.store.claim).parameters
+            except (TypeError, ValueError):
+                self._claim_takes_names = False
+        more = {"names": tuple(self._handlers)} if self._claim_takes_names else {}
+        job = await self.store.claim(self.worker_id, now + self.lease_seconds, now, **more)
         if job is None:
             return False
         await self._run_job(job)
@@ -777,6 +1084,10 @@ class JobQueue:
             count += 1
             if deadline is not None and time.monotonic() > deadline:
                 break
+        try:
+            await self._maybe_prune()
+        except Exception as exc:  # the jobs are done; old ones can go next time
+            log_event("job.store_error", level=40, queue=self.name, error_kind=type(exc).__name__, error_message=str(exc))
         return count
 
     async def _worker_loop(self, _idx: int) -> None:
@@ -814,10 +1125,16 @@ class JobQueue:
 
     async def _heartbeat(self, job: JobRecord) -> None:
         interval = max(0.05, self.lease_seconds / 3.0)
+        wait = interval
         while True:
-            await asyncio.sleep(interval)
-            if not await self.store.extend(job.id, self.worker_id, time.time() + self.lease_seconds):
-                return
+            await asyncio.sleep(wait)
+            try:
+                if not await self.store.extend(job.id, self.worker_id, time.time() + self.lease_seconds):
+                    return
+                wait = interval
+            except Exception as exc:  # the lease still has time left: try again soon
+                log_event("job.lease_not_renewed", level=30, queue=self.name, job_id=job.id, job_name=job.name, error_kind=type(exc).__name__, error_message=str(exc))
+                wait = max(0.05, min(interval / 4.0, 2.0))
 
     async def _run_job(self, job: JobRecord) -> None:
         self._active += 1
@@ -833,7 +1150,7 @@ class JobQueue:
                 return
             heartbeat = asyncio.ensure_future(self._heartbeat(job))
             try:
-                result = await _call_job_handler(handler, job.payload, job=job, queue=self)
+                result = await run_handler(_call_job_handler(handler, job.payload, job=job, queue=self))
             except Exception as exc:
                 heartbeat.cancel()
                 if job.attempts <= int(job.retry_policy.max_retries):
