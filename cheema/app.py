@@ -108,6 +108,7 @@ from .response import (
 )
 from .response_filter import compile_response_filter, wraps_model
 from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
+from .security import api_key_headers
 from .utils import call_callable, is_async_callable, run_sync
 
 if TYPE_CHECKING:
@@ -2583,10 +2584,22 @@ class Cheema:
                             cache_hit.headers = [*list(cache_hit.headers or []), *list(hit_sub.headers)]
                         return cache_hit
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
+                if cache_state is not None:
+                    sub_response = req.scope.get("cheema.response")
+                    before_handler = list(sub_response.headers or []) if sub_response is not None else []
                 if route.handler is route.async_handler:  # unless the handler was swapped since
                     res = await route.handler(**call_kwargs)
                 else:
                     res = await call_callable(route.handler, **call_kwargs)
+                if cache_state is not None:
+                    sub_response = req.scope.get("cheema.response")
+                    if sub_response is not None:
+                        # What the handler itself put on ``response``: stored with the reply.
+                        added = list(sub_response.headers or [])
+                        for pair in before_handler:
+                            if pair in added:
+                                added.remove(pair)
+                        req.scope["cheema.handler_headers"] = added
                 returned = res
                 if route.validate_response_fn is not None:
                     if not isinstance(res, Response):
@@ -2691,6 +2704,8 @@ class Cheema:
         if rc.skip_authorized and (
             self._request_header(req, b"authorization") is not None
             or self._request_header(req, b"cookie") is not None
+            # An API key header too, unless ``vary`` already keeps one key's replies from another's.
+            or any(self._request_header(req, h.encode("latin1")) is not None for h in api_key_headers() if h not in rc.vary)
         ):
             return None, None
         backend = rc.backend if rc.backend is not None else self.cache
@@ -2720,10 +2735,16 @@ class Cheema:
             # Headers that dependencies added are per request: keep them out of the stored entry,
             # since they are added again on each hit.
             sub = req.scope.get("cheema.response")
+            dependency_headers = list((sub.headers or []) if sub is not None else [])
+            for pair in req.scope.get("cheema.handler_headers") or []:
+                if pair in dependency_headers:
+                    dependency_headers.remove(pair)
             per_request = [
                 (k.encode("latin1") if isinstance(k, str) else bytes(k), v.encode("latin1") if isinstance(v, str) else bytes(v))
-                for k, v in ((sub.headers or []) if sub is not None else [])
+                for k, v in dependency_headers
             ]
+            # Privacy is judged on everything the reply carries, before any of it is set aside.
+            all_headers = list(headers)
             for pair in per_request:
                 if pair in headers:
                     headers.remove(pair)
@@ -2731,7 +2752,7 @@ class Cheema:
             return resp
         vary_names = list(rc.vary)
         sent_vary: set[str] = set()
-        for k, v in headers:
+        for k, v in all_headers:
             lk = k.lower()
             if lk == b"set-cookie":
                 return resp

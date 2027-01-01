@@ -11,12 +11,13 @@ import re
 import secrets
 import time
 import zlib
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Iterable, Optional
 
 from .annotations import signature
 from .cache import MemoryCache
 from .logs import log_event
 from .problem import raw_error_body
+from .security import api_key_headers
 
 HTTPMiddleware = Callable[..., Awaitable[Any]]
 ASGIApp = Callable[[dict, Callable, Callable], Awaitable[Any]]
@@ -590,8 +591,11 @@ class ResponseCacheMiddleware:
         max_entries: int = 1024,
         cache_statuses: Optional[set[int]] = None,
         cache: Optional["MemoryCache"] = None,
+        private_headers: Optional[Iterable[str]] = None,
     ):
         self.ttl_seconds = float(ttl_seconds)
+        # None: x-api-key and the headers api_key_auth() reads. () caches them like any other.
+        self.private_headers = None if private_headers is None else tuple(h.lower() for h in private_headers)
         self.methods = {m.upper() for m in (methods or ["GET", "HEAD"])}
         self.key_func = key_func
         self.cache_statuses = set(cache_statuses or {200})
@@ -608,7 +612,11 @@ class ResponseCacheMiddleware:
         query = scope.get("query_string", b"")
         headers = _headers_to_map(scope.get("headers"))
         accept = (headers.get("accept") or [""])[-1]
-        return f"{method}:{path}?{query.decode('latin1')}|accept={accept}"
+        # The host, for apps that answer by host name, and the encodings, so that a client that
+        # takes no gzip isn't sent a compressed copy.
+        host = (headers.get("host") or [""])[-1].lower()
+        encoding = ",".join(headers.get("accept-encoding") or []).lower()
+        return f"{method}:{path}?{query.decode('latin1')}|accept={accept}|host={host}|accept-encoding={encoding}"
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -620,7 +628,8 @@ class ResponseCacheMiddleware:
                 await app(scope, receive, send)
                 return
             headers_map = _headers_to_map(scope.get("headers"))
-            if "authorization" in headers_map or "cookie" in headers_map:
+            private = api_key_headers() if self.private_headers is None else self.private_headers
+            if "authorization" in headers_map or "cookie" in headers_map or any(h in headers_map for h in private):
                 # A response to a signed-in request may be personal: don't serve it to others.
                 await app(scope, receive, send)
                 return
