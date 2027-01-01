@@ -39,6 +39,7 @@ from ..production import _mark_gate, _route_calls
 from ..request import Request, State
 from ..response import JSONResponse, Response, StreamingResponse
 from ..routing import Match, _is_valid_converter_value, _segment_params, _segment_parts
+from ..security import api_key_headers
 from . import protocol as p
 from .components import (
     ROWS_CUT_HEADER,
@@ -1698,8 +1699,14 @@ class MCPServer:
             # timeout. Any other route keeps the app's own limit, as over plain HTTP.
             SCOPE_KEY: {"tool": tool.name, "state": state, "timeout": self.timeout if tool.route is None or tool.reports else None},
         }
+        # Two reasons for the response caches to leave the call alone. They know a signed-in request by
+        # its headers, and this one may hold none of those the caller sent.
+        private = api_key_headers() | {"cookie"}
+        scope[SCOPE_KEY]["signed_in"] = self.auth is not None or "cheema.mount_auth" in outer or any(k.decode("latin-1").lower() in private for k, _ in outer.get("headers", []))
         if tool.route is not None:
             scope[SCOPE_KEY]["route"] = (self.app, path, Match(handler=tool.route, params=path_values))
+            # And its path may be the address of something else: ``/users/export`` for the user "export".
+            scope[SCOPE_KEY]["borrowed_path"] = not self._owns_path(tool, path)
         if "state" in outer:
             scope["state"] = _copied_state(outer["state"])
         if "cheema.mount_auth" in outer:  # who the gate of the mount this app is behind let in
@@ -1741,6 +1748,12 @@ class MCPServer:
         if tool.method == "HEAD":
             chunks, size = [], 0
         return status, resp_headers, b"".join(chunks), size
+
+    def _owns_path(self, tool: MCPTool, path: str) -> bool:
+        """Whether a plain request for ``path`` would reach the tool's route too."""
+        found = self.app.router.match(tool.method, path)
+        prefixes = [m.prefix for m in self.app._static_mounts] + [prefix for prefix, _ in self.app._subapps]
+        return found is not None and found.handler is tool.route and not any(path == p or path.startswith(p + "/") for p in prefixes)
 
     def _result(self, status: int, headers: dict[str, str], body: bytes, size: int, *, typed: bool = False) -> dict[str, Any]:
         content_type = headers.get("content-type", "")

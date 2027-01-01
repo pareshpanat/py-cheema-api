@@ -3098,8 +3098,12 @@ class Cheema:
     async def _route_cache_lookup(self, rc: RouteCache, req: Request):
         if req.method not in ("GET", "HEAD"):
             return None, None
+        agent_call = req.scope.get("cheema.mcp_call") or {}
+        if agent_call.get("borrowed_path"):  # the reply belongs to another address
+            return None, None
         if rc.skip_authorized and (
-            self._request_header(req, b"authorization") is not None
+            agent_call.get("signed_in")
+            or self._request_header(req, b"authorization") is not None
             or self._request_header(req, b"cookie") is not None
             # An API key header too, unless ``vary`` already keeps one key's replies from another's.
             or any(self._request_header(req, h.encode("latin1")) is not None for h in api_key_headers() if h not in rc.vary)

@@ -722,6 +722,10 @@ class ResponseCacheMiddleware:
                 return
             headers_map = _headers_to_map(scope.get("headers"))
             private = api_key_headers() if self.private_headers is None else self.private_headers
+            agent_call = scope.get("cheema.mcp_call") or {}
+            if agent_call.get("borrowed_path") or (agent_call.get("signed_in") and self.private_headers != ()):
+                await app(scope, receive, send)
+                return
             if "authorization" in headers_map or "cookie" in headers_map or any(h in headers_map for h in private):
                 # A response to a signed-in request may be personal: don't serve it to others.
                 await app(scope, receive, send)
