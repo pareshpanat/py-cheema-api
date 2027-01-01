@@ -152,7 +152,8 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ### v1.5.1
 
-Fixes for two serious bugs in 1.5.0. Upgrade if you use `EventSourceResponse`.
+Fixes for two serious bugs in 1.5.0 and an older caching leak. Upgrade if you use
+`EventSourceResponse` or `ResponseCacheMiddleware`.
 
 **Fixed**
 
@@ -168,6 +169,10 @@ Fixes for two serious bugs in 1.5.0. Upgrade if you use `EventSourceResponse`.
   handler still runs.
 - A client that left before a watched stream started no longer logs an error or skips the reply's
   background task.
+- `ResponseCacheMiddleware` ignored a reply's `Vary`, so a reply that varied on a header, such as
+  one naming the user, could be served to someone else. This is older than 1.5.0. It now keeps a
+  copy per value of the named headers, and no longer stores a reply with `Vary: *` or
+  `Cache-Control: no-cache`.
 
 There are no breaking changes. On 1.5.0 and unable to upgrade yet?
 `Cheema(stop_streams_on_disconnect=True)` covers the first bug for event streams requested without a
