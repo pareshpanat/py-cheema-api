@@ -130,7 +130,10 @@ async def ask_gate(gate: Any, req: Request, *, on_loop: bool = False) -> Any:
         raise RuntimeError("an auth= gate with yield did not yield")
     if isinstance(value, Depends) or inspect.isawaitable(value):
         raise TypeError(f"an auth= gate returned {type(value).__name__}, which says nothing about the caller")
-    if value is None and (_is_sign_in(fn) or any(_is_sign_in(call) and who is None for call, who in found.items())):
-        return False
+    if value is None:
+        # Of two optional sign-ins, a token or an API key, one is enough.
+        signed_in = [who is not None for call, who in found.items() if _is_sign_in(call)]
+        if _is_sign_in(fn) or (signed_in and not any(signed_in)):
+            return False
     return value
 
