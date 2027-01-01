@@ -233,6 +233,14 @@ class WebSocket:
     def path(self)->str: return self.scope["path"]
 
     @property
+    def app(self):
+        return self.scope.get("app")
+
+    @property
+    def state(self) -> State:
+        return _scope_state(self.scope)
+
+    @property
     def session(self) -> Dict[str, Any]:
         """The session ``SessionMiddleware`` loaded for this connection (read-only here)."""
         data = self.scope.get("cheema.session")
@@ -297,11 +305,10 @@ class WebSocket:
         self._last_activity = time.monotonic()
 
     def select_subprotocol(self, allowed: list[str]) -> Optional[str]:
-        allowed_set = {x.strip().lower(): x for x in allowed}
+        allowed_set = {x.strip().lower() for x in allowed}
         for requested in self.requested_subprotocols:
-            match = allowed_set.get(requested.lower())
-            if match is not None:
-                return match
+            if requested.lower() in allowed_set:
+                return requested  # as the client wrote it: it refuses a spelling it didn't offer
         return None
 
     async def accept_subprotocol(self, allowed: list[str], fallback: Optional[str] = None):
@@ -354,7 +361,13 @@ class WebSocket:
         self.touch()
 
     async def send_json(self, data: Any):
-        await self.send_text(json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+        text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+        if not text.isascii():
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:  # half of a surrogate pair: only its JSON escape can be sent
+                text = json.dumps(data, separators=(",", ":"))
+        await self.send_text(text)
 
     async def send_ping(self, payload: str = "cheema:ping"):
         await self.send_text(payload)
@@ -370,15 +383,25 @@ class WebSocket:
             raise exc
 
     def start_heartbeat(self, *, interval: float = 20.0, idle_timeout: float = 60.0, ping_payload: str = "cheema:ping", close_code: int = 1001, close_reason: str = "Idle timeout"):
+        """Send ``ping_payload`` every ``interval`` seconds in a task, until the connection ends.
+
+        A ping counts as activity, like every message in or out, so ``idle_timeout`` closes only
+        a connection that was quiet for that long between two pings: it needs an ``interval``
+        longer than ``idle_timeout``. To close clients that send nothing, read with
+        ``receive_with_idle_timeout()``.
+        """
         async def _runner():
             while not self.closed:
                 await asyncio.sleep(float(interval))
                 if self.closed:
                     return
-                if idle_timeout > 0 and self.idle_seconds >= float(idle_timeout):
-                    await self.close(close_code, reason=close_reason)
+                try:
+                    if idle_timeout > 0 and self.idle_seconds >= float(idle_timeout):
+                        await self.close(close_code, reason=close_reason)
+                        return
+                    await self.send_ping(ping_payload)
+                except Exception:  # the client has gone; whoever reads from it is told
                     return
-                await self.send_ping(ping_payload)
         return asyncio.create_task(_runner())
 
     async def close(self, code: int = 1000, reason: Optional[str] = None):
@@ -433,9 +456,21 @@ def ws_close_reason(code: int) -> str:
 
 
 class ConnectionManager:
+    """The open WebSockets of this process, to send a message to all of them or to a group.
+
+    A broadcast goes to every client at the same time. One that hasn't taken a message after
+    ``send_timeout`` seconds is removed and its connection closed (1013).
+    """
+
+    send_timeout: float = 10.0
+    # How long a broadcast waits for its slowest clients before it leaves them to catch up on their own.
+    _patience: float = 1.0
+
     def __init__(self):
         self._connections: dict[int, WebSocket] = {}
         self._groups: dict[str, set[int]] = {}
+        self._behind: dict[int, asyncio.Task] = {}
+        self._closing: set[asyncio.Task] = set()
 
     def _key(self, ws: WebSocket) -> int:
         return id(ws)
@@ -503,24 +538,79 @@ class ConnectionManager:
             keys = list(self._connections.keys())
         else:
             keys = list(self._groups.get(group, set()))
-        stale: list[int] = []
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.send_timeout
+        # Python 3.12 can run a task right away, and a message that goes out at once then costs no more than before.
+        eager: dict[str, Any] = {"eager_start": True} if sys.version_info >= (3, 12) else {}
+        sends: dict[asyncio.Task, WebSocket] = {}
         for key in keys:
             if exclude_key is not None and key == exclude_key:
                 continue
             ws = self._connections.get(key)
-            if ws is None or ws.closed:
-                stale.append(key)
+            if ws is None:
                 continue
-            try:
-                value = sender(ws)
-                if asyncio.iscoroutine(value):
-                    await value
-            except Exception:
-                stale.append(key)
-        for key in stale:
-            ws = self._connections.get(key)
-            if ws is not None:
+            if ws.closed:
                 self.remove(ws)
+                continue
+            earlier = self._behind.get(key)
+            task = asyncio.Task(self._send_one(ws, sender, earlier), loop=loop, **eager)
+            if task.done():
+                continue
+            if earlier is None:
+                sends[task] = ws
+            else:  # still busy with an earlier message: this one waits its turn, and nobody waits for it
+                self._fall_behind(ws, task, deadline)
+        if not sends:
+            return
+        try:
+            _, slow = await asyncio.wait(sends, timeout=min(self._patience, self.send_timeout))
+        except BaseException:
+            for task in sends:
+                task.cancel()
+            raise
+        for task in slow:
+            self._fall_behind(sends[task], task, deadline)
+
+    async def _send_one(self, ws: WebSocket, sender, earlier: Optional[asyncio.Task]):
+        if earlier is not None:
+            await asyncio.wait([earlier])
+            if self._key(ws) not in self._connections:  # dropped, or gone, meanwhile
+                return
+        try:
+            value = sender(ws)
+            if asyncio.iscoroutine(value):
+                await value
+        except Exception:
+            self.remove(ws)
+
+    def _fall_behind(self, ws: WebSocket, task: asyncio.Task, deadline: float):
+        key = self._key(ws)
+        timer = asyncio.get_running_loop().call_at(deadline, self._drop, ws, task)
+        self._behind[key] = task
+
+        def done(_task: asyncio.Task):
+            timer.cancel()
+            if self._behind.get(key) is task:
+                del self._behind[key]
+
+        task.add_done_callback(done)
+
+    def _drop(self, ws: WebSocket, task: asyncio.Task):
+        if task.done():
+            return
+        self.remove(ws)
+        task.cancel()
+        closing = asyncio.ensure_future(self._close_slow(ws))
+        self._closing.add(closing)  # the event loop itself keeps no hold on a task
+        closing.add_done_callback(self._closing.discard)
+
+    async def _close_slow(self, ws: WebSocket):
+        try:
+            async with asyncio.timeout(self.send_timeout):  # this may wait for the client as well
+                await ws.close(1013, reason="Too slow")
+        except Exception:
+            pass
 
 def _origin_for_scope(scope: dict, host_header: Optional[str]) -> str:
     scheme = str(scope.get("scheme") or "http")
