@@ -107,7 +107,7 @@ ORDINARY = [
 FUNCTIONS = [
     "pg_sleep_for('1 hour')", "pg_sleep_until('2030-01-01')", "pg_ls_waldir()", "pg_ls_logdir()", "pg_advisory_lock(1)",
     "pg_notify('a', 'b')", "pg_reload_conf()", "pg_terminate_backend(1)", "pg_catalog.pg_sleep_for('1 s')", "dblink_connect('x')",
-    "lo_from_bytea(0, 'x')", "lo_get(1)", "get_lock('a', 100)", "GET_LOC\u212a('a', 100)", "read_ndjson('f')", "read_json_objects('f')",
+    "lo_from_bytea(0, 'x')", "lo_get(1)", "lo_unlink(1)", "get_lock('a', 100)", "GET_LOC\u212a('a', 100)", "read_ndjson('f')", "read_json_objects('f')",
     "parquet_scan('f')", "utl_http.request('http://a/')", "sys.utl_file.fopen('D', 'f', 'r')", "dbms_pipe.receive_message('a')",
     "sleep_ms(100)", "write_log('x')", "json_execute_serialized_sql('x')", "read_single_csv_file('x')", "parquet_full_metadata('x')",
     "pg_copy_physical_replication_slot('a', 'b')",

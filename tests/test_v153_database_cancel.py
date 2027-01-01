@@ -87,6 +87,35 @@ def test_timed_out_bulk_insert_writes_nothing(tmp_path):
         assert db.info()["in_use"] == 0 and db.info()["idle"] == 1
 
 
+def test_rows_written_after_a_timeout_are_not_kept(tmp_path):
+    db = SQLiteDatabase(str(tmp_path / "a.db"), pool_size=1)
+    app = Cheema(request_timeout=0.05)
+    app.add_database(db)
+
+    def slowly(n):
+        time.sleep(0.0005)
+        return n
+
+    @app.on_event("startup")
+    async def schema():
+        async with db.acquire() as conn:
+            await conn.execute("CREATE TABLE t (n INTEGER)")
+            conn.raw.create_function("slowly", 1, slowly)
+
+    @app.post("/bulk")
+    async def bulk(conn=use_database(transaction=True)):
+        await conn.executemany("INSERT INTO t VALUES (slowly(?))", [(i,) for i in range(400)])
+
+    @app.get("/count")
+    async def count(conn=use_database()):
+        return await conn.fetch_val("SELECT count(*) FROM t")
+
+    with TestClient(app) as client:
+        assert client.post("/bulk").status_code == 408
+        time.sleep(0.3)  # as long as the rest would have taken
+        assert client.get("/count").json() == 0
+
+
 def test_begin_that_was_still_waiting_for_the_lock_is_undone(tmp_path):
     path = str(tmp_path / "a.db")
 

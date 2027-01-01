@@ -8,7 +8,7 @@ import time
 import pytest
 
 from cheema import Cheema, Depends, MemoryCache
-from cheema.testing import TestClient
+from cheema.testing import AsyncTestClient, TestClient
 from cheema.webhooks import _Seen, sign_webhook, verify_webhook
 
 SECRET = "whook-secret-0123456789abcdef"
@@ -144,6 +144,21 @@ def test_copies_sent_together_are_handled_once():
         assert sum(await asyncio.gather(*[w.check_and_add("a", 300) for w in workers])) == 1
 
     asyncio.run(main())
+
+
+def test_a_route_runs_once_for_copies_that_arrive_together():
+    app, ran = Cheema(), []
+
+    @app.post("/")
+    async def hook(body: bytes = Depends(verify_webhook(SECRET, replay_cache=Slow()))):
+        ran.append(body)
+
+    async def main():
+        headers = sign_webhook(SECRET, b"{}")
+        async with AsyncTestClient(app) as c:
+            return [r.status_code for r in await asyncio.gather(*[c.post("/", content=b"{}", headers=headers) for _ in range(8)])]
+
+    assert sorted(asyncio.run(main())) == [200] + [409] * 7 and ran == [b"{}"]
 
 
 def test_a_delivery_is_not_lost_when_the_cache_is_down():

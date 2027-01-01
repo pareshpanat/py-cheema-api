@@ -145,11 +145,12 @@ class Req:
 
 
 def attempt(guard, user, ip):
+    req = Req(ip)  # one request: a second one would count as a second attempt
     try:
-        guard.check(Req(ip), user)
+        guard.check(req, user)
     except HTTPError as exc:
         return exc.status
-    return guard.failure(Req(ip), user)
+    return guard.failure(req, user)
 
 
 def test_the_attempt_store_keeps_to_its_size():

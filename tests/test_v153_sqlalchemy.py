@@ -62,6 +62,22 @@ def test_a_refused_request_rolls_back():
     assert session.log == ["rollback", "close"]
 
 
+def test_a_later_dependency_that_refuses_rolls_back():
+    session = Session()
+    app = make_app(session)
+
+    def refuses():
+        raise HTTPException(403, "no")
+
+    @app.post("/")
+    async def route(_db=Db, _r=Depends(refuses)):
+        return {}
+
+    with TestClient(app) as client:
+        assert client.post("/").status_code == 403
+    assert session.log == ["rollback", "close"]
+
+
 def test_a_commit_cut_off_by_the_timeout_is_left_alone():
     session = Session(commit_seconds=0.2)
     app = make_app(session, request_timeout=0.05)

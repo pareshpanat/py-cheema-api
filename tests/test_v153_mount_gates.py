@@ -1,6 +1,6 @@
 import pytest
 
-from cheema import Cheema, SecurityPolicy, login_required
+from cheema import Cheema, Request, SecurityPolicy, SessionMiddleware, login_required
 from cheema.testing import TestClient
 
 
@@ -81,3 +81,22 @@ def test_login_required_with_an_async_check_as_the_gate_itself():
             await app({**scope, "cheema.session": {"user": user}}, receive, send)
 
         assert TestClient(signed_in).get("/a/x").status_code == status
+
+
+def test_the_sign_in_page_is_shown_instead_of_the_docs_and_the_status_page():
+    gate = login_required(login_url="/login")
+    app = Cheema(docs_auth=gate)
+    app.use_asgi(SessionMiddleware(secret_key="k" * 40))
+    app.add_status_route(auth=gate)
+
+    @app.post("/login")
+    async def login(req: Request):
+        req.set_session_value("user", "ann")
+
+    c = TestClient(app)
+    paths = ("/openapi.json", "/docs", "/redoc", "/admin/status")
+    for path in paths:
+        r = c.get(path)
+        assert r.status_code in (302, 303, 307) and r.headers["location"].startswith("/login"), path
+    c.post("/login")
+    assert [c.get(path).status_code for path in paths] == [200] * 4

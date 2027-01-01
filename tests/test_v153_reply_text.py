@@ -5,6 +5,7 @@ import json
 import pytest
 
 from cheema import (
+    Body,
     Cheema,
     EventSourceResponse,
     HTMLResponse,
@@ -42,6 +43,24 @@ def test_half_a_surrogate_pair_is_sent_back():
     for path in ("/echo", "/rows"):
         reply = c.post(path, content=json.dumps({"name": HALF}), headers={"content-type": "application/json"})
         assert (reply.status_code, json.loads(reply.content)) == (200, {"name": HALF})
+
+
+def test_an_error_that_repeats_half_a_surrogate_pair_is_answered():
+    app = Cheema()
+
+    @app.post("/key")
+    def key(x: dict[str, int]):
+        return 1
+
+    @app.post("/value")
+    def value(x: str = Body(max_length=1)):
+        return 1
+
+    c = TestClient(app)
+    for path, body in (("/key", {HALF: "x"}), ("/value", HALF)):
+        reply = c.post(path, content=json.dumps(body), headers={"content-type": "application/json"})
+        assert reply.status_code == 422 and json.loads(reply.content)["detail"]["errors"]
+    assert app._inflight_http == 0
 
 
 def test_half_a_surrogate_pair_in_every_kind_of_reply():
