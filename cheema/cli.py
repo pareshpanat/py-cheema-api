@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from typing import Callable, Iterable, Optional, Sequence
 
 DEFAULT_RELOAD_INCLUDES = ("*.py",)
@@ -397,14 +398,12 @@ def run_cli_command(args: argparse.Namespace, app_ref: str) -> int:
 
 
 def run_mcp(args: argparse.Namespace, app_ref: str) -> int:
-    from .mcp.stdio import check_report, pick_server, serve_stdio
+    from .mcp.stdio import check_report, message_streams, pick_server, serve_stdio
 
-    real_stdout = sys.stdout
     if not args.check:
-        # standard output carries only MCP messages: anything the app prints or logs goes to stderr
-        sys.stdout = sys.stderr
         os.environ.setdefault("CHEEMA_BANNER", "0")
-    try:
+    # standard output carries only MCP messages: anything else that is printed or logged goes to stderr
+    with nullcontext((sys.stdin, sys.stdout)) if args.check else message_streams() as (reader, writer):
         try:
             app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
         except (ImportError, AttributeError) as exc:
@@ -435,11 +434,9 @@ def run_mcp(args: argparse.Namespace, app_ref: str) -> int:
                 print(f"cheema: the environment variable {args.token_env} is empty or not set", file=sys.stderr)
                 return 1
         try:
-            return asyncio.run(serve_stdio(app, server, token=token, stdout=real_stdout))
+            return asyncio.run(serve_stdio(app, server, token=token, stdin=reader, stdout=writer))
         except KeyboardInterrupt:
             return 0
-    finally:
-        sys.stdout = real_stdout
 
 
 def run_security(args: argparse.Namespace, app_ref: str) -> int:
