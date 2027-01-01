@@ -96,17 +96,31 @@ _SQL_DANGEROUS_FUNCTIONS = {
     "system", "shell", "query_to_xml", "current_setting", "set_config",
 }
 _SQL_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*|\(|\)|,")
+# Refused only when ``strict``: they write, or run a query or read a table named in a string.
+_SQL_STRICT_FUNCTIONS = _SQL_DANGEROUS_FUNCTIONS | {
+    "nextval", "setval", "table_to_xml", "schema_to_xml", "database_to_xml", "cursor_to_xml",
+    "ts_stat", "crosstab", "connectby", "openquery",
+}
 
 
-def check_sql(sql: str, *, tables: Optional[Iterable[str]] = None, max_length: int = 10_000) -> str:
+def check_sql(sql: str, *, tables: Optional[Iterable[str]] = None, max_length: int = 10_000, strict: bool = True) -> str:
     """Return ``sql`` if it is one read-only ``SELECT`` (or ``WITH ... SELECT``); raise ``LLMOutputError`` otherwise.
 
     Comments, more than one statement, writes, schema changes and functions that read files,
     reach the network or sleep are refused. With ``tables``, every table after ``FROM`` or
     ``JOIN`` must be one of them (names compare without case; ``schema.table`` must match
     as written). Run the query with a read-only database user as well.
+
+    ``strict`` reads the query token by token as well, so that a table can't be named in a way
+    the words alone miss: quoted or bracketed names, names in parentheses, ``TABLE name``,
+    ``IN name``, ``APPLY name`` or a ``WITH`` name that is also a real table. It also refuses
+    dollar quoting, functions that write (``nextval``) and text that another SQL dialect would
+    read differently and unsafely. ``strict=False`` leaves these out. This is a check, not a full
+    SQL parser: it doesn't replace the database's own permissions.
     """
     text = str(sql).strip()
+    if tables is not None:
+        tables = [str(t) for t in tables]
     if not text:
         raise LLMOutputError("the query is empty")
     if len(text) > max_length:
@@ -137,7 +151,224 @@ def check_sql(sql: str, *, tables: Optional[Iterable[str]] = None, max_length: i
         for name in _sql_tables(words):
             if name not in allowed and name not in ctes:
                 raise LLMOutputError(f"the table {name} isn't one the query may read")
+    if strict:
+        _check_sql_tokens(text, None if tables is None else {t.lower() for t in tables})
     return text
+
+
+# -- the strict reading -------------------------------------------------------------------------
+_SQL_NAME = re.compile(r"[^\W\d][\w$]*")
+_SQL_NUMBER = re.compile(r"\d+(?:\.\d*)?(?:[eE][+-]?\d+)?")
+_SQL_DOLLAR_QUOTE = re.compile(r"\$(?:[^\W\d]\w*)?\$")
+
+
+class _Unclosed(Exception):
+    """A quoted part with no end: a syntax error to a database that reads it this way."""
+
+
+def _sql_tokens(text: str, backslashes: bool, brackets: bool) -> list[tuple[str, str]]:
+    """``(kind, value)`` tokens: ``word`` (lower case), ``name`` (quoted), ``string`` or ``mark``."""
+    out: list[tuple[str, str]] = []
+    i, size = 0, len(text)
+    while i < size:
+        char = text[i]
+        if char.isspace():
+            i += 1
+            continue
+        if char in "'\"`" or (char == "[" and brackets):
+            close = "]" if char == "[" else char
+            i += 1
+            value: list[str] = []
+            while True:
+                if i >= size:
+                    raise _Unclosed
+                if backslashes and text[i] == "\\" and char in "'\"" and i + 1 < size:
+                    value.append(text[i + 1])
+                    i += 2
+                    continue
+                if text[i] == close:
+                    if char != "[" and text[i + 1 : i + 2] == close:
+                        value.append(close)
+                        i += 2
+                        continue
+                    break
+                value.append(text[i])
+                i += 1
+            i += 1
+            out.append(("string" if char == "'" else "name", "".join(value)))
+            continue
+        if char == "#" or text.startswith(("--", "/*"), i):
+            raise LLMOutputError("comments aren't allowed in the query")
+        if char == ";":
+            raise LLMOutputError("only one statement is allowed")
+        if char == "\\":
+            raise LLMOutputError("backslashes aren't allowed outside quoted text")
+        if char == "$" and _SQL_DOLLAR_QUOTE.match(text, i):
+            raise LLMOutputError("dollar quoting isn't allowed")
+        word = _SQL_NAME.match(text, i)
+        if word:
+            lower = word.group().lower()
+            after = text[word.end() : word.end() + 2]
+            if (lower == "u" and after in ("&'", '&"')) or (lower in ("q", "nq") and after.startswith("'")):
+                raise LLMOutputError(f"{word.group()}-quoted text isn't allowed")
+            out.append(("word", lower))
+            i = word.end()
+            continue
+        number = _SQL_NUMBER.match(text, i)
+        if number:
+            out.append(("number", number.group()))
+            i = number.end()
+            continue
+        out.append(("mark", char))
+        i += 1
+    return out
+
+
+def _check_sql_tokens(text: str, allowed: Optional[set[str]]) -> None:
+    # Databases differ on whether a backslash escapes a quote and whether [...] quotes a name,
+    # so the query must pass under every reading that a database could give it.
+    read = False
+    for backslashes in (False, True) if "\\" in text else (False,):
+        for brackets in (True, False) if "[" in text else (True,):
+            try:
+                tokens = _sql_tokens(text, backslashes, brackets)
+            except _Unclosed:
+                continue
+            read = True
+            for i, (kind, value) in enumerate(tokens[:-1]):
+                if kind in ("word", "name") and tokens[i + 1] == ("mark", "(") and value.lower() in _SQL_STRICT_FUNCTIONS:
+                    raise LLMOutputError(f"the function {value} isn't allowed")
+            if allowed is not None:
+                _check_sql_reads(tokens, allowed)
+    if not read:
+        raise LLMOutputError("a quoted part of the query isn't closed")
+
+
+class _Level:
+    """What is known about one level of parentheses (or the query itself)."""
+
+    __slots__ = ("opener", "ctes", "selects", "in_from", "wants_table", "cte", "cte_name", "recursive", "defines")
+
+    def __init__(self, opener: str, ctes: set[str]):
+        self.opener = opener  # the word before "("
+        self.ctes = set(ctes)  # WITH names that can be read here
+        self.selects = False
+        self.in_from = False  # a comma here starts another table
+        self.wants_table = False
+        self.cte: Optional[str] = None  # where the WITH list has got to
+        self.cte_name = ""
+        self.recursive = False
+        self.defines: Optional[str] = None  # the WITH name whose body this level is
+
+
+def _check_sql_reads(tokens: list[tuple[str, str]], allowed: set[str]) -> None:
+    """Refuse a query that reads, by any of the ways to name a table, one that isn't ``allowed``."""
+    levels = [_Level("", set())]
+    i, size = 0, len(tokens)
+
+    def token(at: int) -> tuple[str, str]:
+        return tokens[at] if 0 <= at < size else ("end", "")
+
+    def read_table(at: int) -> int:
+        """Check the table named at ``at`` and return where its name ends."""
+        closing = token(at) == ("mark", "[")  # the reading where [name] isn't one token
+        if closing:
+            at += 1
+        parts: list[str] = []
+        while True:
+            kind, value = token(at)
+            if kind not in ("word", "name", "string") or "." in value:
+                raise LLMOutputError("a table must be named plainly after FROM and JOIN")
+            parts.append(value)
+            at += 1
+            if token(at) != ("mark", "."):
+                break
+            at += 1
+        if closing:
+            if token(at) != ("mark", "]"):
+                raise LLMOutputError("a table must be named plainly after FROM and JOIN")
+            at += 1
+        full = ".".join(part.lower() for part in parts)
+        if token(at) == ("mark", "("):
+            raise LLMOutputError(f"the table function {full} isn't one the query may read")
+        if not (len(parts) == 1 and parts[0] in levels[-1].ctes) and full not in allowed:
+            raise LLMOutputError(f"the table {full} isn't one the query may read")
+        return at
+
+    while i < size:
+        level = levels[-1]
+        kind, value = tokens[i]
+        mark = value if kind == "mark" else ""
+        word = value if kind == "word" else ""
+        if level.cte == "name" and kind in ("word", "name", "string"):
+            if word == "recursive" and not level.recursive:
+                level.recursive = True
+            else:
+                level.cte_name, level.cte = value, "named"
+        elif level.cte == "named" and (word == "as" or mark == "("):
+            if word == "as":
+                level.cte = "as"
+            else:  # the column list
+                levels.append(_Level("", level.ctes))
+        elif level.cte == "as" and word in ("not", "materialized"):
+            pass
+        elif level.cte == "as" and mark == "(":
+            # Only WITH RECURSIVE lets a body read its own name; without it that is the real table.
+            body = _Level("as", level.ctes | ({level.cte_name} if level.recursive else set()))
+            body.defines = level.cte_name
+            levels.append(body)
+            level.cte = "done"
+        elif level.cte == "done" and mark == ",":
+            level.cte = "name"
+        elif level.wants_table and mark == "(":
+            level.wants_table = False
+            inner = _Level("", level.ctes)
+            if token(i + 1) not in (("word", "select"), ("word", "with")):  # a join in parentheses
+                inner.in_from = inner.wants_table = True
+            levels.append(inner)
+        elif level.wants_table:
+            level.wants_table = False
+            i = read_table(i)
+            continue
+        else:
+            level.cte = None
+            if mark == "(" or mark == "[":
+                levels.append(_Level(token(i - 1)[1] if token(i - 1)[0] == "word" else "", level.ctes))
+            elif mark in (")", "]"):
+                if len(levels) > 1:
+                    closed = levels.pop()
+                    if closed.defines is not None:
+                        levels[-1].ctes.add(closed.defines)
+            elif mark == ",":
+                level.wants_table = level.in_from
+            elif word == "with" and (i == 0 or token(i - 1) == ("mark", "(")):
+                level.cte = "name"
+            elif word == "select":
+                level.selects, level.in_from = True, False
+            elif word == "table":
+                raise LLMOutputError("TABLE isn't allowed in the query")
+            elif word in ("join", "apply", "straight_join"):
+                level.in_from = level.wants_table = True
+            elif word == "from":
+                # Inside a function, as in EXTRACT(YEAR FROM x), it names no table.
+                if len(levels) == 1 or level.selects or token(i - 1) == ("mark", "("):
+                    level.in_from = level.wants_table = True
+            elif word in ("where", "having", "limit", "union", "intersect", "except") or (
+                word == "by" and token(i - 1)[1] in ("group", "order")
+            ):
+                level.in_from = False
+            elif word == "in" and not (level.opener == "position" and not level.selects):
+                following = token(i + 1)
+                if following == ("mark", "["):  # the reading where [name] isn't one token
+                    i = read_table(i + 1)
+                    continue
+                if following[0] in ("word", "name", "string") and following[1] not in ("boolean", "natural", "unnest"):
+                    if token(i + 2) != ("mark", "("):  # SQLite reads a table with IN name
+                        i = read_table(i + 1)
+                        continue
+                    if following[1].startswith("pragma_"):
+                        raise LLMOutputError(f"the function {following[1]} isn't allowed")
+        i += 1
 
 
 def _sql_tables(words: list[str]) -> list[str]:
