@@ -7,7 +7,7 @@ from cheema.templating import Jinja2Templates
 jinja2 = pytest.importorskip("jinja2")
 
 ESCAPED = ["a.html", "a.HTML", "a.html.j2", "a.html.jinja", "a.html.jinja2", "a.htm.j2", "a.xhtml", "a.xml.j2", "a.svg", "a.j2", "a.jinja", "a.jinja2", "page"]
-PLAIN = ["a.txt", "a.md", "a.csv", "a.json", "a.js", "a.css", "a.txt.j2", "a.json.jinja", "a.js.jinja2", "a.yaml.j2"]
+PLAIN = ["a.txt", "a.md", "a.csv", "a.json", "a.js", "a.css", "a.txt.j2", "a.json.jinja", "a.js.jinja2", "a.yaml.j2", "a.prompt", "a.tex", "a.conf.j2"]
 
 
 @pytest.mark.parametrize("name", ESCAPED + PLAIN)

@@ -43,7 +43,10 @@ def _content_type(media_type: str) -> bytes:
 
 
 # Templates whose text is not markup, where ``&amp;`` in place of ``&`` would be wrong.
-_PLAIN_TEXT = (".txt", ".md", ".rst", ".csv", ".tsv", ".json", ".js", ".css", ".yaml", ".yml", ".toml", ".ini", ".sql")
+_PLAIN_TEXT = (
+    ".txt", ".text", ".prompt", ".md", ".rst", ".tex", ".csv", ".tsv", ".ics", ".vcf", ".json", ".js", ".css",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".sql", ".sh", ".py",
+)
 
 
 def _autoescape(name: Optional[str]) -> bool:
