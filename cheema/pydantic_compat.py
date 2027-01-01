@@ -20,6 +20,10 @@ def is_pydantic_model_instance(value: Any) -> bool:
     return bool(_PydanticBaseModel is not None and isinstance(value, _PydanticBaseModel))
 
 
+def is_pydantic_validation_error(exc: BaseException) -> bool:
+    return bool(_PydanticValidationError is not None and isinstance(exc, _PydanticValidationError))
+
+
 def validate_pydantic_model(model_cls: Any, data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
     try:
         return model_cls.model_validate(data)

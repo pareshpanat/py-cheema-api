@@ -1,14 +1,31 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import inspect
+import logging
 import math
 import re
+import threading
 import types
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import Annotated, Any, Callable, Dict, Optional, Union, get_args, get_origin
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    Literal,
+    Optional,
+    Union,
+    get_args,
+    get_origin,
+)
+from uuid import UUID
 
 from .annotations import class_annotations, is_unresolved, resolved_signature
 from .coerce import (
@@ -19,10 +36,18 @@ from .coerce import (
     strip_type,
 )
 from .errors import HTTPError
-from .models import compile_model_validator, compile_type_validator
+from .models import (
+    _exact,
+    compile_model_validator,
+    compile_type_validator,
+    default_copier,
+)
+from .pydantic_compat import is_pydantic_model_class, is_pydantic_validation_error
 from .request import Request, UploadFile, WebSocket
 from .response import BackgroundTasks, MutableHeaders, Response
 from .utils import call_callable, run_sync
+
+logger = logging.getLogger("cheema")
 
 # Requests with a method outside this set have no body to read a parameter from.
 _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
@@ -35,6 +60,8 @@ def _param_error(source: str, name: str, msg: str, typ: str, ctx: Optional[dict[
     if input_value is not None:
         if isinstance(input_value, float) and not math.isfinite(input_value):
             input_value = str(input_value)  # NaN and Infinity aren't valid JSON
+        elif isinstance(input_value, (set, frozenset)):
+            input_value = list(input_value)
         err["input"] = input_value
     raise HTTPError(422, "Validation Error", {"errors": [err]})
 
@@ -138,6 +165,15 @@ class ParamSpec:
     dep: Optional[Depends]=None
     param: Optional[Param]=None
     check: Optional[Callable[[Any], None]]=None
+    #: What text from the request is turned into, and what makes this request's own default.
+    text_type: Any = dataclasses.field(init=False, default=None)
+    copy_default: Optional[Callable[[], Any]] = dataclasses.field(init=False, default=None)
+
+    def __post_init__(self):
+        self.text_type = _without_annotated(self.annotation)
+        default = self.param.default if self.param is not None else self.default
+        if default is not inspect._empty and self.kind in ("param", "auto"):
+            self.copy_default = default_copier(default)
 
 def unwrap_optional(tp):
     o=get_origin(tp)
@@ -157,6 +193,26 @@ def _is_list_annotation(ann: Any):
 def _list_inner_type(ann: Any):
     args = get_args(unwrap_optional(ann))
     return args[0] if args else str
+
+def _without_annotated(ann: Any, _aliases: tuple[int, ...] = ()) -> Any:
+    """``ann`` without the notes in ``Annotated[int, "a note"]``, also inside a list or ``| None``."""
+    while True:
+        if type(ann).__name__ == "TypeAliasType":
+            if id(ann) in _aliases:  # one that names itself
+                return ann
+            _aliases = (*_aliases, id(ann))
+            ann = ann.__value__
+        elif get_origin(ann) is Annotated:
+            ann = get_args(ann)[0]
+        else:
+            break
+    origin = get_origin(ann)
+    if origin in (Union, types.UnionType, list, set, frozenset, tuple):
+        args = get_args(ann)
+        bare = tuple(_without_annotated(a, _aliases) for a in args)
+        if any(a is not b for a, b in zip(args, bare)):
+            return Union[bare] if origin in (Union, types.UnionType) else origin[bare]
+    return ann
 
 def _as_header_key(name: str):
     return name.lower().replace("_", "-")
@@ -218,7 +274,7 @@ def iter_dependency_markers(fn: Any):
         if isinstance(default, Depends):
             yield p, default
 
-def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], None]]:
+def compile_constraints(param: Param, name: str, annotation: Any = inspect._empty) -> Optional[Callable[[Any], None]]:
     """Build the check for ``gt``/``ge``/``lt``/``le``/``min_length``/``max_length``/``pattern``.
 
     Returns ``None`` when the marker declares no constraints, so unconstrained parameters
@@ -229,9 +285,14 @@ def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], Non
         return None
     source = "header" if param.source == "host" else param.source
     alias = "host" if param.source == "host" else (param.alias or name)
-    gt, ge, lt, le = param.gt, param.ge, param.lt, param.le
+    limits = (param.gt, param.ge, param.lt, param.le)
+    # A Decimal limit as the plain number it stands for: NaN can't be compared with a Decimal.
+    gt, ge, lt, le = (limit if not isinstance(limit, Decimal) else int(limit) if limit.is_finite() and limit == int(limit) else float(limit) for limit in limits)
     min_length, max_length = param.min_length, param.max_length
     regex = re.compile(param.pattern) if param.pattern is not None else None
+    exact = tuple(_exact(limit) for limit in limits)
+    # Without ``typed_params`` these arrive as text, and their limits still count.
+    number_as_text = any(limit is not None for limit in limits) and _is_text_number(annotation)
 
     def check_length(value: Any):
         n = len(value)
@@ -240,31 +301,64 @@ def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], Non
         if max_length is not None and n > max_length:
             _param_error(source, alias, "Too long", "value_error.max_length", {"max_length": max_length}, input_value=value)
 
+    def check_range(value: Any, shown: Any, gt: Any, ge: Any, lt: Any, le: Any):
+        if gt is not None and not value > gt:
+            _param_error(source, alias, "Value too small", "value_error.number.not_gt", {"gt": param.gt}, input_value=shown)
+        if ge is not None and not value >= ge:
+            _param_error(source, alias, "Value too small", "value_error.number.not_ge", {"ge": param.ge}, input_value=shown)
+        if lt is not None and not value < lt:
+            _param_error(source, alias, "Value too large", "value_error.number.not_lt", {"lt": param.lt}, input_value=shown)
+        if le is not None and not value <= le:
+            _param_error(source, alias, "Value too large", "value_error.number.not_le", {"le": param.le}, input_value=shown)
+
+    def check_decimal(value: Decimal, shown: Any):
+        if value.is_nan():
+            check_range(math.nan, str(shown), gt, ge, lt, le)
+        else:
+            check_range(value, shown, *exact)
+
     def check_item(value: Any):
-        if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
-            if gt is not None and not value > gt:
-                _param_error(source, alias, "Value too small", "value_error.number.not_gt", {"gt": gt}, input_value=value)
-            if ge is not None and not value >= ge:
-                _param_error(source, alias, "Value too small", "value_error.number.not_ge", {"ge": ge}, input_value=value)
-            if lt is not None and not value < lt:
-                _param_error(source, alias, "Value too large", "value_error.number.not_lt", {"lt": lt}, input_value=value)
-            if le is not None and not value <= le:
-                _param_error(source, alias, "Value too large", "value_error.number.not_le", {"le": le}, input_value=value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            check_range(value, value, gt, ge, lt, le)
+        elif isinstance(value, Decimal):
+            check_decimal(value, value)
         elif isinstance(value, str):
             if regex is not None and regex.search(value) is None:
                 _param_error(source, alias, "String does not match pattern", "value_error.string.pattern", {"pattern": regex.pattern}, input_value=value)
+            if number_as_text:
+                try:
+                    number = Decimal(value)
+                except InvalidOperation:
+                    _param_error(source, alias, "Invalid parameter type", f"type_error.{source}", {"expected": str(annotation)}, input_value=value)
+                check_decimal(number, value)
+
+    def own_default(value: Any) -> bool:
+        return not param.required and value == param.default
 
     def check(value: Any):
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, set, frozenset)):
+            if isinstance(value, (set, frozenset)) and own_default(value):
+                return
             check_length(value)
+            if number_as_text and own_default(value):
+                return
             for item in value:
                 check_item(item)
             return
         if isinstance(value, (str, bytes)):
             check_length(value)
+            if number_as_text and own_default(value):
+                return
         check_item(value)
 
     return check
+
+def _is_text_number(annotation: Any) -> bool:
+    """A ``Decimal`` or an enum of numbers, or several of them."""
+    ann = strip_type(annotation)
+    if get_origin(ann) in (list, set, frozenset, tuple) and get_args(ann):
+        ann = strip_type(get_args(ann)[0])
+    return ann is Decimal or _is_subclass(ann, (Enum,)) and issubclass(ann, (int, float, Decimal))
 
 def _is_subclass(annotation: Any, bases: tuple[Any, ...]) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, bases)
@@ -273,6 +367,12 @@ def _plan_parameter(name: str, annotation: Any, default: Any, *, request_types: 
     if annotation in request_types or (isinstance(annotation, str) and annotation in {t.__name__ for t in request_types}) or _is_subclass(annotation, request_types):
         return ParamSpec(name, "request", annotation, default)
     annotation, default = normalize_parameter(annotation, default)
+    if get_origin(annotation) is Annotated:  # ``Annotated[Request, "a note"]``
+        bare = _strip_annotated(annotation)
+        if bare is BackgroundTasks or bare is Response:
+            annotation = bare
+        elif bare in request_types or _is_subclass(bare, request_types):
+            return ParamSpec(name, "request", bare, default)
     if annotation is BackgroundTasks:
         return ParamSpec(name, "background", annotation, default)
     if annotation is Response:
@@ -280,7 +380,7 @@ def _plan_parameter(name: str, annotation: Any, default: Any, *, request_types: 
     if isinstance(default, Depends):
         return ParamSpec(name, "dep", annotation, default, default)
     if isinstance(default, Param):
-        return ParamSpec(name, "param", annotation, default, param=default, check=compile_constraints(default, name))
+        return ParamSpec(name, "param", annotation, default, param=default, check=compile_constraints(default, name, annotation))
     return ParamSpec(name, "auto", annotation, default)
 
 def get_sub_response(req: Any) -> Response:
@@ -404,7 +504,26 @@ def _cast(values: list[str], ann: Any, typed: bool, *, last: bool = False) -> An
 
 def query_value(values: list[str], ann: Any) -> Any:
     """A query value as it was passed before 1.3.0 read this parameter from the body."""
+    ann = _without_annotated(ann)
     return cast_scalar(values if _is_list_annotation(ann) else values[0], ann)
+
+def _takes_file(ann: Any, typed: bool) -> bool:
+    """Whether a ``Form()`` parameter may be given an uploaded file: one for text or a number can't be."""
+    ann = strip_type(ann)
+    if get_origin(ann) in (list, set, frozenset, tuple) and get_args(ann):
+        ann = strip_type(get_args(ann)[0])
+    if get_origin(ann) in (Union, types.UnionType):
+        return any(_takes_file(a, typed) for a in get_args(ann) if a is not type(None))
+    if ann is bytes:
+        return not typed
+    return not (_is_subclass(ann, (*_SCALARS, Decimal, datetime, date, time, UUID, Enum)) or get_origin(ann) is Literal)
+
+def host_name(value: str) -> str:
+    """The host of a ``Host`` header without its port: ``[::1]`` for ``[::1]:8000``."""
+    value = value.strip()
+    if value.startswith("["):
+        return value.split("]", 1)[0] + "]"
+    return value.split(":", 1)[0].strip()
 
 def _validate_body_value(ann: Any, value: Any) -> Any:
     base = strip_type(ann)
@@ -432,7 +551,7 @@ async def check_content_type(req: Any, receive: Any, media_type: Optional[str] =
 
 async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dict[str, str], query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path_param_names: set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], body_cache_ref):
     name = spec.name
-    ann = spec.annotation
+    ann = spec.text_type
     default = spec.default
     if spec.kind == "param" and spec.param is not None:
         source = spec.param.source
@@ -444,6 +563,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
         alias = name
         required = default is inspect._empty
         fallback_default = None if default is inspect._empty else default
+    if spec.copy_default is not None:
+        fallback_default = spec.copy_default()
     if headers_multi is None and source in ("header", "host"):
         headers_multi = req.headers_multi
     elif cookies is None and source == "cookie":
@@ -488,6 +609,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
     if source == "header":
         key = _as_header_key(alias)
         vals = headers_multi.get(key)
+        if vals is None and key != alias and spec.param is not None and spec.param.alias:
+            vals = headers_multi.get(alias.lower())  # a header really named with ``_``
         if vals is None:
             if required:
                 _param_error("header", alias, "Field required", "value_error.missing")
@@ -512,7 +635,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
             if required:
                 _param_error("header", "host", "Field required", "value_error.missing")
             return fallback_default
-        host = vals[-1].split(":", 1)[0].strip()
+        host = host_name(vals[-1])
         try:
             return _cast([host], ann, typed)
         except ValueError:
@@ -535,6 +658,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
             if file_value is None:
                 _param_error("file", alias, "Expected uploaded file", "type_error.file")
             return await file_value.read() if as_bytes else file_value
+        if any(isinstance(v, UploadFile) for v in vals) and not _takes_file(ann, typed):
+            _param_error("form", alias, "Expected text, not an uploaded file", "type_error.form", {"expected": str(ann)})
         try:
             return _cast(vals, ann, typed)
         except ValueError:
@@ -556,8 +681,14 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 return body[name]
             if alias in body:
                 return body[alias]
-            if required and spec.kind == "param" and spec.param is not None and spec.param.embed and not validate_body_fn:
-                _param_error("body", alias, "Field required", "value_error.missing")
+            if validate_body_fn:  # a handler's body parameters, and this one was left out
+                return fallback_default
+            if spec.kind == "param" and spec.param is not None:
+                if required and spec.param.embed:
+                    _param_error("body", alias, "Field required", "value_error.missing")
+                # The whole object can be what a dict or a model wants, but never a number or text.
+                if not required and (spec.param.embed or _is_subclass(strip_type(ann), (*_SCALARS, Decimal))):
+                    return fallback_default
             return body.get(name, body)
         return body
     raise HTTPError(500, "Unsupported parameter source", {"source": source})
@@ -786,7 +917,10 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
         kwargs[name] = value
     _raise_collected(errors)
 
-    result = await call_callable(fn, **kwargs)
+    if is_pydantic_model_class(fn):
+        result = await _make_pydantic(fn, kwargs, path_param_names)
+    else:
+        result = await call_callable(fn, **kwargs)
     full = bool(getattr(app, "dependency_cleanup", False))
     if inspect.isasyncgen(result):
         try:
@@ -814,6 +948,29 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
         cleanups.append(_Cleanup(result, is_async=False, context=True))
         return value
     return result
+
+async def _make_pydantic(cls: Any, values: dict[str, Any], path_param_names: set[str]) -> Any:
+    """A pydantic model used as a dependency. What the client got wrong is a 422."""
+    sources = {}
+    for spec in callable_plan(cls):
+        if spec.kind in ("param", "auto"):
+            sources[spec.name] = spec.param.source if spec.param is not None else "path" if spec.name in path_param_names else "query"
+            # The signature stands in a marker for ``default_factory``. Left out, pydantic calls it.
+            if type(spec.default).__name__ == "_HAS_DEFAULT_FACTORY_CLASS" and values.get(spec.name) is spec.default:
+                del values[spec.name]
+    try:
+        return await call_callable(cls, **values)
+    except Exception as exc:
+        if not is_pydantic_validation_error(exc):
+            raise
+        errors = []
+        for err in exc.errors(include_url=False):  # type: ignore[attr-defined]
+            loc = list(err.get("loc") or ())
+            source = sources.get(loc[0]) if loc else "query"
+            if source is None:  # not something the client sends
+                raise
+            errors.append({"loc": [source, *loc], "msg": str(err.get("msg")), "type": str(err.get("type"))})
+        raise HTTPError(422, "Validation Error", {"errors": errors})
 
 def _extract_scopes_from_claims(value: Any):
     if not isinstance(value, dict):
