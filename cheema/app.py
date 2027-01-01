@@ -58,6 +58,7 @@ from .deps import (
     _raise_collected,
     build_dependency_graph,
     check_content_type,
+    close_dependencies,
     compile_route_plan,
     format_dependency_graph,
     iter_dependency_markers,
@@ -2216,7 +2217,8 @@ class Cheema:
         m = str(method).upper()
         for route in self._routes:
             if route.method == m and route.path == path:
-                return build_dependency_graph(route.handler)
+                own = [s.dep for s in route.param_specs if s.kind == "dep" and s.dep is not None and s.name not in route.sig.parameters]
+                return build_dependency_graph(route.handler, dependencies=own)
         raise KeyError(f"Route not found: {method} {path}")
 
     def format_dependency_graph(self, handler: Callable[..., Any]):
@@ -2681,9 +2683,9 @@ class Cheema:
                 raise
             finally:
                 if not self.dependency_cleanup:
-                    for cb in reversed(cleanups):
-                        await call_callable(cb)
-                    cleanups = []
+                    if cleanups:
+                        pending, cleanups = cleanups, []
+                        await close_dependencies(pending, req.scope.get("cheema.handler_error"))
                 elif cache_hit is not None:
                     await run_cleanups(cleanups)
         try:
@@ -3162,8 +3164,7 @@ class Cheema:
             if self.dependency_cleanup:
                 await run_cleanups(cleanups, ws.scope.get("cheema.handler_error"))
             else:
-                for cb in reversed(cleanups):
-                    await call_callable(cb)
+                await close_dependencies(cleanups, ws.scope.get("cheema.handler_error"))
         if not ws.closed:
             await ws.close(1000)
 

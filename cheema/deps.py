@@ -723,6 +723,11 @@ def _raise_collected(errors: list) -> None:
     if errors:
         raise HTTPError(422, "Validation Error", {"errors": errors})
 
+async def _finish_in_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run ``fn`` in a thread, also when the request is cancelled before a thread is free."""
+    context = contextvars.copy_context()
+    return await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, context.run, fn, *args))
+
 class _Cleanup:
     """Finishes a dependency after the request, when ``dependency_cleanup`` is on."""
 
@@ -737,10 +742,10 @@ class _Cleanup:
             if self.is_async:
                 await self.target.__aexit__(*info)
             else:
-                await run_sync(self.target.__exit__, *info)
+                await _finish_in_thread(self.target.__exit__, *info)
             return
         try:
-            finished = await (self._step_async(exc) if self.is_async else run_sync(self._step, exc))
+            finished = await (self._step_async(exc) if self.is_async else _finish_in_thread(self._step, exc))
         except BaseException as raised:
             if raised is exc:
                 return  # it saw the error and let it pass; the caller raises it
@@ -749,7 +754,7 @@ class _Cleanup:
             if self.is_async:
                 await self.target.aclose()
             else:
-                await run_sync(self.target.close)
+                await _finish_in_thread(self.target.close)
             if exc is None:
                 raise RuntimeError("Dependency generator yielded more than once")
 
@@ -790,6 +795,60 @@ async def run_cleanups(cleanups: list, exc: Optional[BaseException] = None) -> N
             pending = raised
     if pending is not None and pending is not exc:
         raise pending
+
+async def close_dependencies(cleanups: list, failed: Optional[BaseException] = None) -> None:
+    """Close generator dependencies, newest first: all of them, even when one fails.
+
+    The first error is raised at the end, unless the request already failed with ``failed``,
+    which the caller is raising. Then it is logged.
+    """
+    first: Optional[BaseException] = None
+    for cb in reversed(cleanups):
+        try:
+            await call_callable(cb)
+        except BaseException as raised:
+            if first is None:
+                first = raised
+            elif isinstance(raised, Exception):
+                logger.error("A dependency failed while closing", exc_info=raised)
+    if first is None:
+        return
+    if failed is None or not isinstance(first, Exception):
+        raise first
+    logger.error("A dependency failed while closing", exc_info=first)
+
+async def _open_in_thread(start: Callable[[], Any], stop: Callable[[], Any], cleanups: list) -> Any:
+    """Open a dependency in a thread. ``stop`` closes it if the request is cancelled meanwhile.
+
+    The thread can't be interrupted, so it then closes what it has opened itself.
+    """
+    lock = threading.Lock()
+    opened = cancelled = False
+
+    def run():
+        nonlocal opened
+        value = start()
+        with lock:
+            opened = True
+            late = cancelled
+        if late:
+            try:
+                stop()
+            except Exception as exc:
+                logger.error("A dependency failed while closing", exc_info=exc)
+        return value
+
+    try:
+        return await run_sync(run)
+    except asyncio.CancelledError:
+        with lock:
+            cancelled = True
+            late = opened
+        if late:  # it finished just before: close it with the other dependencies
+            async def close():
+                await _finish_in_thread(stop)
+            cleanups.append(close)
+        raise
 
 async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], dep_cache:Dict[Callable,Any], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     out={}
@@ -850,17 +909,18 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
         if errors:
             _raise_collected(errors)
     except BaseException as exc:
+        # Generator dependencies are closed, not thrown into: this is how one that holds a
+        # transaction learns that the request failed.
+        req.scope["cheema.handler_error"] = exc
         if getattr(req.scope.get("app"), "dependency_cleanup", False):
             await run_cleanups(cleanups, exc)
         else:
-            for cb in reversed(cleanups):
-                await call_callable(cb)
+            await close_dependencies(cleanups, exc)
         raise
     return out, cleanups
 
 async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path: Dict[str, str], receive, path_param_names: set[str], dep_cache: Dict[Callable, Any], cleanups: list[Callable[[], Any]], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
-    overrides = dependency_overrides or {}
-    fn = overrides.get(fn, fn)
+    overrides = dependency_overrides or {}  # for what ``fn`` depends on: the caller has looked up ``fn``
     kwargs: dict[str, Any] = {}
     body_cache_ref = {"value": None}
     app = req.scope.get("app")
@@ -927,15 +987,16 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             value = await anext(result)
         except StopAsyncIteration:
             raise HTTPError(500, "Dependency generator did not yield a value")
-        cleanups.append(_Cleanup(result, is_async=True) if full else result.aclose)
+        async def _close_generator(gen=result):
+            await gen.aclose()
+        cleanups.append(_Cleanup(result, is_async=True) if full else _close_generator)
         return value
     if inspect.isgenerator(result):
-        try:
-            value = await run_sync(next, result)
-        except StopIteration:
+        value = await _open_in_thread(lambda: next(result, _UNSET), result.close, cleanups)
+        if value is _UNSET:
             raise HTTPError(500, "Dependency generator did not yield a value")
         async def _close_sync_generator(gen=result):
-            await run_sync(gen.close)
+            await _finish_in_thread(gen.close)
         cleanups.append(_Cleanup(result, is_async=False) if full else _close_sync_generator)
         return value
     # Only what @contextmanager made: connections and files have __enter__ too, and are left alone.
@@ -944,7 +1005,7 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
         cleanups.append(_Cleanup(result, is_async=True, context=True))
         return value
     if full and isinstance(result, contextlib._GeneratorContextManager):
-        value = await run_sync(result.__enter__)
+        value = await _open_in_thread(result.__enter__, result.gen.close, cleanups)
         cleanups.append(_Cleanup(result, is_async=False, context=True))
         return value
     return result
@@ -1001,15 +1062,31 @@ def _enforce_scopes(dep: Depends, value: Any):
         raise HTTPError(403, "Insufficient scope", {"required": sorted(wanted), "missing": missing})
 
 
-def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
-    seen: set[Callable[..., Any]] = set()
+def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32, dependencies: Any = ()):
+    """What ``call`` depends on. ``dependencies`` are others that run before it, such as a route's own."""
+    path: list[int] = []
+    shown: dict[int, bool] = {}
+
+    def add(node: dict[str, Any], dep: Depends, depth: int):
+        child = walk(dep.call, depth)  # type: ignore[arg-type]
+        child["scopes"] = list(dep.scopes or [])
+        child["cache"] = bool(dep.cache)
+        node["deps"].append(child)
 
     def walk(fn: Callable[..., Any], depth: int):
         if depth > max_depth:
             return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "truncated": True, "deps": []}
-        if fn in seen:
+        if id(fn) in path:
             return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "cycle": True, "deps": []}
-        seen.add(fn)
+        if shown.get(id(fn)):  # its own dependencies are listed where it came first
+            return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "repeated": True, "deps": []}
+        path.append(id(fn))
+        try:
+            return describe(fn, depth)
+        finally:
+            path.pop()
+
+    def describe(fn: Callable[..., Any], depth: int):
         try:
             sig = resolved_signature(fn)
             params = sig.parameters
@@ -1021,16 +1098,15 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
             "deps": [],
             "params": [],
         }
+        for dep in dependencies if depth == 0 else ():
+            add(node, dep, depth + 1)
         for p in params.values():
             try:
                 _ann, default = normalize_parameter(p.annotation, p.default)
             except TypeError:
                 default = p.default
             if isinstance(default, Depends):
-                child = walk(default.call, depth + 1)
-                child["scopes"] = list(default.scopes or [])
-                child["cache"] = bool(default.cache)
-                node["deps"].append(child)
+                add(node, default, depth + 1)
             else:
                 node["params"].append({
                     "name": p.name,
@@ -1038,6 +1114,7 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
                     "kind": p.kind.name.lower(),
                     "has_default": default is not inspect._empty,
                 })
+        shown[id(fn)] = bool(node["deps"])
         return node
 
     return walk(call, 0)
@@ -1051,6 +1128,8 @@ def format_dependency_graph(graph: dict[str, Any]):
         flags = []
         if node.get("cycle"):
             flags.append("cycle")
+        if node.get("repeated"):
+            flags.append("shown above")
         if node.get("truncated"):
             flags.append("truncated")
         if node.get("scopes"):
