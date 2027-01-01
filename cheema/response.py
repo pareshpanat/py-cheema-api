@@ -691,6 +691,8 @@ class EventSourceResponse(StreamingResponse):
             pinging.cancel()
             await asyncio.gather(pinging, return_exceptions=True)
 
+_FILE_HEADERS = frozenset({b"content-type", b"accept-ranges", b"etag", b"last-modified", b"content-length", b"content-range"})
+
 class FileResponse(Response):
     def __init__(self, path: str, status: int = 200, headers: Optional[Headers] = None, filename: Optional[str] = None, chunk_size: int = 64 * 1024, background: Optional[Background]=None):
         if not os.path.isfile(path):
@@ -700,44 +702,46 @@ class FileResponse(Response):
         self.filename = filename
         self.range_start: Optional[int] = None
         self.range_end: Optional[int] = None
-        self.content_type = mimetypes.guess_type(filename or path)[0] or "application/octet-stream"
+        hdrs = header_pairs(headers)
+        given = [value for name, value in hdrs if name.lower() == b"content-type"]
+        guessed = mimetypes.guess_type(filename or path)[0] or "application/octet-stream"
+        self.content_type = given[-1].decode("latin-1") if given else guessed
         self.file_size = os.path.getsize(path)
         stat = os.stat(path)
         self.last_modified = formatdate(stat.st_mtime, usegmt=True)
         self.etag = f'W/"{self.file_size:x}-{int(stat.st_mtime_ns):x}"'
-        hdrs = list(headers or [])
         if filename:
-            hdrs.append((b"content-disposition", f'attachment; filename="{filename}"'.encode("latin1", "ignore")))
-        super().__init__(status=status, headers=hdrs, body=b"", background=background)
+            hdrs = [pair for pair in hdrs if pair[0].lower() != b"content-disposition"]
+            hdrs.append((b"content-disposition", content_disposition(filename)))
+        super().__init__(status=status, body=b"", background=background)
+        self.headers = hdrs
+        self._prepared = False
+        self._head = False
+        self._own_status: Optional[int] = None  # the 206, 304 or 416 given for a request
+        self._status_before = self.status
 
-    def _header_map(self):
-        out = {}
-        for k, v in list(self.headers or []):
-            out[k.lower()] = v
-        return out
+    def _replace_headers(self, own: dict[bytes, str]) -> None:
+        """Set the headers that describe the file; the others stay, repeated ones such as cookies too."""
+        kept = [(name.lower(), value) for name, value in self.headers or [] if name.lower() not in _FILE_HEADERS]
+        self.headers = [*kept, *((name, value.encode("latin-1")) for name, value in own.items())]
+
+    def _file_headers(self) -> dict[bytes, str]:
+        return {
+            b"content-type": self.content_type, b"accept-ranges": "bytes", b"etag": self.etag, b"last-modified": self.last_modified,
+        }
 
     def _set_base_headers(self):
-        hm = self._header_map()
-        hm[b"content-type"] = self.content_type.encode("latin1")
-        hm[b"accept-ranges"] = b"bytes"
-        hm[b"etag"] = self.etag.encode("latin1")
-        hm[b"last-modified"] = self.last_modified.encode("latin1")
+        own = self._file_headers()
         if self.range_start is None:
-            hm[b"content-length"] = str(self.file_size).encode("ascii")
-            hm.pop(b"content-range", None)
+            own[b"content-length"] = str(self.file_size)
         else:
             range_end = self.range_end if self.range_end is not None else (self.file_size - 1)
-            length = range_end - self.range_start + 1
-            hm[b"content-length"] = str(length).encode("ascii")
-            hm[b"content-range"] = f"bytes {self.range_start}-{range_end}/{self.file_size}".encode("ascii")
-        self.headers = [(k, v) for k, v in hm.items()]
+            own[b"content-length"] = str(range_end - self.range_start + 1)
+            own[b"content-range"] = f"bytes {self.range_start}-{range_end}/{self.file_size}"
+        self._replace_headers(own)
 
     def _parse_range(self, value: str):
-        if not value.startswith("bytes="):
-            return None
-        part = value[len("bytes="):].strip()
-        if "," in part:
-            return None
+        part = value.partition("=")[2].strip()
         if "-" not in part:
             return None
         a, b = part.split("-", 1)
@@ -774,51 +778,52 @@ class FileResponse(Response):
         end = min(end, self.file_size - 1)
         return start, end
 
+    def _wants_range(self, headers: Mapping[str, str]) -> bool:
+        """Whether to answer ``Range`` at all. Without it the whole file is sent."""
+        unit, _, ranges = headers.get("range", "").partition("=")
+        if unit.strip().lower() != "bytes" or "," in ranges:  # another unit, or several parts at once
+            return False
+        # The client has the start of a file and wants the rest, but only if it is still that file.
+        unchanged = headers.get("if-range")
+        return not unchanged or unchanged.strip() in (self.etag, self.last_modified)
+
     def prepare_for_request(self, headers: dict[str, str], method: str = "GET"):
+        if self._own_status is not None and self.status == self._own_status:
+            self.status = self._status_before  # the same object answered another request before
+        self._status_before = self.status
+        self._own_status = None
+        self._prepared = True
+        self._head = method.upper() == "HEAD"
         self.range_start = None
         self.range_end = None
         inm = headers.get("if-none-match")
         if inm:
             tags = [x.strip() for x in inm.split(",")]
             if "*" in tags or self.etag in tags:
-                self.status = 304
-                self.body = b""
-                self._set_base_headers()
-                hm = self._header_map()
-                hm.pop(b"content-length", None)
-                hm.pop(b"content-range", None)
-                self.headers = [(k, v) for k, v in hm.items()]
+                self.status = self._own_status = 304
+                self._replace_headers(self._file_headers())
                 return
-        if method.upper() == "GET":
-            rng = headers.get("range")
-            if rng:
-                parsed = self._parse_range(rng)
-                if parsed is None:
-                    self.status = 416
-                    hm = self._header_map()
-                    hm[b"content-range"] = f"bytes */{self.file_size}".encode("ascii")
-                    hm[b"content-length"] = b"0"
-                    hm[b"content-type"] = self.content_type.encode("latin1")
-                    hm[b"accept-ranges"] = b"bytes"
-                    hm[b"etag"] = self.etag.encode("latin1")
-                    hm[b"last-modified"] = self.last_modified.encode("latin1")
-                    self.headers = [(k, v) for k, v in hm.items()]
-                    self.body = b""
-                    return
-                self.status = 206
-                self.range_start, self.range_end = parsed
+        if method.upper() == "GET" and self._wants_range(headers):
+            parsed = self._parse_range(headers["range"])
+            if parsed is None:
+                self.status = self._own_status = 416
+                self._replace_headers({**self._file_headers(), b"content-range": f"bytes */{self.file_size}", b"content-length": "0"})
+                return
+            self.status = self._own_status = 206
+            self.range_start, self.range_end = parsed
         self._set_base_headers()
 
     async def send(self, send):
-        self._set_base_headers() if self.headers is None else None
-        headers = list(self.headers or [])
-        await send({"type":"http.response.start","status":self.status,"headers":headers})
-        if self.status in (304, 416):
+        if not self._prepared:  # sent without going through a route, from a middleware for one
+            self._set_base_headers()
+        start: int = self.range_start if self.range_start is not None else 0
+        end: int = self.range_end if self.range_end is not None else (self.file_size - 1)
+        whole = self.status not in (304, 416) and not self._head
+        await send({"type":"http.response.start","status":self.status,"headers":list(self.headers or [])})
+        if not whole or end < start:
             await send({"type":"http.response.body","body":b""})
             await self._run_background()
             return
-        start: int = self.range_start if self.range_start is not None else 0
-        end: int = self.range_end if self.range_end is not None else (self.file_size - 1)
         with open(self.path, "rb") as f:
             f.seek(start)
             remaining = end - start + 1
@@ -828,8 +833,8 @@ class FileResponse(Response):
                     break
                 remaining -= len(chunk)
                 await send({"type":"http.response.body","body":chunk,"more_body":remaining > 0})
-        if end < start:
-            await send({"type":"http.response.body","body":b""})
+                # A server takes what is sent to a client that has left without pausing: let others in.
+                await asyncio.sleep(0)
         await self._run_background()
 
 class BackgroundTasks:
