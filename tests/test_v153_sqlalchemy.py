@@ -94,6 +94,8 @@ def test_websocket_routes_get_a_session():
         async with AsyncTestClient(app) as client:
             socket = await client.websocket_connect("/ws")
             assert await socket.receive_text() == "Session"
+            async with asyncio.timeout(2):
+                while "close" not in session.log:  # once the handler has ended
+                    await asyncio.sleep(0.005)
 
     asyncio.run(main())
-    assert session.log[-1] == "close"
