@@ -10,6 +10,7 @@ written inside a request then carries ``request_id``, ``trace_id`` and ``span_id
 from __future__ import annotations
 
 import contextvars
+import functools
 import json
 import logging
 import math
@@ -641,13 +642,23 @@ def _redact_text(text: str) -> str:
         return _HIDDEN
 
 
+@functools.lru_cache(maxsize=1024)
+def _secret_name(name: str) -> bool:
+    """Whether ``redact_secrets()`` would hide a value written as ``"name": "..."``."""
+    return "a-value" not in _redact_text(f'"{name[:200]}": "a-value"')
+
+
+def _named_field(name: Any, value: Any) -> Any:
+    return _HIDDEN if isinstance(value, str) and value and isinstance(name, str) and _secret_name(name) else _plain_field(value)
+
+
 def _plain_field(value: Any) -> Any:
     """``value`` in the types ``redact_value()`` looks into. An object is replaced by its text when
     that text holds a secret: a formatter would write it."""
     if value is None or isinstance(value, (str, int, float)):
         return value
     if isinstance(value, Mapping):
-        return {k: _plain_field(v) for k, v in value.items()}
+        return {k: _named_field(k, v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         items = [_plain_field(v) for v in value]
         return tuple(items) if type(value) is tuple else items
@@ -665,7 +676,7 @@ def _redact_field(key: str, value: Any) -> Any:
     try:
         if value is None or isinstance(value, (int, float)):
             return value
-        return redact_value({key: _plain_field(value)})[key]
+        return redact_value({key: _named_field(key, value)})[key]
     except Exception:  # an object that can't be walked or turned into text
         return _HIDDEN
 

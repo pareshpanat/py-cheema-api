@@ -226,7 +226,8 @@ Hides tokens, API keys, private keys, JWTs, bearer tokens, `password=...` and `"
 values, passwords in URLs and card numbers (13 to 19 digits that pass the Luhn check) in log lines
 and in `HTTPError` replies. It adds `cheema.logs.RedactingFilter` to the handlers of the root,
 `cheema` and `uvicorn` loggers when the app is built and again at startup. It rewrites the message,
-exception text and fields added with `extra=` or `log_event()`. Use
+exception text and fields added with `extra=` or `log_event()`, and hides a field whose name says it
+is one, such as `password` or `api_key`. Use
 `install_log_redaction("my.logger")` or `handler.addFilter(RedactingFilter())` for other handlers.
 The patterns are the ones in `cheema.llm.redact_secrets`, so they narrow a leak rather than rule one
 out.
@@ -258,7 +259,8 @@ it an `add(key, value, ttl=...)` that stores only a new key and returns whether 
 workers can't both take one delivery. GitHub sends no timestamp: a repeat of the same
 `X-GitHub-Delivery` or the same signed body within the window gets 409, but one sent again later
 can't be told apart, so make the work safe to repeat. The dependency counts as the route's auth for
-`deny_by_default`.
+`deny_by_default`. For your own senders, `id_header=` names a header with an id for each delivery;
+without a signed time (`timestamp_header=""`) that id alone tells deliveries apart.
 
 ### Uploaded files: `cheema.uploads`
 

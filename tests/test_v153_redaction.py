@@ -87,3 +87,12 @@ def test_redaction_still_cleans_a_message_its_arguments_dont_explain():
     rec = record("token %s for %s", (KEY, "bob"))
     RedactingFilter().filter(rec)
     assert rec.args == ("[redacted]", "bob")
+
+
+@pytest.mark.parametrize("extra", [{"password": "hunter2"}, {"form": {"db_password": "hunter2", "n": 1}}, {"users": [{"api_key": "hunter2"}]}])
+def test_a_field_named_like_a_secret_is_hidden(buf, extra):
+    configure_logging("json", stream=buf).addFilter(RedactingFilter())
+    logging.getLogger("shop").warning("saved", extra={**extra, "session_hint": "blue", "token_count": 3})
+    line = json.loads(buf.getvalue())
+    assert "hunter2" not in buf.getvalue() and "[redacted]" in buf.getvalue()
+    assert line["session_hint"] == "blue" and line["token_count"] == 3
