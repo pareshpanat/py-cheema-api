@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .._handlers import annotated_as, run_handler
 from ..annotations import signature
 from ..logs import log_event
 from ..utils import call_callable
@@ -42,7 +43,7 @@ def _wants_event(fn: Callable[..., Any]) -> bool:
     if not params:
         return False
     first = params[0]
-    return first.name == "event" or first.annotation is Event or first.annotation == "Event"
+    return first.name == "event" or annotated_as(fn, first.annotation, Event)
 
 
 class EventBus:
@@ -136,16 +137,16 @@ class EventBus:
     async def _run(self, listener: _Listener, event: Event) -> None:
         try:
             if listener.wants_event:
-                await call_callable(listener.fn, event)
+                await run_handler(call_callable(listener.fn, event))
             else:
                 try:
                     takes_args = bool(signature(listener.fn).parameters)
                 except (TypeError, ValueError):
                     takes_args = True
                 if takes_args:
-                    await call_callable(listener.fn, event.data)
+                    await run_handler(call_callable(listener.fn, event.data))
                 else:
-                    await call_callable(listener.fn)
+                    await run_handler(call_callable(listener.fn))
         except Exception as exc:
             self.failed += 1
             log_event(

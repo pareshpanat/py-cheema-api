@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 from urllib.parse import quote, unquote
 
+from .._handlers import json_default
 from ..deps import Body
 from ..errors import HTTPError
 from ..request import Request
@@ -84,6 +85,10 @@ class CloudEvent:
                 raise ValueError(f"CloudEvent attribute {name!r} is required and must be a non-empty string")
         if self.specversion != "1.0":
             raise ValueError(f"unsupported CloudEvents specversion {self.specversion!r}; only 1.0 is supported")
+        media = self.datacontenttype
+        if media is not None and not (isinstance(media, str) and media.isascii() and media.replace("\t", " ").isprintable()):
+            # It becomes a header when the event is sent in binary mode.
+            raise ValueError("CloudEvent attribute 'datacontenttype' must be a media type in printable ASCII")
         for name, value in self.extensions.items():
             if name in _CORE or name in ("data", "data_base64") or not _EXT_NAME.match(name):
                 raise ValueError(f"invalid CloudEvent extension name {name!r}: use 1 to 20 lowercase letters or digits")
@@ -113,21 +118,26 @@ class CloudEvent:
         return out
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False, default=str)
+        return json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False, default=json_default)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "CloudEvent":
         if not isinstance(value, Mapping):
             raise ValueError("a CloudEvent in JSON form must be an object")
-        missing = [name for name in ("id", "source", "type", "specversion") if name not in value]
+        missing = [name for name in ("id", "source", "type", "specversion") if value.get(name) is None]  # null means unset
         if missing:
             raise ValueError(f"CloudEvent is missing {', '.join(missing)}")
+        for name in _CORE:
+            if isinstance(value.get(name), (dict, list)):
+                raise ValueError(f"CloudEvent attribute {name!r} must be a string")
         if "data" in value and "data_base64" in value:
             raise ValueError("a CloudEvent can't have both data and data_base64")
         data: Any = value.get("data")
         if "data_base64" in value:
+            if not isinstance(value["data_base64"], str):
+                raise ValueError("data_base64 must be a string")
             try:
-                data = base64.b64decode(str(value["data_base64"]), validate=True)
+                data = base64.b64decode(value["data_base64"], validate=True)
             except (ValueError, TypeError) as exc:
                 raise ValueError("data_base64 is not valid base64") from exc
         extensions = {k: v for k, v in value.items() if k not in _CORE and k not in ("data", "data_base64")}
@@ -148,7 +158,7 @@ class CloudEvent:
     def from_json(cls, text: str | bytes) -> "CloudEvent":
         try:
             value = json.loads(text)
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError("CloudEvent is not valid JSON") from exc
         return cls.from_dict(value)
 
@@ -176,7 +186,7 @@ class CloudEvent:
         elif isinstance(data, str) and not _is_json_type(content_type):
             body = data.encode("utf-8")
         else:
-            body = json.dumps(data, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+            body = json.dumps(data, separators=(",", ":"), ensure_ascii=False, default=json_default).encode("utf-8")
             content_type = content_type or "application/json"
         if content_type:
             headers["content-type"] = content_type
@@ -205,7 +215,7 @@ class CloudEvent:
         elif _is_json_type(content_type or None):
             try:
                 data = json.loads(raw)
-            except (ValueError, UnicodeDecodeError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise ValueError("CloudEvent data is not valid JSON") from exc
         elif media.startswith("text/"):
             data = raw.decode("utf-8", "replace")
