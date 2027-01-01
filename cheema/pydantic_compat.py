@@ -51,5 +51,5 @@ def dump_pydantic_model(value: Any):
     return value
 
 
-def pydantic_model_json_schema(model_cls: Any):
-    return model_cls.model_json_schema(ref_template="#/components/schemas/{model}")
+def pydantic_model_json_schema(model_cls: Any, *, by_alias: bool = True):
+    return model_cls.model_json_schema(by_alias=by_alias, ref_template="#/components/schemas/{model}")

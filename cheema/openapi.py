@@ -3,22 +3,27 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import re
 import types
 from collections import abc
 from dataclasses import MISSING
-from typing import Annotated, Any, Dict, Set, Union, get_args, get_origin
+from typing import Annotated, Any, Callable, Dict, Set, Union, get_args, get_origin
 from uuid import UUID
 
-from .coerce import is_model_type, model_params, strip_type
-from .deps import Param, ParamSpec, callable_plan
+from .coerce import is_body_type, is_model_type, model_params, strip_type
+from .deps import _BODY_METHODS, Param, ParamSpec, callable_plan
+from .logs import log_event
 from .models import (
     _COMPONENT_NAMES,
+    _PYDANTIC_REF,
     FieldInfo,
     Model,
     _model_fields,
     component_name,
+    container_schema,
     is_optional,
     model_to_json_schema,
+    schema_name,
     type_to_schema,
 )
 from .pydantic_compat import is_pydantic_model_class, pydantic_model_json_schema
@@ -30,46 +35,139 @@ from .routing import _segment_params, _segment_parts
 _WRAPPERS = (Annotated, Union, types.UnionType, list, tuple, set, frozenset, dict, abc.Sequence, abc.Iterable, abc.Collection, abc.Mapping, abc.MutableMapping)
 
 
+_SCHEMA_REF = "#/components/schemas/"
+
+
+class _PydanticSchemas:
+    """Adds pydantic models to the document's schemas, with the models inside them."""
+
+    def __init__(self, schemas: dict[str, Any], names: dict[Any, str]):
+        self.schemas = schemas
+        self.names = names  # shared with component_name(), so a Model can't take one of these names
+        self.found: dict[tuple[type, bool], str] = {}
+
+    def ref(self, cls: type, *, reply: bool = False) -> dict[str, Any]:
+        """A reference to the model's schema. A ``reply`` is sent by field name, a body is read by alias."""
+        name = self.found.get((cls, reply))
+        if name is None:
+            name = self.found[(cls, reply)] = self._add(cls, reply)
+        return {"$ref": _SCHEMA_REF + name}
+
+    def _add(self, cls: Any, reply: bool) -> str:
+        try:
+            top, parts = self._read(cls, by_alias=True)
+            renamed: set[str] = set()
+            if reply and not cls.model_config.get("serialize_by_alias"):
+                by_alias = parts
+                top, parts = self._read(cls, by_alias=False)
+                renamed = {name for name, schema in parts.items() if by_alias.get(name) != schema}
+                while more := {name for name, schema in parts.items() if name not in renamed and _refs(schema) & renamed}:
+                    renamed |= more
+        except Exception as exc:  # a field that has no JSON schema, such as a plain class
+            log_event("openapi.no_schema", level=30, model=cls.__name__, error_message=str(exc))
+            top, renamed = schema_name(cls.__name__), set()
+            parts = {top: {"type": "object", "title": cls.__name__}}
+        # Another model may already have the name. Which one a name is for shows in its schema, and that
+        # holds names too, so look again until nothing changes.
+        names = {name: schema_name(name) + ("_reply" if name in renamed else "") for name in parts}
+        tries = dict.fromkeys(parts, 1)
+        bases = dict(names)
+        settled = False
+        while not settled:
+            settled = True
+            for name, schema in parts.items():
+                if not self._free(names[name], _renamed(schema, names)):
+                    if tries[name] == 1 and name == top:
+                        bases[name] = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{cls.__module__}.{cls.__qualname__}")
+                        names[name] = bases[name] if bases[name] != names[name] else f"{names[name]}_2"
+                    else:
+                        names[name] = f"{bases[name]}_{tries[name] + 1}"
+                    tries[name] += 1
+                    settled = False
+        for name, schema in parts.items():
+            self.schemas[names[name]] = _renamed(schema, names)
+            self.names[("pydantic", names[name])] = names[name]
+        return names[top]
+
+    def _read(self, cls: Any, *, by_alias: bool) -> tuple[str, dict[str, Any]]:
+        """The name of the model's own schema, and that schema with those of the models inside it."""
+        schema = dict(pydantic_model_json_schema(cls, by_alias=by_alias))
+        parts = dict(schema.pop("$defs", {}))
+        reference = schema.get("$ref")
+        if isinstance(reference, str) and reference.removeprefix(_SCHEMA_REF) in parts:
+            return reference.removeprefix(_SCHEMA_REF), parts  # a model that holds itself
+        name = schema_name(cls.__name__)
+        while name in parts:
+            name += "_"
+        return name, {name: schema, **parts}
+
+    def _free(self, name: str, schema: dict[str, Any]) -> bool:
+        if ("pydantic", name) in self.names:
+            return self.schemas[name] == schema
+        return name not in self.schemas and name not in self.names.values()
+
+
+def _refs(schema: Any) -> set[str]:
+    """The names of the schemas that ``schema`` refers to."""
+    if isinstance(schema, list):
+        return set().union(*map(_refs, schema)) if schema else set()
+    if not isinstance(schema, dict):
+        return set()
+    found = {value.removeprefix(_SCHEMA_REF) for key, value in schema.items() if key == "$ref" and isinstance(value, str)}
+    return found.union(*map(_refs, schema.values()))
+
+
+def _renamed(schema: Any, names: dict[str, str]) -> Any:
+    """``schema`` with its references, and a discriminator's mapping, pointing at the new names."""
+    def new(value: Any) -> Any:
+        if isinstance(value, str) and value.startswith(_SCHEMA_REF):
+            return _SCHEMA_REF + names.get(value.removeprefix(_SCHEMA_REF), value.removeprefix(_SCHEMA_REF))
+        return _renamed(value, names)
+
+    if isinstance(schema, list):
+        return [_renamed(item, names) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {
+        key: new(value) if key == "$ref" else {k: new(v) for k, v in value.items()} if key == "mapping" and isinstance(value, dict) else _renamed(value, names)
+        for key, value in schema.items()
+    }
+
+
 def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, Any]:
-    token = _COMPONENT_NAMES.set({})
+    names: dict[Any, str] = {}
+    schemas: dict[str, Any] = {}
+    pydantic = _PydanticSchemas(schemas, names)
+    token = _COMPONENT_NAMES.set(names)
+    pydantic_token = _PYDANTIC_REF.set(pydantic.ref)
     try:
-        return _build_openapi(app, title=title, version=version)
+        return _build_openapi(app, title=title, version=version, schemas=schemas, names=names, pydantic=pydantic)
     finally:
+        _PYDANTIC_REF.reset(pydantic_token)
         _COMPONENT_NAMES.reset(token)
 
 
-def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
+def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], names: dict[Any, str], pydantic: _PydanticSchemas) -> Dict[str, Any]:
     reuse_params = bool(getattr(app, "_openapi_reuse_parameters", False))
     problem_details = bool(getattr(app, "_problem_details", False))
-    components = {"schemas": {}, "securitySchemes": {}, "parameters": {}}
+    components: dict[str, Any] = {"schemas": schemas, "securitySchemes": {}, "parameters": {}}
     http_methods = {"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"}
     ws_docs: list[dict[str, Any]] = []
     seen: set[type] = set()
     webhooks: dict[str, Any] = {}
 
-    def model_ref(m: type[Model]):
-        seen.add(m)
-        return {"$ref": f"#/components/schemas/{component_name(m)}"}
-
     def model_ref_any(m: type):
-        if isinstance(m, type) and issubclass(m, Model):
-            seen.add(m)
-            return {"$ref": f"#/components/schemas/{component_name(m)}"}
-        if is_pydantic_model_class(m):
-            name = component_name(m)
-            if name not in components["schemas"]:
-                components["schemas"][name] = pydantic_model_json_schema(m)
-            return {"$ref": f"#/components/schemas/{name}"}
         return _schema_for_param(m, components, seen)
 
-    def body_schema(tp: Any) -> dict[str, Any]:
-        """The schema of a body parameter. A bare ``dict`` or ``list`` is an object or an array, not a string."""
-        bare = strip_type(tp)
-        if bare is dict:
-            return {"type": "object"}
-        if bare is list:
-            return {"type": "array", "items": {}}
-        return model_ref_any(tp)
+    def body_schema(tp: Any, param: Param | None) -> dict[str, Any]:
+        """The schema of a body parameter."""
+        if param is not None and param.schema:
+            return dict(param.schema)
+        schema = model_ref_any(tp)
+        # Only these are checked against the marker's limits.
+        if param is not None and schema.get("type") in ("string", "integer", "number", "array"):
+            schema = _apply_param_constraints(schema, param)
+        return schema
 
     def wrapped_schema(tp: Any) -> dict[str, Any]:
         """The schema of a ``response_model`` such as ``list[Out]`` or ``Out | None``."""
@@ -78,7 +176,7 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
         origin, args = get_origin(tp), get_args(tp)
         if origin in (Union, types.UnionType):
             members = [wrapped_schema(a) for a in args if a is not type(None)]
-            schema = members[0] if len(members) == 1 else {"oneOf": members}
+            schema = members[0] if len(members) == 1 else {"anyOf": members}
             return {"nullable": True, "allOf": [schema]} if type(None) in args else schema
         if tp is Any:
             return {}
@@ -88,35 +186,31 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
         if origin in (dict, abc.Mapping, abc.MutableMapping) and len(args) == 2:
             return {"type": "object", "additionalProperties": wrapped_schema(args[1])}
         if is_pydantic_model_class(tp):
-            # Nested models come back under $defs; the references point at components.
-            schema = dict(pydantic_model_json_schema(tp))
-            for name, nested in schema.pop("$defs", {}).items():
-                components["schemas"].setdefault(name, nested)
-            components["schemas"][component_name(tp)] = schema
-            return {"$ref": f"#/components/schemas/{component_name(tp)}"}
+            return pydantic.ref(tp, reply=True)
         if isinstance(origin, type):
             return {"type": "object"}  # a generic class, or a container not listed above
         return _schema_for_param(tp, components, seen)
 
     def ensure():
-        queue = list(seen)
-        done = set()
-        while queue:
-            model = queue.pop()
-            if model in done:
-                continue
-            done.add(model)
-            if isinstance(model, type) and issubclass(model, Model):
-                components["schemas"][component_name(model)] = model_to_json_schema(model)
-                for _, tp in _model_fields(model).items():
-                    for nested in _find_models(tp):
-                        if nested not in done:
-                            seen.add(nested)
-                            queue.append(nested)
-            elif is_pydantic_model_class(model):
-                components["schemas"][component_name(model)] = pydantic_model_json_schema(model)
+        """Add the schema of every class that was referred to, and of the models inside those."""
+        for model in list(seen):
+            component_name(model)
+        done: set[Any] = set()
+        while waiting := [cls for cls in names if cls not in done]:
+            for cls in waiting:
+                done.add(cls)
+                if not isinstance(cls, type):
+                    continue
+                name = names[cls]
+                if issubclass(cls, Model):
+                    schemas[name] = model_to_json_schema(cls)
+                    for tp in _model_fields(cls).values():
+                        for nested in _find_models(tp):
+                            component_name(nested)
+                elif name not in schemas:
+                    schemas[name] = type_to_schema(cls, None)
 
-    paths = {}
+    paths: dict[str, Any] = {}
     used_operation_ids: set[str] = set()
     for route in app._routes:
         if route.internal or not getattr(route, "include_in_schema", True):
@@ -132,6 +226,10 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
             continue
 
         path_item = paths.setdefault(_openapi_path(route.path), {})
+        if route.method.lower() in path_item:
+            # {id:int} and {id} are one path here, and a document has room for one of them.
+            log_event("openapi.route_left_out", level=30, method=route.method, path=route.path, documented_as=_openapi_path(route.path))
+            continue
         op_id = _unique_operation_id((route.operation_id or route.name), used_operation_ids)
         operation: dict[str, Any] = {"operationId": op_id, "responses": {}}
 
@@ -154,9 +252,6 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
         params = []
         form_props: dict[str, Any] = {}
         form_required: list[str] = []
-        body_props: dict[str, Any] = {}
-        body_required: list[str] = []
-        body_media_types: set[str] = set()
         has_files = False
         request_media_type: str | None = None
         body_description: str | None = None
@@ -165,11 +260,14 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
 
         converters = _path_converters(route.path)
         documented: set[tuple[str, str]] = set()
-        for p in _expand_model_params(_documented_param_specs(route), route):
+        param_specs, bodies = _documented_specs(route)
+        for p in _expand_model_params(param_specs, route):
             if p.kind == "param" and p.param is not None:
                 explicit: Param = p.param
                 kind = explicit.source
                 param_name = explicit.alias or p.name
+                if kind == "header":
+                    param_name = param_name.replace("_", "-")  # the name that is read
             else:
                 kind = "path" if p.name in route.path_param_names else "query"
                 param_name = p.name
@@ -194,23 +292,6 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
                 form_props[param_name] = schema
                 if _spec_required(p):
                     form_required.append(param_name)
-                continue
-            if kind == "body":
-                schema = body_schema(ann)
-                if p.kind == "param" and p.param is not None and p.param.schema:
-                    schema = dict(p.param.schema)
-                if p.kind == "param" and p.param is not None:
-                    if p.param.description:
-                        body_description = p.param.description
-                    if p.param.example is not None:
-                        body_example = p.param.example
-                    if p.param.examples:
-                        body_examples = p.param.examples
-                body_props[param_name] = schema
-                mt = (p.param.media_type if p.param is not None and p.param.media_type else "application/json")
-                body_media_types.add(mt)
-                if _spec_required(p):
-                    body_required.append(param_name)
                 continue
             schema = model_ref_any(ann)
             if p.kind == "param" and p.param is not None and p.param.schema:
@@ -241,28 +322,15 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
             if form_required:
                 schema["required"] = form_required
             operation["requestBody"] = {"required": bool(form_required), "content": {request_media_type: {"schema": schema}}}
-        elif body_props:
-            if len(body_props) == 1:
-                only_name = next(iter(body_props.keys()))
-                schema = body_props[only_name]
-                required = only_name in body_required
-            else:
-                schema = {"type": "object", "properties": body_props}
-                if body_required:
-                    schema["required"] = body_required
-                required = bool(body_required)
-            content: dict[str, Any] = {}
-            mts = body_media_types or {"application/json"}
-            for mt in mts:
-                content[mt] = {"schema": schema}
-            request_media_type = next(iter(mts))
-            operation["requestBody"] = {"required": required, "content": content}
-        elif route.request_body_model is not None:
-            request_media_type = "application/json"
-            operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": model_ref_any(route.request_body_model)}}}
-        elif route.request_body_type is not None:
-            request_media_type = "application/json"
-            operation["requestBody"] = {"required": True, "content": {request_media_type: {"schema": body_schema(route.request_body_type)}}}
+        elif bodies:
+            schema, required, media_types = _body_content(bodies, body_schema)
+            request_media_type = media_types[0]
+            operation["requestBody"] = {"required": required, "content": {mt: {"schema": schema} for mt in media_types}}
+            for p, _from_dependency in bodies:
+                if p.kind == "param" and p.param is not None:
+                    body_description = p.param.description or body_description
+                    body_example = p.param.example if p.param.example is not None else body_example
+                    body_examples = p.param.examples or body_examples
 
         if "requestBody" in operation:
             if body_description:
@@ -278,31 +346,36 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
             for code, payload in route.responses.items():
                 code_key = str(code)
                 if isinstance(payload, dict):
-                    operation["responses"][code_key] = payload
+                    # A copy: schemas and examples are added below, and routes may share one dict.
+                    operation["responses"][code_key] = _copied(payload)
                 else:
                     operation["responses"][code_key] = {"description": str(payload)}
 
-        default_desc = route.response_description or "OK"
         success_code = str(route.status_code if route.status_code is not None else 200)
-        if route.response_model is not None and ((isinstance(route.response_model, type) and issubclass(route.response_model, Model)) or is_pydantic_model_class(route.response_model)):
-            operation["responses"][success_code] = {"description": default_desc, "content": {"application/json": {"schema": model_ref_any(route.response_model)}}}
-        elif success_code not in operation["responses"]:
-            operation["responses"][success_code] = {"description": default_desc}
-            if route.response_model is not None and get_origin(route.response_model) in _WRAPPERS and wraps_model(route.response_model):
-                schema = wrapped_schema(route.response_model)
-                operation["responses"][success_code]["content"] = {"application/json": {"schema": schema}}
-
+        success = operation["responses"].setdefault(success_code, {})
+        success.setdefault("description", route.response_description or "OK")
+        reply_schema: dict[str, Any] | None = None
+        media = "application/json"
         if route.stream_item is not None:
             # A handler that yields: the schema is that of one line or event.
             events = route.response_class is not None and route.response_class.__name__ == "EventSourceResponse"
             media = "text/event-stream" if events else "application/x-ndjson"
-            operation["responses"][success_code] = {"description": default_desc, "content": {media: {"schema": wrapped_schema(route.stream_item)}}}
+            reply_schema = wrapped_schema(route.stream_item)
+        elif is_pydantic_model_class(route.response_model):
+            reply_schema = pydantic.ref(route.response_model, reply=True)
+        elif isinstance(route.response_model, type) and issubclass(route.response_model, Model):
+            reply_schema = model_ref_any(route.response_model)
+        elif get_origin(route.response_model) in _WRAPPERS and wraps_model(route.response_model):
+            reply_schema = wrapped_schema(route.response_model)
+        if reply_schema is not None:
+            # What ``responses=`` says about this status is kept, and the schema added to it.
+            success.setdefault("content", {}).setdefault(media, {}).setdefault("schema", reply_schema)
 
         _apply_route_examples(operation, route.examples, request_media_type)
 
         if route.openapi_extra:
             for key, value in route.openapi_extra.items():
-                operation[key] = value
+                operation[key] = _copied(value)
 
         _attach_default_error_responses(operation, problem_details=problem_details)
 
@@ -319,11 +392,11 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
     if not components["securitySchemes"]:
         components.pop("securitySchemes", None)
 
-    doc: dict[str, Any] = {"openapi": "3.0.3", "info": {"title": title, "version": version}, "paths": paths, "components": components}
+    newer = getattr(app, "openapi_version", "3.0.3") == "3.1.0"
+    doc: dict[str, Any] = {"openapi": "3.1.0" if newer else "3.0.3", "info": {"title": title, "version": version}, "paths": paths, "components": components}
     if webhooks:
-        doc["webhooks"] = webhooks
-    if getattr(app, "openapi_version", "3.0.3") == "3.1.0":
-        doc = _as_openapi_31(doc)
+        doc["webhooks" if newer else "x-webhooks"] = webhooks  # 3.0 has no place of its own for them
+    doc = _map_schemas(doc, _schema_31 if newer else _schema_30)
     if ws_docs:
         doc["x-cheema-websockets"] = ws_docs
         doc["x-cheema-websocket-conventions"] = {
@@ -345,32 +418,154 @@ def _build_openapi(app, *, title: str, version: str) -> Dict[str, Any]:
     return doc
 
 
-def _as_openapi_31(doc: dict[str, Any]) -> dict[str, Any]:
+# Keys whose value maps names chosen by the app, so a header called "schema" isn't taken for one.
+_NAMED = frozenset({"paths", "webhooks", "x-webhooks", "callbacks", "responses", "headers", "content", "parameters", "requestBodies"})
+# Data, which may look like a schema and isn't one.
+_DATA = frozenset({"example", "examples", "default", "value", "enum", "const"})
+_SCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_SCHEMA_LISTS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SCHEMA_KEYS = frozenset({"items", "additionalProperties", "not", "contains", "propertyNames", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema"})
+
+
+def _map_schemas(node: Any, fix: Callable[[dict[str, Any]], dict[str, Any]]) -> Any:
+    """A copy of a document with ``fix`` applied to each schema in it."""
+    if isinstance(node, list):
+        return [_map_schemas(item, fix) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "schema":
+            out[key] = _map_schema(value, fix)
+        elif key == "schemas" and isinstance(value, dict):
+            out[key] = {name: _map_schema(schema, fix) for name, schema in value.items()}
+        elif key in _NAMED and isinstance(value, dict):
+            out[key] = {name: _map_schemas(item, fix) for name, item in value.items()}
+        else:
+            out[key] = value if key in _DATA else _map_schemas(value, fix)
+    return out
+
+
+def _map_schema(schema: Any, fix: Callable[[dict[str, Any]], dict[str, Any]]) -> Any:
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            out[key] = {name: _map_schema(item, fix) for name, item in value.items()}
+        elif key in _SCHEMA_LISTS and isinstance(value, list):
+            out[key] = [_map_schema(item, fix) for item in value]
+        else:
+            out[key] = _map_schema(value, fix) if key in _SCHEMA_KEYS else value
+    return fix(out)
+
+
+_EXCLUSIVE = (("exclusiveMinimum", "minimum", max), ("exclusiveMaximum", "maximum", min))
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _schema_31(schema: dict[str, Any]) -> dict[str, Any]:
     """3.1 uses JSON Schema, where ``null`` is a type rather than ``nullable: true``."""
+    nullable = schema.pop("nullable", None) is True
+    number_bounds(schema)
+    if nullable:
+        if isinstance(schema.get("type"), str):
+            schema["type"] = [schema["type"], "null"]
+        elif not isinstance(schema.get("type"), list):
+            return {"anyOf": [schema, {"type": "null"}]}
+        elif "null" not in schema["type"]:
+            schema["type"] = [*schema["type"], "null"]
+    return schema
 
-    def convert(node: Any) -> Any:
-        if isinstance(node, list):
-            return [convert(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        out = {key: convert(value) for key, value in node.items() if not (key == "nullable" and isinstance(value, bool))}
-        if node.get("nullable") is True:
-            if isinstance(out.get("type"), str):
-                out["type"] = [out["type"], "null"]
-            else:
-                out = {"anyOf": [out, {"type": "null"}]}
-        return out
 
-    result = convert(doc)
-    result["openapi"] = "3.1.0"
-    return result
+def number_bounds(schema: dict[str, Any]) -> None:
+    """Turn 3.0's ``minimum: 0, exclusiveMinimum: true`` into JSON Schema's ``exclusiveMinimum: 0``."""
+    for exclusive, bound, _tighter in _EXCLUSIVE:
+        if isinstance(schema.get(exclusive), bool):
+            if schema.pop(exclusive) and bound in schema:
+                schema[exclusive] = schema.pop(bound)
+
+
+# JSON Schema keywords that 3.0 doesn't have and that only add detail.
+_NOT_IN_30 = (
+    "propertyNames", "patternProperties", "contains", "minContains", "maxContains", "if", "then", "else", "unevaluatedItems",
+    "unevaluatedProperties", "contentEncoding", "contentMediaType", "contentSchema", "dependentRequired", "dependentSchemas", "$comment", "$schema", "$id",
+)
+
+
+def _schema_30(schema: dict[str, Any]) -> dict[str, Any]:
+    """3.0 has its own, older kind of schema: no ``null`` type, ``const`` or ``prefixItems``, and no
+    other key beside ``$ref``."""
+    if "const" in schema:
+        schema["enum"] = [schema.pop("const")]
+    kinds = schema.get("type")
+    if isinstance(kinds, list) or kinds == "null":
+        rest = [kind for kind in kinds if kind != "null"] if isinstance(kinds, list) else []
+        del schema["type"]
+        if not isinstance(kinds, list) or len(rest) < len(kinds):
+            schema["nullable"] = True
+        if len(rest) == 1:
+            schema["type"] = rest[0]
+        elif rest:
+            schema.setdefault("anyOf", [{"type": kind} for kind in rest])
+        else:
+            schema["enum"] = [None]
+    for key in ("anyOf", "oneOf"):
+        choices = schema.get(key)
+        if isinstance(choices, list):
+            real = [choice for choice in choices if not (isinstance(choice, dict) and choice.get("enum") == [None])]
+            if real and len(real) < len(choices):
+                schema["nullable"] = True
+                schema[key] = real
+                if len(real) == 1 and isinstance(real[0], dict):
+                    del schema[key]
+                    if "$ref" in real[0] or set(real[0]) & set(schema) - {"nullable", "title", "description", "default"}:
+                        schema["allOf"] = [*schema.get("allOf", []), real[0]]
+                    else:
+                        schema = {**real[0], **schema}
+    if schema.get("nullable") is True and isinstance(schema.get("enum"), list) and None not in schema["enum"]:
+        schema["enum"] = [*schema["enum"], None]
+    for exclusive, bound, tighter in _EXCLUSIVE:
+        if _is_number(schema.get(exclusive)):
+            limit = schema.pop(exclusive)
+            if not _is_number(schema.get(bound)) or tighter(limit, schema[bound]) == limit:
+                schema[bound] = limit
+                schema[exclusive] = True
+    if "prefixItems" in schema:
+        kinds = schema.pop("prefixItems")
+        if isinstance(schema.get("items"), dict):
+            kinds.append(schema["items"])
+        kinds = [kind for i, kind in enumerate(kinds) if kind not in kinds[:i]]
+        schema["items"] = kinds[0] if len(kinds) == 1 else {"anyOf": kinds} if kinds else {}
+    if isinstance(schema.get("items"), bool) or (schema.get("type") == "array" and "items" not in schema):
+        schema["items"] = {}
+    if "patternProperties" in schema and schema.get("additionalProperties") is False:
+        del schema["additionalProperties"]
+    for key in _NOT_IN_30:
+        schema.pop(key, None)
+    if isinstance(schema.get("examples"), list):
+        examples = schema.pop("examples")
+        if examples:
+            schema.setdefault("example", examples[0])
+    if "$ref" in schema and len(schema) > 1:
+        reference = {"$ref": schema.pop("$ref")}
+        schema["allOf"] = [reference, *schema.get("allOf", [])]
+    return schema
+
+
+def _copied(value: Any) -> Any:
+    """Dicts and lists copied all the way down, and the rest as it is."""
+    if isinstance(value, dict):
+        return {key: _copied(item) for key, item in value.items()}
+    return [_copied(item) for item in value] if isinstance(value, list) else value
 
 
 def _find_models(tp) -> Set[type]:
     out = set()
     if isinstance(tp, type) and issubclass(tp, Model):
-        out.add(tp)
-    if is_pydantic_model_class(tp):
         out.add(tp)
     for a in getattr(tp, "__args__", ()) or ():
         out |= _find_models(a)
@@ -380,31 +575,24 @@ def _find_models(tp) -> Set[type]:
 def _schema_for_param_impl(tp: Any, components: dict[str, Any], seen: set[type]):
     if tp is UploadFile:
         return {"type": "string", "format": "binary"}
+    if get_origin(tp) is Annotated:
+        return _schema_for_param_impl(get_args(tp)[0], components, seen)
     origin = get_origin(tp)
     args = get_args(tp) or ()
     if isinstance(tp, type):
         if issubclass(tp, Model):
             seen.add(tp)
             return {"$ref": f"#/components/schemas/{component_name(tp)}"}
-        if is_pydantic_model_class(tp):
-            name = component_name(tp)
-            if name not in components["schemas"]:
-                components["schemas"][name] = pydantic_model_json_schema(tp)
-            return {"$ref": f"#/components/schemas/{name}"}
         if _is_typed_dict_cls(tp) or _is_dataclass_cls(tp):
             name = component_name(tp)
             if name not in components["schemas"]:
                 components["schemas"][name] = type_to_schema(tp, None)
             return {"$ref": f"#/components/schemas/{name}"}
-    if origin is list and args and args[0] is UploadFile:
-        return {"type": "array", "items": {"type": "string", "format": "binary"}}
-    if origin in (list, tuple) and args:
-        return {"type": "array", "items": _schema_for_param_impl(args[0], components, seen)}
-    if origin is dict and len(args) == 2:
-        return {"type": "object", "additionalProperties": _schema_for_param_impl(args[1], components, seen)}
     if origin in (Union, types.UnionType) and args:
-        return {"oneOf": [_schema_for_param_impl(a, components, seen) for a in args if a is not type(None)]}
-    return type_to_schema(tp, None)
+        members = [_schema_for_param_impl(a, components, seen) for a in args if a is not type(None)]
+        return members[0] if len(members) == 1 else {"anyOf": members}
+    contained = container_schema(tp, lambda a: _schema_for_param_impl(a, components, seen)) if not is_pydantic_model_class(tp) else None
+    return contained if contained is not None else type_to_schema(tp, None)
 
 def _schema_for_param(tp: Any, components: dict[str, Any], seen: set[type]):
     return _schema_for_param_impl(tp, components, seen)
@@ -421,11 +609,8 @@ def _apply_param_constraints(schema: dict[str, Any], param: Param) -> dict[str, 
     """
     if not param.has_constraints or "$ref" in schema:
         return schema
-    if isinstance(schema.get("oneOf"), list):
-        variants = [_apply_param_constraints(v, param) if isinstance(v, dict) else v for v in schema["oneOf"]]
-        if len(variants) == 1:
-            return variants[0]
-        return {**schema, "oneOf": variants}
+    if isinstance(schema.get("anyOf"), list):
+        return {**schema, "anyOf": [_apply_param_constraints(v, param) if isinstance(v, dict) else v for v in schema["anyOf"]]}
     out = dict(schema)
     target = out
     if out.get("type") == "array" and isinstance(out.get("items"), dict):
@@ -522,6 +707,8 @@ def _build_ws_doc(route):
         if p.kind == "param" and p.param is not None:
             src = p.param.source
             pname = p.param.alias or p.name
+            if src == "header":
+                pname = pname.replace("_", "-")
             required = src == "path" or bool(p.param.required)
         else:
             src = "path" if p.name in route.path_param_names else "query"
@@ -593,14 +780,21 @@ def _documented_param_specs(route) -> list[ParamSpec]:
     Besides the handler's own parameters this includes the query, path, header, cookie
     and form parameters of its dependencies (functions, ``Depends()`` classes, nested
     dependencies and ``dependencies=[...]``), in the order they are resolved. Injected
-    values (``Request``, ``response: Response``, dependency results) and the request
-    body model are left out; the body is documented as ``requestBody``.
+    values (``Request``, ``response: Response``, dependency results) and what comes from
+    a JSON body are left out; the body is documented as ``requestBody``.
     """
+    return _documented_specs(route)[0]
+
+
+def _documented_specs(route) -> tuple[list[ParamSpec], list[tuple[ParamSpec, bool]]]:
+    """The parameters as above, and those read from the body, each with whether a dependency reads it."""
     out: list[ParamSpec] = []
+    bodies: list[tuple[ParamSpec, bool]] = []
     body_names = set(route.request_body_param_names or ())
     if route.request_body_param_name:
         body_names.add(route.request_body_param_name)
     visited: set[int] = set()
+    takes_body = route.method.upper() in _BODY_METHODS
 
     def walk_dependency(call: Any, depth: int) -> None:
         if call is None or depth > 32 or id(call) in visited:
@@ -611,27 +805,82 @@ def _documented_param_specs(route) -> list[ParamSpec]:
         except Exception:  # not introspectable: nothing to document
             return
         for spec in plan:
-            if spec.kind in ("request", "response"):
+            if spec.kind in ("request", "response", "background"):
                 continue
             if spec.kind == "dep":
                 walk_dependency(spec.dep.call if spec.dep is not None else None, depth + 1)
                 continue
             if spec.kind == "param" and spec.param is not None and spec.param.source == "body":
+                # Raw bytes, such as a signed webhook's, are the concern of whoever reads them.
+                if (spec.param.media_type or "application/json") == "application/json":
+                    bodies.append((spec, True))
+                continue
+            if spec.kind == "auto" and takes_body and spec.default is inspect._empty and spec.name not in route.path_param_names and is_body_type(spec.annotation):
+                bodies.append((spec, True))
                 continue
             if spec.kind == "auto" and _is_body_like(spec.annotation):
                 continue
             out.append(spec)
 
     for spec in route.param_specs:
-        if spec.kind in ("request", "response"):
+        if spec.kind in ("request", "response", "background"):
             continue
         if spec.kind == "dep":
             walk_dependency(spec.dep.call if spec.dep is not None else None, 0)
             continue
-        if spec.kind == "auto" and spec.name in body_names:
+        if spec.name in body_names or (spec.kind == "param" and spec.param is not None and spec.param.source == "body"):
+            bodies.append((spec, False))
             continue
         out.append(spec)
-    return out
+    return out, bodies
+
+
+def _body_content(bodies: list[tuple[ParamSpec, bool]], schema_of: Callable[[Any, Param | None], dict[str, Any]]) -> tuple[dict[str, Any], bool, list[str]]:
+    """The body's schema, whether it has to be sent, and its media types.
+
+    A handler with one body parameter reads the whole body into it. With several, or with
+    ``Body(embed=True)``, each is a key of an object.
+    """
+    several = sum(not from_dependency for _, from_dependency in bodies) > 1
+    props: dict[str, Any] = {}
+    needed: list[str] = []
+    whole: list[dict[str, Any]] = []
+    required = False
+    media_types: dict[str, None] = {}
+
+    def embedded(spec: ParamSpec, from_dependency: bool) -> bool:
+        embed = spec.param.embed if spec.kind == "param" and spec.param is not None else None
+        if embed is not None:
+            return embed
+        if not from_dependency:
+            return several
+        # A dependency takes its own key out of an object that has it, or else the whole body.
+        return bool(props) or (len(bodies) > 1 and not is_body_type(spec.annotation))
+
+    for spec, from_dependency in sorted(bodies, key=lambda entry: entry[1]):  # the handler decides the shape
+        param = spec.param if spec.kind == "param" else None
+        media_type = (param.media_type if param is not None else None) or "application/json"
+        media_types[media_type] = None
+        annotation = spec.annotation
+        if annotation is inspect._empty or annotation is None:
+            annotation = Any if media_type == "application/json" else str
+        schema = schema_of(annotation, param)
+        must = _spec_required(spec)
+        required = required or must
+        if embedded(spec, from_dependency):
+            key = (param.alias if param is not None else None) or spec.name
+            if key not in props:
+                props[key] = schema
+                if must:
+                    needed.append(key)
+        elif schema not in whole:
+            whole.append(schema)
+    if props:
+        together: dict[str, Any] = {"type": "object", "properties": props}
+        if needed:
+            together["required"] = needed
+        whole.append(together)
+    return whole[0] if len(whole) == 1 else {"allOf": whole}, required, list(media_types)
 
 
 def _spec_required(spec: ParamSpec) -> bool:

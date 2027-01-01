@@ -845,7 +845,8 @@ class MCPServer:
             schema = response.get("content", {}).get("application/json", {}).get("schema")
             # list[Out], dict[str, Out] and the like are filtered but not validated, so a client
             # that checks replies against a schema could refuse a good one.
-            unchecked = route.response_model is not None and route.validate_response_fn is None and not route.responses and not route.openapi_extra
+            described = any(str(code) == success[0] and isinstance(r, dict) and "content" in r for code, r in (route.responses or {}).items())
+            unchecked = route.response_model is not None and route.validate_response_fn is None and not described and not route.openapi_extra
             if schema is not None and not unchecked and _resolve_ref(schema, components).get("type") == "object":
                 output_schema = _allow_null_properties(_json_schema(schema, components))
         route_scopes: list[str] = []
@@ -1720,6 +1721,8 @@ def _resolve_ref(obj: Any, components: dict[str, Any]) -> Any:
 
 def _json_schema(schema: dict[str, Any], components: dict[str, Any]) -> dict[str, Any]:
     """An OpenAPI schema as plain JSON Schema: references move to ``$defs`` and ``nullable`` becomes a type."""
+    from ..openapi import number_bounds
+
     schemas = components.get("schemas", {})
     used: dict[str, Any] = {}
 
@@ -1740,6 +1743,7 @@ def _json_schema(schema: dict[str, Any], components: dict[str, Any]) -> dict[str
                 continue
             else:
                 out[key] = convert(value)
+        number_bounds(out)
         if node.get("nullable") is True:
             if isinstance(out.get("type"), str):
                 out["type"] = [out["type"], "null"]

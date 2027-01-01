@@ -4,7 +4,8 @@ import copy
 import math
 import re
 import types
-from collections import deque
+import typing
+from collections import abc, deque
 from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, is_dataclass
@@ -15,6 +16,7 @@ from enum import Enum
 from typing import (
     Annotated,
     Any,
+    Callable,
     ClassVar,
     Dict,
     Literal,
@@ -38,6 +40,7 @@ from .errors import HTTPError
 from .pydantic_compat import (
     is_pydantic_model_class,
     is_pydantic_model_instance,
+    pydantic_model_json_schema,
     validate_pydantic_model,
 )
 
@@ -1373,7 +1376,14 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
 # Classes whose schema is being built, to stop self-referential types recursing.
 _SCHEMA_STACK: ContextVar[tuple[type, ...]] = ContextVar("cheema_schema_stack", default=())
 # While a document is built: the schema name given to each class, so two that share a name don't.
-_COMPONENT_NAMES: ContextVar[Optional[dict[type, str]]] = ContextVar("cheema_component_names", default=None)
+_COMPONENT_NAMES: ContextVar[Optional[dict[Any, str]]] = ContextVar("cheema_component_names", default=None)
+# While a document is built: adds a pydantic model to it and gives the reference to use.
+_PYDANTIC_REF: ContextVar[Optional[Callable[[type], Dict[str, Any]]]] = ContextVar("cheema_pydantic_ref", default=None)
+
+
+def schema_name(name: str) -> str:
+    """``name`` with only what a schema's name may hold: ``Page[int]`` is ``Page_int_``."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
 
 
 def component_name(cls: type) -> str:
@@ -1384,7 +1394,7 @@ def component_name(cls: type) -> str:
     found = names.get(cls)
     if found is None:
         taken = set(names.values())
-        found = cls.__name__
+        found = schema_name(cls.__name__)
         if found in taken:
             found = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{cls.__module__}.{cls.__qualname__}")
         number = 2
@@ -1424,16 +1434,58 @@ def _model_schema(model_cls: type[Model]) -> Dict[str, Any]:
         key = fi.alias if schema_by_alias and fi is not None and fi.alias else name
         if not optional and not has_default:
             required.append(key)
-        props[key] = type_to_schema(unwrap_optional(base_tp), fi)
+        props[key] = type_to_schema(base_tp, fi)
     schema = {"type": "object", "properties": props}
     if required:
         schema["required"] = required
     return schema
 
 
+# Marks around the type of a field that say nothing about its value.
+_QUALIFIERS = tuple(q for q in (Required, NotRequired, getattr(typing, "ReadOnly", None), typing.Final) if q is not None)
+
+
+def nullable_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """``schema``, or ``null``."""
+    if not schema:
+        return schema  # anything at all
+    if "$ref" in schema:
+        return {"nullable": True, "allOf": [schema]}
+    out = {**schema, "nullable": True}
+    if "enum" in out and None not in out["enum"]:
+        out["enum"] = [*out["enum"], None]
+    return out
+
+
+def container_schema(tp: Any, inner: Callable[[Any], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The schema of a dict, list, set, tuple or the like, or ``None`` for another type.
+
+    ``inner`` gives the schema of what it holds.
+    """
+    base = get_origin(tp) or tp
+    if not isinstance(base, type) or issubclass(base, (str, bytes, bytearray, memoryview, Enum)):
+        return None
+    args = get_args(tp)
+    if issubclass(base, abc.Mapping):
+        return {"type": "object", "additionalProperties": inner(args[1])} if len(args) == 2 else {"type": "object"}
+    if not issubclass(base, (abc.Sequence, abc.Set)) and base not in (abc.Iterable, abc.Collection):
+        return None
+    if issubclass(base, tuple) and args and args[-1] is not Ellipsis:
+        kinds: list[Dict[str, Any]] = []
+        for arg in args:
+            kind = inner(arg)
+            if kind not in kinds:
+                kinds.append(kind)
+        return {"type": "array", "items": kinds[0] if len(kinds) == 1 else {"anyOf": kinds}, "minItems": len(args), "maxItems": len(args)}
+    return {"type": "array", "items": inner(args[0]) if args else {}}
+
+
 def type_to_schema(tp: Any, fi: Optional[FieldInfo]) -> Dict[str, Any]:
     tp, ann_fi = _split_annotated(tp)
     fi = ann_fi or fi
+    if get_origin(tp) in _QUALIFIERS:
+        return type_to_schema(get_args(tp)[0], fi)
+    documenting = _COMPONENT_NAMES.get() is not None
     if isinstance(tp, type) and issubclass(tp, Model):
         return model_to_json_schema(tp)
     if _is_typed_dict_class(tp) or (isinstance(tp, type) and is_dataclass(tp)):
@@ -1447,8 +1499,19 @@ def type_to_schema(tp: Any, fi: Optional[FieldInfo]) -> Dict[str, Any]:
             _SCHEMA_STACK.reset(token)
     if _union_args(tp):
         members = [a for a in _union_args(tp) if a is not type(None)]
-        schema = {"oneOf": [type_to_schema(a, None) for a in members]}
-        if fi and fi.discriminator:
+        if documenting and is_optional(tp):
+            return nullable_schema(type_to_schema(unwrap_optional(tp), fi))
+        if len(members) == 1:
+            return type_to_schema(members[0], fi)
+        if not (fi and fi.discriminator):
+            # Not oneOf: 1 is both an int and a float, and a body can fit two models.
+            schema = {"anyOf": [type_to_schema(a, None) for a in members]}
+        else:
+            # The mapping below names schemas, so in a document the choices are those, not copies.
+            schema = {"oneOf": [
+                {"$ref": f"#/components/schemas/{component_name(a)}"} if documenting and isinstance(a, type) and issubclass(a, Model) else type_to_schema(a, None)
+                for a in members
+            ]}
             disc = {"propertyName": fi.discriminator}
             mapping = {}
             for arg in members:
@@ -1469,18 +1532,20 @@ def type_to_schema(tp: Any, fi: Optional[FieldInfo]) -> Dict[str, Any]:
             base["enum"] = vals
             return base
         return {"enum": vals}
-    if origin is list:
-        inner = args[0] if args else Any
-        schema = {"type": "array", "items": type_to_schema(inner, None)}
-        if fi:
+    if tp is Any or tp is object:
+        return {} if documenting else {"type": "string"}  # a form can only ask for text
+    if is_pydantic_model_class(tp):
+        reference = _PYDANTIC_REF.get()
+        return reference(tp) if reference is not None else pydantic_model_json_schema(tp)
+    contained = container_schema(tp, lambda a: type_to_schema(a, None))
+    if contained is not None:
+        schema = contained
+        if fi and schema["type"] == "array":
             if fi.min_items is not None:
                 schema["minItems"] = fi.min_items
             if fi.max_items is not None:
                 schema["maxItems"] = fi.max_items
         return schema
-    if origin is dict:
-        inner = args[1] if len(args) == 2 else Any
-        return {"type": "object", "additionalProperties": type_to_schema(inner, None)}
     if isinstance(tp, type) and issubclass(tp, Enum):
         values = [m.value for m in tp]
         val_types = {type(v) for v in values}
@@ -1625,7 +1690,7 @@ def _dataclass_to_schema(tp: Any):
     hints = inherited_annotations(tp)
     for f in dataclass_fields(tp):
         props[f.name] = type_to_schema(hints.get(f.name, f.type), None)
-        if f.default is MISSING and f.default_factory is MISSING:
+        if f.init and f.default is MISSING and f.default_factory is MISSING:
             required.append(f.name)
     schema: dict[str, Any] = {"type": "object", "properties": props}
     if required:
