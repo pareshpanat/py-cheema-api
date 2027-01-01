@@ -28,6 +28,7 @@ import concurrent.futures
 import fnmatch
 import hashlib
 import hmac
+import http.client
 import inspect
 import json
 import os
@@ -60,7 +61,12 @@ def _pool() -> concurrent.futures.ThreadPoolExecutor:
 
 
 class RemoteError(Exception):
-    """The other server couldn't be reached, or answered with an error."""
+    """The other server couldn't be reached, or answered with an error. ``refused`` is True when
+    it turned down our credentials, so asking again won't help."""
+
+    def __init__(self, message: str, *, refused: bool = False):
+        super().__init__(message)
+        self.refused = refused
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -72,7 +78,7 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class _Session:
-    __slots__ = ("session_id", "protocol", "tools", "listed_at", "failed_at", "lock")
+    __slots__ = ("session_id", "protocol", "tools", "listed_at", "failed_at", "refused", "lock")
 
     def __init__(self) -> None:
         self.session_id: Optional[str] = None
@@ -80,6 +86,7 @@ class _Session:
         self.tools: Optional[list[dict[str, Any]]] = None
         self.listed_at = 0.0
         self.failed_at = 0.0
+        self.refused = False
         self.lock = asyncio.Lock()
 
 
@@ -96,8 +103,10 @@ def _takes_request(fn: Callable[..., Any]) -> bool:
         params = list(inspect.signature(fn).parameters.values())
     except (TypeError, ValueError):
         return False
-    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty]
-    return bool(positional) or any(p.kind is p.VAR_POSITIONAL for p in params)
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if any(p.default is p.empty for p in positional) or any(p.kind is p.VAR_POSITIONAL for p in params):
+        return True
+    return len(positional) == 1 and positional[0].name == "request"  # def token(request=None)
 
 
 class RemoteServer:
@@ -240,12 +249,16 @@ class RemoteServer:
         """The token for this call: the string, or what the function returns (it may be async
         and may take the incoming ``Request``)."""
         source = self.token
-        if source is None or isinstance(source, str):
-            return source
-        value = source(request) if self._token_takes_request else source()
-        if inspect.isawaitable(value):
-            value = await value
-        return str(value) if value else None
+        value: Any = source
+        if callable(source):
+            value = source(request) if self._token_takes_request else source()
+            if inspect.isawaitable(value):
+                value = await value
+        token = str(value).strip() if value else ""  # one read from a file often ends in a newline
+        if any(c < " " or c == "\x7f" or c > "\xff" for c in token):
+            # http.client would refuse it too, with the token in its message
+            raise RemoteError(f"the token for the {self.name} MCP server holds characters a header can't carry")
+        return token or None
 
     def _session(self, token: Optional[str]) -> _Session:
         key = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
@@ -273,6 +286,11 @@ class RemoteServer:
     def _too_large(self) -> RemoteError:
         return RemoteError(f"the {self.name} MCP server sent a reply over {MAX_REPLY_BYTES // (1024 * 1024)} MB")
 
+    def _unreadable(self, exc: BaseException) -> RemoteError:
+        # the message of some of these holds the header or body they are about
+        detail = str(exc) if isinstance(exc, OSError) else type(exc).__name__
+        return RemoteError(f"the {self.name} MCP server stopped answering: {detail}")
+
     def _post_sync(self, body: bytes, headers: dict[str, str], request_id: Any, timeout: float, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> tuple[int, dict[str, str], Optional[dict[str, Any]]]:
         request = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
         try:
@@ -282,24 +300,28 @@ class RemoteServer:
             resp_headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
             if 300 <= status < 400:
                 raise RemoteError(f"the {self.name} MCP server redirected the request (HTTP {status}); give its final address") from None
-            raw = exc.read(MAX_REPLY_BYTES) if exc.fp is not None else b""
+            try:
+                raw = exc.read(MAX_REPLY_BYTES) if exc.fp is not None else b""
+            except (OSError, http.client.HTTPException, ValueError) as broken:
+                raise self._unreadable(broken) from None
             return status, resp_headers, _parse_json(raw)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise RemoteError(f"couldn't reach the {self.name} MCP server: {getattr(exc, 'reason', exc)}") from None
+        except (http.client.HTTPException, ValueError) as exc:
+            # not an HTTP answer, or a header that can't be sent; the message may hold that header
+            raise RemoteError(f"couldn't talk to the {self.name} MCP server: {type(exc).__name__}") from None
+        deadline = time.monotonic() + timeout
         with resp:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             try:
                 if "text/event-stream" in resp_headers.get("content-type", ""):
-                    answer = _read_event_stream(resp, request_id, on_progress)
+                    answer = _read_event_stream(resp, request_id, on_progress, deadline=deadline)
                 else:
-                    raw = resp.read(MAX_REPLY_BYTES + 1)
-                    if len(raw) > MAX_REPLY_BYTES:
-                        raise self._too_large()
-                    answer = _parse_json(raw)
+                    answer = _parse_json(_read_all(resp, deadline))
             except _TooLarge:
                 raise self._too_large() from None
-            except (TimeoutError, OSError) as exc:
-                raise RemoteError(f"the {self.name} MCP server stopped answering: {exc}") from None
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                raise self._unreadable(exc) from None
             return resp.status, resp_headers, answer
 
     async def _send(self, session: _Session, token: Optional[str], message: dict[str, Any], timeout: float, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> Optional[dict[str, Any]]:
@@ -312,7 +334,7 @@ class RemoteServer:
         if "id" not in message:
             return None
         if status in (401, 403):
-            raise RemoteError(f"the {self.name} MCP server refused the credentials (HTTP {status})")
+            raise RemoteError(f"the {self.name} MCP server refused the credentials (HTTP {status})", refused=True)
         if status == 404 and session.session_id and message.get("method") != "initialize":
             raise _SessionExpired()
         if answer is None:
@@ -369,21 +391,25 @@ class RemoteServer:
         if not force and session.failed_at and now - session.failed_at < RETRY_AFTER_FAILURE:
             if session.tools is not None:
                 return session.tools
-            raise RemoteError(f"the {self.name} MCP server was unavailable a moment ago; trying again soon")
+            raise RemoteError(f"the {self.name} MCP server was unavailable a moment ago; trying again soon", refused=session.refused)
         try:
             tools: list[dict[str, Any]] = []
             cursor: Optional[str] = None
-            for _ in range(20):
-                result = await self.request("tools/list", {"cursor": cursor} if cursor else {}, token, timeout=self.list_timeout)
-                tools.extend(t for t in result.get("tools", []) if isinstance(t, dict) and isinstance(t.get("name"), str))
-                cursor = result.get("nextCursor")
-                if not cursor:
-                    break
-        except RemoteError:
+            async with asyncio.timeout(self.list_timeout):  # for all pages together
+                for _ in range(20):
+                    result = await self.request("tools/list", {"cursor": cursor} if cursor else {}, token, timeout=self.list_timeout)
+                    tools.extend(t for t in result.get("tools") or [] if isinstance(t, dict) and isinstance(t.get("name"), str))
+                    cursor = result.get("nextCursor")
+                    if not cursor:
+                        break
+        except (RemoteError, TimeoutError) as exc:
             session.failed_at = time.monotonic()
+            session.refused = isinstance(exc, RemoteError) and exc.refused
             if session.tools is not None:
                 return session.tools
-            raise
+            if isinstance(exc, RemoteError):
+                raise
+            raise RemoteError(f"the {self.name} MCP server took longer than {self.list_timeout:g} seconds to list its tools") from None
         session.tools = tools
         session.listed_at = time.monotonic()
         session.failed_at = 0.0
@@ -393,6 +419,22 @@ class RemoteServer:
         """Call a tool. ``on_progress`` gets the params of each progress notification the server
         sends before its reply, from the thread that reads it."""
         return await self.request("tools/call", {"name": name, "arguments": arguments}, token, on_progress=on_progress)
+
+
+def definition_problem(definition: dict[str, Any]) -> Optional[str]:
+    """Why a listed tool can't be offered, or ``None``. One that clients can't read would make
+    them refuse the whole list."""
+    for key, kind, wanted in (("inputSchema", dict, "an object"), ("outputSchema", dict, "an object"), ("annotations", dict, "an object"), ("icons", list, "a list"), ("description", str, "text"), ("title", str, "text")):
+        value = definition.get(key)
+        if value is None and not (key == "inputSchema" and key in definition):
+            continue
+        if not isinstance(value, kind):
+            return f"its {key} isn't {wanted}"
+    try:
+        json.dumps(definition, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        return "its definition holds text that isn't valid Unicode, or is nested too deep"
+    return None
 
 
 def fingerprint(definition: dict[str, Any]) -> str:
@@ -427,7 +469,7 @@ def _parse_json(raw: bytes) -> Optional[dict[str, Any]]:
         return None
     try:
         message = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # ValueError: not JSON, or a number too long
         return None
     return message if isinstance(message, dict) else None
 
@@ -436,7 +478,22 @@ def _is_reply(message: Optional[dict[str, Any]], request_id: Any) -> bool:
     return message is not None and message.get("id") == request_id and ("result" in message or "error" in message)
 
 
-def _read_event_stream(resp: Any, request_id: Any, on_progress: Optional[Callable[[dict[str, Any]], None]] = None) -> Optional[dict[str, Any]]:
+def _read_all(resp: Any, deadline: float) -> bytes:
+    """The whole reply. The socket's own timeout starts again with every byte that arrives, so a
+    server that only trickles is stopped at ``deadline``."""
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := resp.read1(65536):
+        total += len(chunk)
+        if total > MAX_REPLY_BYTES:
+            raise _TooLarge()
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError("timed out")
+    return b"".join(chunks)
+
+
+def _read_event_stream(resp: Any, request_id: Any, on_progress: Optional[Callable[[dict[str, Any]], None]] = None, *, deadline: float = float("inf")) -> Optional[dict[str, Any]]:
     """Read server-sent events until the reply to ``request_id`` arrives or the stream ends."""
     total = 0
     data_lines: list[str] = []
@@ -447,6 +504,8 @@ def _read_event_stream(resp: Any, request_id: Any, on_progress: Optional[Callabl
         total += len(raw_line)
         if total > MAX_REPLY_BYTES:
             raise _TooLarge()
+        if time.monotonic() > deadline:
+            raise TimeoutError("timed out")
         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
         if line == "":
             message = _event_message(data_lines)
@@ -470,7 +529,7 @@ def _event_message(data_lines: list[str]) -> Optional[dict[str, Any]]:
         return None
     try:
         message = json.loads("\n".join(data_lines))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
 

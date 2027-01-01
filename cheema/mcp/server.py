@@ -121,7 +121,7 @@ class MCPTool:
     def definition(self) -> dict[str, Any]:
         if self.upstream is not None:
             # a tool from another MCP server: its own definition, under our name and read-only verdict
-            remote_def = {k: v for k, v in self.upstream.items() if k in ("description", "inputSchema", "outputSchema", "title", "icons")}
+            remote_def = {k: v for k, v in self.upstream.items() if v is not None and k in ("description", "inputSchema", "outputSchema", "title", "icons")}
             remote_def["name"] = self.name
             remote_def.setdefault("inputSchema", {"type": "object"})
             annotations = dict(self.upstream.get("annotations") or {})
@@ -578,11 +578,12 @@ class MCPServer:
         if isinstance(overrides, dict):
             overrides[self.path] = longest + 5.0
 
-    async def _remote_tools_for(self, req: Optional[Request]) -> dict[str, MCPTool]:
-        """The tools from other MCP servers, as listed for this caller's token."""
+    async def _remote_tools_for(self, req: Optional[Request], unavailable: Optional[list[Any]] = None) -> dict[str, MCPTool]:
+        """The tools from other MCP servers, as listed for this caller's token. Servers that
+        couldn't be reached are added to ``unavailable``."""
         if not self._remotes:
             return {}
-        from .remote import RemoteError, tool_name
+        from .remote import RemoteError, definition_problem, tool_name
 
         local = self.tools_local
 
@@ -591,6 +592,8 @@ class MCPServer:
                 token = await remote.resolve_token(req)
                 return remote, await remote.list_tools(token)
             except RemoteError as exc:
+                if unavailable is not None and not exc.refused:
+                    unavailable.append(remote)
                 log_event("mcp.remote_unavailable", level=30, server=remote.name, error=str(exc))
             except Exception as exc:  # a token function that fails shouldn't break the app's own tools
                 log_event("mcp.remote_unavailable", level=30, server=remote.name, error=f"{type(exc).__name__}: {exc}")
@@ -602,6 +605,10 @@ class MCPServer:
                 upstream = definition["name"]
                 if not remote.wanted(upstream):
                     continue
+                problem = definition_problem(definition)
+                if problem is not None:
+                    self._log_remote_skip(remote, upstream, problem)
+                    continue
                 name = tool_name(remote, upstream)
                 if remote.check_pin(definition) is not None:
                     continue  # logged as mcp.remote_tool_changed
@@ -612,10 +619,7 @@ class MCPServer:
                 elif name in local or name in found:
                     reason = "another tool has that name; set prefix="
                 if reason:
-                    key = f"{remote.name}:{upstream}"
-                    if key not in self._remote_skips_logged:
-                        self._remote_skips_logged.add(key)
-                        log_event("mcp.remote_tool_skipped", level=30, server=remote.name, tool=upstream, reason=reason)
+                    self._log_remote_skip(remote, upstream, reason)
                     continue
                 found[name] = MCPTool(
                     name=name,
@@ -637,6 +641,12 @@ class MCPServer:
                 )
         return found
 
+    def _log_remote_skip(self, remote: Any, upstream: str, reason: str) -> None:
+        key = f"{remote.name}:{upstream}"
+        if key not in self._remote_skips_logged:
+            self._remote_skips_logged.add(key)
+            log_event("mcp.remote_tool_skipped", level=30, server=remote.name, tool=upstream if _encodes(upstream) else ascii(upstream), reason=reason)
+
     async def _call_remote(self, tool: MCPTool, arguments: dict[str, Any], req: Request, principal: Any, state: CallState) -> dict[str, Any]:
         from .remote import RemoteError
 
@@ -651,20 +661,29 @@ class MCPServer:
                 def forward(params: dict[str, Any]) -> None:  # runs in the thread reading the reply
                     loop.call_soon_threadsafe(_relay_progress, state, params)
 
-            result = await asyncio.wait_for(remote.call_tool(tool.remote_name, arguments, token, on_progress=forward), timeout=remote.timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(remote.timeout):
+                result = await remote.call_tool(tool.remote_name, arguments, token, on_progress=forward)
+        except TimeoutError:
             self._audit(req, principal, tool, arguments, status=504, outcome="failure")
             return _tool_error(f"The {remote.name} server took longer than {remote.timeout:g} seconds, so the call was stopped.")
         except RemoteError as exc:
             self._audit(req, principal, tool, arguments, status=502, outcome="failure")
             message = str(exc)
             return _tool_error(message[:1].upper() + message[1:] + ".")
+        except BaseException as exc:
+            cancelled = _ends_request(exc)
+            self._audit(req, principal, tool, arguments, status=499 if cancelled else 500, outcome="failure")
+            if cancelled:
+                raise
+            _log_failure(exc, f"The {tool.name} tool")
+            return _tool_error(f"The call to the {remote.name} server failed.")
         failed = bool(result.get("isError"))
         self._audit(req, principal, tool, arguments, status=200, outcome="failure" if failed else "success")
         if len(json.dumps(result)) > self.max_result:
-            texts = [c.get("text", "") for c in result.get("content", []) if isinstance(c, dict) and c.get("type") == "text"]
+            texts = [str(c.get("text", "")) for c in result.get("content") or [] if isinstance(c, dict) and c.get("type") == "text"]
             text = "\n".join(texts)[: self.max_result]
-            return {"content": [{"type": "text", "text": text + f"\n[Cut at {self.max_result} bytes: the full reply was larger.]"}], "isError": failed}
+            # as in _result(): a cut reply can't hold what an output schema promises
+            return {"content": [{"type": "text", "text": text + f"\n[Cut at {self.max_result} bytes: the full reply was larger.]"}], "isError": failed or tool.output_schema is not None}
         return {k: v for k, v in result.items() if k in ("content", "structuredContent", "isError", "_meta")}
 
     @property
@@ -1291,7 +1310,11 @@ class MCPServer:
             name = params.get("name")
             remote_tools = None
             if self._remotes and isinstance(name, str) and name not in self.tools:
-                remote_tools = await self._remote_tools_for(req)
+                unavailable: list[Any] = []
+                remote_tools = await self._remote_tools_for(req, unavailable)
+                missing = next((r for r in unavailable if name.startswith(r.prefix)), None)
+                if missing is not None and name not in remote_tools:
+                    return _tool_error(f"The {missing.name} MCP server can't be reached right now, so {name!r} can't be called. Try again shortly.")
             return await self.call_tool(params, req, principal=principal, remote_tools=remote_tools, state=state)
         if method in ("resources/list", "resources/templates/list") and self.resources:
             templates = method == "resources/templates/list"
