@@ -1793,6 +1793,8 @@ class Cheema:
             raise TypeError("pass a Migrations or its options, not both")
         migrations.bind(self)
         migrations.discover()
+        if self._migrations is not None and self._migrations is not migrations:
+            log_event("migrations.replaced", level=30, message="add_migrations() was called twice: only the last folder is used", directory=self._migrations.directory, replaced_by=migrations.directory)
         self._migrations = migrations
         self._migrate_at_startup = bool(run_at_startup)
         return migrations
@@ -2158,6 +2160,8 @@ class Cheema:
                 database.name = db_name
             except AttributeError:
                 pass
+        if self._databases.get(db_name, database) is not database:
+            log_event("db.replaced", level=30, message=f"two databases are named {db_name!r}: only the last one is used; give one a name=", database=db_name)
         database._cheema_readiness = bool(readiness)
         self._databases[db_name] = database
 
