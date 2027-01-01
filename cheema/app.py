@@ -97,7 +97,6 @@ from .models import (
     Model,
     compile_model_validator,
     compile_type_validator,
-    validate_value,
 )
 from .mounts import PATH_ROOT, SENT_ROOT, MountedLifespan, is_starlette_app, public_path
 from .openapi import build_openapi
@@ -350,13 +349,9 @@ def _body_validator(ann: Any) -> Callable[..., Any]:
             break
     if any(type(a).__name__ == "TypeAliasType" for a in get_args(ann)) and get_origin(ann) in (Union, types.UnionType):  # ``Alias | None``
         ann = Union[tuple(_named_type(a) for a in get_args(ann))]
-    if info is None:
-        return compile_model_validator(ann) if (isinstance(ann, type) and issubclass(ann, Model)) else compile_type_validator(ann)
-
-    def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
-        return validate_value("body", data, ann, info, loc=list(loc_prefix))
-
-    return validate
+    if isinstance(ann, type) and issubclass(ann, Model):
+        return compile_model_validator(ann)
+    return compile_type_validator(ann if info is None else Annotated[ann, info])
 
 
 def _default_value(candidate: ParamSpec) -> Any:
