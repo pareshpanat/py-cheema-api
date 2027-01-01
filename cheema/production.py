@@ -22,8 +22,9 @@ import logging
 import os
 import re
 import sys
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import MISSING, dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
+from types import UnionType
 from typing import (
     Annotated,
     Any,
@@ -227,6 +228,16 @@ def _is_auth_call(call: Any) -> bool:
     return any(getattr(call, a, None) for a in ("__cheema_security_requirement__", "__cheema_authz__", _AUTH_ATTR, _GATE_ATTR))
 
 
+def _gates(app: Any) -> Iterator[Any]:
+    """Every ``auth=`` the app was given for something other than a route of its own."""
+    found = [getattr(app, "_docs_auth", None), *getattr(app, "_mount_auth", {}).values()]
+    found += [getattr(item, "auth", None) for name in ("_mcp_servers", "_actuators") for item in getattr(app, name, [])]
+    for route in app._routes:
+        if getattr(route.handler, _GATE_ATTR, None) == "status":
+            found.append(inspect.getclosurevars(route.handler).nonlocals.get("auth"))
+    return (gate for gate in found if gate is not None)
+
+
 def _path_matches(pattern: str, path: str) -> bool:
     if pattern.endswith("*"):
         return path.startswith(pattern[:-1])
@@ -239,8 +250,6 @@ def _route_is_covered(app: Any, route: Any, policy: SecurityPolicy) -> bool:
         return True
     if route.internal:
         return True  # docs routes: checked on their own below
-    if route.security:
-        return True
     if any(_path_matches(p, route.path) for p in policy.public_paths):
         return True
     return any(_is_auth_call(c) for c in _route_calls(route))
@@ -280,41 +289,79 @@ def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
                 yield base if isinstance(base, type) and is_model_type(base) else spec.annotation
 
 
-def _ignored_markers(tp: Any, seen: set[type], owner: str = "") -> Iterator[str]:
+def _loses(marker: Any, info: Any, has_default: bool) -> bool:
+    """Whether a marker in ``Annotated`` says something about a model field that ``info``, its ``field()``, doesn't."""
+    if marker.source == "file":  # says where a form model takes the file from
+        return False
+    applied = {
+        "ge": ("ge",), "gt": ("gt",), "le": ("le",), "lt": ("lt",), "alias": ("alias",), "pattern": ("regex",),
+        "min_length": ("min_len", "min_items"), "max_length": ("max_len", "max_items"),
+    }
+    for name, names in applied.items():
+        if getattr(marker, name) is not None and all(getattr(info, n, None) is None for n in names):
+            return True
+    return not marker.required and not has_default
+
+
+def _ignored_markers(tp: Any, seen: dict[Any, Any], owner: str = "", info: Any = None, has_default: bool = False) -> Iterator[str]:
     """``Model.field`` for each model field written with ``Body()``, ``Query()`` or the like.
 
     A model field reads ``field()``, so the marker's limits, alias and "required" are not applied.
+    ``info`` is the ``field()`` that the model does apply to a value of type ``tp``.
     """
     from .annotations import class_annotations, inherited_annotations
     from .deps import Param
-    from .models import Model, _is_typed_dict_class, _model_fields
+    from .models import (
+        FieldInfo,
+        Model,
+        _is_class_var,
+        _is_typed_dict_class,
+        _model_fields,
+    )
 
-    if get_origin(tp) is Annotated:
-        if owner and any(isinstance(m, Param) for m in tp.__metadata__):
+    # Types are told apart by identity: hashing deeply nested ones takes as long as walking them.
+    key = tp if isinstance(tp, type) else (id(tp), owner, info is None)
+    if key in seen:
+        return
+    seen[key] = tp
+    origin = get_origin(tp)
+    for alias in (tp, origin):
+        if type(alias).__name__ == "TypeAliasType":  # ``type Age = Annotated[int, Body(ge=18)]``
+            yield from _ignored_markers(alias.__value__, seen, owner, info, has_default)
+    if origin is Annotated:
+        if owner and any(isinstance(m, Param) and _loses(m, info, has_default) for m in tp.__metadata__):
             yield owner
-        yield from _ignored_markers(tp.__origin__, seen, owner)
+        yield from _ignored_markers(tp.__origin__, seen, owner, info, has_default)
         return
-    for arg in get_args(tp):
-        yield from _ignored_markers(arg, seen, owner)
-    if not isinstance(tp, type) or tp in seen:
+    args = get_args(tp)
+    optional = origin in (Union, UnionType) and len([a for a in args if a is not type(None)]) == 1
+    for arg in args:
+        yield from _ignored_markers(arg, seen, owner, info if optional else None, has_default and optional)
+    if not isinstance(tp, type):
         return
-    seen.add(tp)
     defaults: dict[str, Any] = {}
     if issubclass(tp, Model):
-        hints = _model_fields(tp)
-        defaults = {name: getattr(tp, name, None) for name in hints}
+        hints = {name: hint for name, hint in _model_fields(tp).items() if not _is_class_var(hint)}
+        defaults = {name: getattr(tp, name) for name in hints if hasattr(tp, name)}
     elif _is_typed_dict_class(tp):
         hints = class_annotations(tp)
     elif is_dataclass(tp):
-        hints = inherited_annotations(tp)
-        defaults = {f.name: f.default for f in dataclass_fields(tp)}
+        every = inherited_annotations(tp)
+        fields = [f for f in dataclass_fields(tp) if f.init and f.name in every]
+        hints = {f.name: every[f.name] for f in fields}
+        defaults = {f.name: f.default for f in fields if f.default is not MISSING or f.default_factory is not MISSING}
     else:
         return
     for name, hint in hints.items():
-        here = f"{tp.__name__}.{name}"
-        if isinstance(defaults.get(name), Param):
+        here, default = f"{tp.__name__}.{name}", defaults.get(name)
+        # As a default, a marker leaves the field without "required" too, and itself as the value.
+        if isinstance(default, Param) and default.source != "file":
             yield here
-        yield from _ignored_markers(hint, seen, here)
+        applied = None
+        if issubclass(tp, Model):
+            written = hint.__metadata__ if get_origin(hint) is Annotated else ()
+            applied = next((m for m in written if isinstance(m, FieldInfo)), default if isinstance(default, FieldInfo) else None)
+        yield from _ignored_markers(hint, seen, here, applied, name in defaults and not isinstance(default, FieldInfo))
 
 
 def _route_ignored_markers(app: Any, route: Any) -> list[str]:
@@ -327,7 +374,7 @@ def _route_ignored_markers(app: Any, route: Any) -> list[str]:
             if spec.kind == "param" and spec.param is not None and spec.param.source in ("query", "header", "cookie", "form"):
                 if is_model_type(strip_type(spec.annotation)):
                     types_.append(strip_type(spec.annotation))
-        seen: set[type] = set()
+        seen: dict[Any, Any] = {}
         return list(dict.fromkeys(found for tp in types_ for found in _ignored_markers(tp, seen)))
     except Exception:  # a type the walk can't follow: this is only a notice
         return []
@@ -354,6 +401,7 @@ def _any_origin_regex(pattern: Any) -> bool:
 # -- the check ----------------------------------------------------------------------------------
 def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list[SecurityFinding]:
     """Every unsafe setting production mode would report for ``app``, errors first."""
+    from .gates import gate_call
     from .middleware import (
         CORSMiddleware,
         RateLimitMiddleware,
@@ -385,7 +433,8 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
                 "error",
                 f"{len(open_routes)} route(s) have no auth check and aren't marked public",
                 "add an auth dependency (jwt_auth, api_key_auth, require_roles, or your own marked with @auth_check), "
-                "or mark routes that are meant to be open with @public or SecurityPolicy(public_paths=[...])",
+                "or mark routes that are meant to be open with @public or SecurityPolicy(public_paths=[...]); "
+                "security=[...] on a route only documents it",
                 open_routes,
             )
 
@@ -395,12 +444,12 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
         problem = getattr(m, _SECRET_ATTR, None)
         if problem:
             weak.append(problem)
+        if isinstance(m, SessionMiddleware):
+            weak.extend(f"SessionMiddleware secret_key_fallbacks {p}" for k in getattr(m, "_keys", [])[1:] if (p := secret_problem(k)))
     seen_calls: set[int] = set()
-    gates = [getattr(app, "_docs_auth", None), *[getattr(s, "auth", None) for s in getattr(app, "_mcp_servers", [])], *getattr(app, "_mount_auth", {}).values()]
     calls: list[Any] = [c for r in app._routes for c in _route_calls(r)]
-    for gate in gates:
-        if gate is not None:
-            calls.extend(_walk_calls(gate, set()))
+    for gate in _gates(app):
+        calls.extend(_walk_calls(gate_call(gate), set()))
     for call in calls:
         if id(call) in seen_calls:
             continue
@@ -500,7 +549,8 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
             "no_rate_limit",
             "warning",
             "there is no rate limit, so one client can send unlimited requests",
-            "add RateLimitMiddleware(max_requests=..., key_func=rate_limit_key) behind ProxyHeadersMiddleware",
+            "add RateLimitMiddleware(max_requests=...) behind ProxyHeadersMiddleware, which counts per address; for a limit "
+            "per signed-in caller as well, add a second one with key_func=rate_limit_key",
         )
     logger = logging.getLogger("cheema")
     if logger.getEffectiveLevel() <= logging.DEBUG:
@@ -509,7 +559,9 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
         if getattr(actuator, "show_details", None) == "always":
             add("actuator_details_public", "warning", "actuator health details are shown to everyone", "use add_actuator(show_details='when_authorized')")
             break
-    open_mounts = [p for p, _child in getattr(app, "_subapps", []) if ("path", p) not in getattr(app, "_mount_auth", {})]
+    gated = getattr(app, "_mount_auth", {})
+    open_mounts = [mount[0] for mount in getattr(app, "_subapps", []) if ("path", mount[0]) not in gated]
+    open_mounts += [f"host {mount[0]}" for mount in getattr(app, "_host_mounts", []) if ("host", mount[0]) not in gated]
     if open_mounts and policy.deny_by_default and not auth_middleware and not gated_by_parent:
         add(
             "mount_without_auth",
@@ -627,7 +679,9 @@ def rate_limit_key(scope: dict) -> str:
     """A ``RateLimitMiddleware`` key: the caller's token when there is one, else their address.
 
     Each signed-in caller gets their own bucket (a hash of the ``Authorization`` header, so the
-    token isn't kept in memory), and anonymous callers are counted per IP address.
+    token isn't kept in memory), and anonymous callers are counted per IP address. The token isn't
+    checked here, so a caller who makes up a new one each time gets a new bucket each time: keep a
+    ``RateLimitMiddleware`` with the default key, which counts per address, as well.
     """
     import hashlib
 

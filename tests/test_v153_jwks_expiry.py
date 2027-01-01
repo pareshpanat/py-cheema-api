@@ -12,7 +12,7 @@ try:
 except ImportError:
     pytest.skip("needs cryptography", allow_module_level=True)
 
-from cheema import (
+from cheema import (  # noqa: E402
     Cheema,
     Depends,
     HTTPError,
