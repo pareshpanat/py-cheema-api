@@ -259,11 +259,12 @@ class JSONFormatter(logging.Formatter):
         if not record.exc_info or record.exc_info == (None, None, None):
             return None
         exc_type, exc, tb = record.exc_info
-        return {
-            "kind": getattr(exc_type, "__name__", str(exc_type)),
-            "message": str(exc),
-            "stack": "".join(traceback.format_exception(exc_type, exc, tb)).rstrip(),
-        }
+        message = str(exc)
+        stack = "".join(traceback.format_exception(exc_type, exc, tb)).rstrip()
+        if getattr(record, _REDACTED_FLAG, False):
+            # A RedactingFilter cleaned record.exc_text; this is made from the exception itself.
+            message, stack = _redact_text(message), _redact_text(stack)
+        return {"kind": getattr(exc_type, "__name__", str(exc_type)), "message": message, "stack": stack}
 
     def format(self, record: logging.LogRecord) -> str:
         message = record.getMessage()
@@ -599,36 +600,98 @@ def log_event(name: str, *, level: int = logging.INFO, message: Optional[str] = 
 # --- Redaction ----------------------------------------------------------------------------
 
 
+_REDACTED_FLAG = "_cheema_redacted"
+_HIDDEN = "[redacted]"
+
+
+def _redact_text(text: str) -> str:
+    from .llm import redact_secrets
+
+    try:
+        return redact_secrets(text)
+    except Exception:  # a log call must not fail, and the text can't be shown unchecked
+        return _HIDDEN
+
+
+def _plain_field(value: Any) -> Any:
+    """``value`` in the types ``redact_value()`` looks into. An object is replaced by its text when
+    that text holds a secret: a formatter would write it."""
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        return {k: _plain_field(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_plain_field(v) for v in value]
+        return tuple(items) if type(value) is tuple else items
+    if isinstance(value, (set, frozenset)):
+        items = [_redact_text(v) if isinstance(v, str) else _plain_field(v) for v in value]
+        return value if set(items) == value else items
+    text = str(value)
+    cleaned = _redact_text(text)
+    return value if cleaned == text else cleaned
+
+
+def _redact_field(key: str, value: Any) -> Any:
+    from .llm import redact_value
+
+    try:
+        if value is None or isinstance(value, (int, float)):
+            return value
+        return redact_value({key: _plain_field(value)})[key]
+    except Exception:  # an object that can't be walked or turned into text
+        return _HIDDEN
+
+
 class RedactingFilter(logging.Filter):
     """A logging filter that hides tokens, keys, passwords and card numbers in each record.
 
-    It rewrites the message, any exception text and string fields added with ``extra=`` or
+    It rewrites the message, any exception text and the fields added with ``extra=`` or
     ``log_event()``, using ``cheema.llm.redact_secrets``. Put it on a handler so it sees records
     from every logger: ``handler.addFilter(RedactingFilter())``, or call
     ``install_log_redaction()``. ``Cheema(redact_secrets=True)`` does that for you.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        from .llm import redact_secrets, redact_value
-
         try:
             message = record.getMessage()
         except Exception:  # a broken format string: leave it for the handler to report
             return True
-        cleaned = redact_secrets(message)
+        cleaned = _redact_text(message)
         if cleaned != message:
-            record.msg = cleaned
-            record.args = None
+            self._rewrite(record, cleaned)
         if record.exc_info and not record.exc_text:
-            record.exc_text = logging.Formatter().formatException(record.exc_info)
+            try:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                pass
         if record.exc_text:
-            record.exc_text = redact_secrets(record.exc_text)
+            record.exc_text = _redact_text(record.exc_text)
         if record.stack_info:
-            record.stack_info = redact_secrets(record.stack_info)
+            record.stack_info = _redact_text(record.stack_info)
         for key, value in list(record.__dict__.items()):
-            if key not in _RESERVED and isinstance(value, (str, dict, list, tuple)):
-                setattr(record, key, redact_value(value))
+            if key not in _RESERVED:
+                setattr(record, key, _redact_field(key, value))
+        setattr(record, _REDACTED_FLAG, True)  # JSONFormatter reads it
         return True
+
+    @staticmethod
+    def _rewrite(record: logging.LogRecord, cleaned: str) -> None:
+        # Some formatters read args themselves (uvicorn's access log unpacks them), so clean the
+        # arguments where that is enough and fold them into the message only where it isn't.
+        if isinstance(record.args, tuple):
+            args = tuple(_redact_text(a) if isinstance(a, str) else a for a in record.args)
+            if record.name == "uvicorn.access":
+                record.args = args
+                return
+            try:
+                text = str(record.msg) % args
+            except Exception:
+                text = ""
+            if text == cleaned:
+                record.args = args
+                return
+        record.msg = cleaned
+        record.args = None
 
 
 def install_log_redaction(*logger_names: str) -> int:
