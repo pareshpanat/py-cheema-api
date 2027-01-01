@@ -42,7 +42,23 @@ class RequestIDMiddleware:
     ):
         self.header_name = header_name.lower()
         self.response_header_name = response_header_name.lower() if response_header_name else None
+        self._own_generator = generator is not None
         self.generator = generator or (lambda: uuid.uuid4().hex)
+
+    def _pick(self, scope: dict) -> str:
+        sent = _header_map(scope.get("headers")).get(self.header_name)
+        current = scope.get("cheema.request_id")
+        chosen = scope.pop("cheema.request_id_chosen", None)
+        if current and chosen is None:
+            return current  # an outer middleware's
+        if current:
+            # LoggingMiddleware comes first and only knows its own header: this one's settings win
+            # over an ID it made up, and the access line follows.
+            if not sent and (chosen[1] or not self._own_generator):
+                return current
+            chosen[0] = sent or self.generator()
+            return chosen[0]
+        return sent or self.generator()
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -51,10 +67,7 @@ class RequestIDMiddleware:
                 await app(scope, receive, send)
                 return
 
-            headers = _header_map(scope.get("headers"))
-            # Reuse an ID that an outer middleware (such as LoggingMiddleware) already chose.
-            request_id = scope.get("cheema.request_id") or headers.get(self.header_name) or self.generator()
-            scope["cheema.request_id"] = request_id
+            request_id = scope["cheema.request_id"] = self._pick(scope)
             token = _request_id_ctx.set(request_id)
             try:
                 if scope_type == "http" and self.response_header_name:
@@ -415,7 +428,11 @@ class PrometheusMiddleware:
             self._save_snapshot_locked()
 
     def _render(self) -> bytes:
+        # Totals over all workers belong to none of them: under each worker's own label, a sum
+        # over the scraped series would count every request once per worker.
+        process_label = self.include_process_label
         if self.aggregate_workers and self.multiprocess_dir:
+            process_label = False
             snap = self._aggregate_snapshots()
             totals = dict(snap["totals"])
             duration_count = dict(snap["duration_count"])
@@ -432,7 +449,7 @@ class PrometheusMiddleware:
         lines.append("# TYPE cheema_requests_total counter")
         for (method, route, status), value in sorted(totals.items()):
             labels = {"method": method, "route": route, "status": status}
-            if self.include_process_label:
+            if process_label:
                 labels["process"] = self._process_label
             lines.append(_prom_line("cheema_requests_total", labels, value))
 
@@ -444,7 +461,7 @@ class PrometheusMiddleware:
                 bkey = (method, route, bucket)
                 cumulative = max(cumulative, duration_buckets.get(bkey, 0))
                 labels = {"method": method, "route": route, "le": str(bucket)}
-                if self.include_process_label:
+                if process_label:
                     labels["process"] = self._process_label
                 lines.append(
                     _prom_line(
@@ -455,7 +472,7 @@ class PrometheusMiddleware:
                 )
             labels_inf = {"method": method, "route": route, "le": "+Inf"}
             labels_count = {"method": method, "route": route}
-            if self.include_process_label:
+            if process_label:
                 labels_inf["process"] = self._process_label
                 labels_count["process"] = self._process_label
             lines.append(_prom_line("cheema_request_duration_seconds_bucket", labels_inf, count))
@@ -507,6 +524,11 @@ class TracingHook(Protocol):
         ...
 
 
+def _matched_route(scope: dict) -> Optional[str]:
+    route = scope.get("cheema.route")
+    return route if route != "__unmatched__" else None
+
+
 class TracingMiddleware:
     def __init__(self, hook: TracingHook):
         self.hook = hook
@@ -522,7 +544,7 @@ class TracingMiddleware:
             path = scope.get("path", "")
             attrs = {
                 "http.method": method if scope_type == "http" else None,
-                "http.route": scope.get("cheema.route"),
+                "http.route": _matched_route(scope),
                 "http.target": path,
                 "net.transport": "ip_tcp",
                 "cheema.scope_type": scope_type,
@@ -551,11 +573,19 @@ class TracingMiddleware:
                 error = exc
                 raise
             finally:
+                # Known only now that the request has been routed.
+                attrs["http.route"] = _matched_route(scope)
                 out = self.hook.on_request_end(ctx, status_code=status_code, error=error)
                 if hasattr(out, "__await__"):
                     await out
 
         return wrapped
+
+
+class _OpenSpan(tuple):
+    """``(context manager, span)`` of a request, with its scope."""
+
+    scope: dict
 
 
 class OpenTelemetryTracingHook:
@@ -608,11 +638,16 @@ class OpenTelemetryTracingHook:
         for key, value in attributes.items():
             if value is not None:
                 span.set_attribute(key, value)
-        return cm, span
+        started = _OpenSpan((cm, span))
+        started.scope = scope
+        return started
 
     def on_request_end(self, ctx: Any, *, status_code: int, error: Optional[BaseException]):
         cm, span = ctx
         span.set_attribute("http.status_code", int(status_code))
+        route = _matched_route(getattr(ctx, "scope", None) or {})
+        if route is not None:
+            span.set_attribute("http.route", route)
         if error is not None:
             span.record_exception(error)
         cm.__exit__(None, None, None)

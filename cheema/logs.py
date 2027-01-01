@@ -12,7 +12,9 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import socket
 import sys
@@ -22,7 +24,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional, TextIO
-from urllib.parse import unquote_plus
+from urllib.parse import unquote, unquote_plus
 
 from .observability import _header_map, _request_id_ctx, get_request_id
 from .utils import watch_disconnect
@@ -179,6 +181,8 @@ def _iso(ts: float) -> str:
 
 
 def _jsonable(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None  # JSON has no NaN or Infinity, and strict readers refuse the whole line
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     if isinstance(value, Mapping):
@@ -208,7 +212,7 @@ class JSONFormatter(logging.Formatter):
     variables (``DD_SERVICE``/``OTEL_SERVICE_NAME``, ``DD_VERSION``, ``DD_ENV``).
     ``project`` (Google Cloud) falls back to ``GOOGLE_CLOUD_PROJECT``, and turns the
     trace field into ``projects/<project>/traces/<trace_id>`` so Cloud Trace links it.
-    ``static_fields`` are added to every line.
+    ``static_fields`` are added to every line (with the leading ``_`` that GELF asks for in ``gelf``).
     """
 
     def __init__(
@@ -270,9 +274,21 @@ class JSONFormatter(logging.Formatter):
         message = record.getMessage()
         payload = self._build(record, message)
         if self.static_fields:
-            for key, value in self.static_fields.items():
-                payload.setdefault(key, _jsonable(value))
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+            static = {k: _jsonable(v) for k, v in self.static_fields.items()}
+            if self.preset == "gelf":
+                named: dict[str, Any] = {}
+                for key, value in static.items():
+                    self._gelf_add(named, key, value)
+                static = named
+            for key, value in static.items():
+                payload.setdefault(key, value)
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+        if not line.isascii():
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:  # half a surrogate pair: a stream would refuse the line
+                line = json.dumps(payload, separators=(",", ":"), default=str)
+        return line
 
     # Presets
 
@@ -326,8 +342,9 @@ class JSONFormatter(logging.Formatter):
         if dd:
             out["dd"] = dd
         extras = self._extras(record)
-        http = extras.pop("http", None)
+        http = extras.get("http")
         if isinstance(http, dict):
+            del extras["http"]
             out["http"] = {
                 "method": http.get("method"),
                 "status_code": http.get("status_code"),
@@ -436,8 +453,9 @@ class JSONFormatter(logging.Formatter):
             out["logging.googleapis.com/spanId"] = span_id
             out["logging.googleapis.com/trace_sampled"] = bool(sampled)
         extras = self._extras(record)
-        http = extras.pop("http", None)
+        http = extras.get("http")
         if isinstance(http, dict):
+            del extras["http"]
             req: dict[str, Any] = {
                 "requestMethod": http.get("method"),
                 "requestUrl": http.get("url"),
@@ -488,8 +506,9 @@ class JSONFormatter(logging.Formatter):
         if request_id:
             attributes["request.id"] = request_id
         extras = self._extras(record)
-        http = extras.pop("http", None)
+        http = extras.get("http")
         if isinstance(http, dict):
+            del extras["http"]
             mapping = {
                 "method": "http.request.method",
                 "path": "url.path",
@@ -568,9 +587,10 @@ def configure_logging(
         handler.addFilter(LogContextFilter())
     setattr(handler, _INSTALLED_FLAG, True)
     target = logging.getLogger() if root else logger
-    for existing in list(target.handlers):
-        if getattr(existing, _INSTALLED_FLAG, False):
-            target.removeHandler(existing)
+    for owner in (logging.getLogger(), logger):  # root= may differ from the last call
+        for existing in list(owner.handlers):
+            if getattr(existing, _INSTALLED_FLAG, False):
+                owner.removeHandler(existing)
     target.addHandler(handler)
     lvl = logging.getLevelName(level.upper()) if isinstance(level, str) else int(level)
     if not isinstance(lvl, int):
@@ -581,14 +601,22 @@ def configure_logging(
     return handler
 
 
-def log_event(name: str, *, level: int = logging.INFO, message: Optional[str] = None, **fields: Any) -> None:
+_NO_NAME: Any = object()
+
+
+def log_event(name: str = _NO_NAME, /, *, level: int = logging.INFO, message: Optional[str] = None, **fields: Any) -> None:
     """Write a named application event, such as ``order.created``, on the ``cheema.events`` logger.
 
     Every event line has the same shape: ``event`` holds the name and the keyword
     arguments become fields. Cheema writes its own events the same way: ``app.startup``,
     ``app.shutdown``, ``app.startup_failed``, ``job.failed``, ``rate_limit.exceeded`` and
-    ``csrf.rejected``.
+    ``csrf.rejected``. A field whose name a log record already uses gets a ``_`` after it, so
+    ``log_event("user.created", name="bob")`` writes ``name_``.
     """
+    if name is _NO_NAME:  # log_event(name="order.created")
+        if "name" not in fields:
+            raise TypeError("log_event() missing 1 required positional argument: 'name'")
+        name = fields.pop("name")
     if not events_logger.isEnabledFor(level):
         return
     extra = {"event": name}
@@ -735,6 +763,22 @@ def _redact_query(query: str, names: frozenset) -> str:
     return "&".join(parts) if changed else query
 
 
+# A decoded path can hold line breaks, which would start a made-up line in a plain text log.
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _full_path(scope: Mapping[str, Any]) -> str:
+    """The path the client asked for, with ``root_path`` in front once, whether or not ``path`` holds it."""
+    root, path = scope.get("root_path") or "", scope.get("path", "")
+    if scope.get("cheema.path_root") == root:  # the app took it off, or cut a mount's prefix off
+        return root + path
+    if root and (path == root or path.startswith(root.rstrip("/") + "/")):
+        raw = scope.get("raw_path")
+        if not raw or unquote(raw.decode("latin-1")) != root + path:
+            return path
+    return root + path
+
+
 class LoggingMiddleware:
     """ASGI middleware that sets the request ID and trace context and writes an access log.
 
@@ -766,8 +810,15 @@ class LoggingMiddleware:
                 await app(scope, receive, send)
                 return
             headers = _header_map(scope.get("headers"))
-            request_id = scope.get("cheema.request_id") or headers.get(self.request_id_header) or self.id_generator()
-            scope["cheema.request_id"] = request_id
+            request_id = scope.get("cheema.request_id")
+            chosen: Optional[list[Any]] = None
+            if not request_id:
+                sent = headers.get(self.request_id_header)
+                request_id = sent or self.id_generator()
+                scope["cheema.request_id"] = request_id
+                # A RequestIDMiddleware further in has its own header and generator, so it may put
+                # another ID here. Shared with the copies of the scope that mounted apps get.
+                chosen = scope["cheema.request_id_chosen"] = [request_id, bool(sent)]
             parsed = parse_traceparent(headers.get("traceparent"))
             if parsed is not None:
                 ctx = TraceContext(trace_id=parsed[0], span_id=secrets.token_hex(8), parent_span_id=parsed[1], sampled=parsed[2])
@@ -804,6 +855,8 @@ class LoggingMiddleware:
                 error = exc
                 raise
             finally:
+                if chosen is not None:
+                    _request_id_ctx.set(chosen[0])
                 if log_access and access_logger.isEnabledFor(logging.ERROR if status_code >= 500 else logging.INFO):
                     self._write(scope, headers, status_code, size, (time.perf_counter() - started) * 1000.0, error)
                 _trace_ctx.reset(trace_token)
@@ -813,7 +866,7 @@ class LoggingMiddleware:
 
     def _write(self, scope, headers, status_code, size, duration_ms, error):
         method = scope.get("method", "")
-        path = (scope.get("root_path", "") or "") + scope.get("path", "")
+        path = _full_path(scope)
         query = _redact_query((scope.get("query_string") or b"").decode("latin1"), self.redact_query)
         client = scope.get("client")
         client_ip = client[0] if isinstance(client, (tuple, list)) and client else None
@@ -834,6 +887,8 @@ class LoggingMiddleware:
         }
         level = logging.ERROR if status_code >= 500 else logging.INFO
         message = f'{method} {path}{"?" + query if query else ""} {status_code} {duration_ms:.1f}ms'
+        if not message.isprintable():
+            message = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}" if ord(m.group()) < 256 else f"\\u{ord(m.group()):04x}", message)
         extra: dict[str, Any] = {"http": http}
         if error is not None:
             extra["error_kind"] = type(error).__name__

@@ -84,6 +84,7 @@ from .events.bus import Event, EventBus
 from .extensions import setup_extension
 from .gates import ask_gate, check_gate
 from .logs import (
+    _NO_NAME,
     LoggingMiddleware,
     configure_logging,
     error_logger,
@@ -1479,13 +1480,16 @@ class Cheema:
         self._rebuild_execution_chains()
         return mw
 
-    def log_event(self, name: str, *, level: int = 20, message: Optional[str] = None, **fields: Any) -> None:
+    def log_event(self, name: str = _NO_NAME, /, *, level: int = 20, message: Optional[str] = None, **fields: Any) -> None:
         """Write a named application event (``order.created``) on the ``cheema.events`` logger.
 
         See :func:`cheema.logs.log_event`. The line carries the request and trace IDs when
         written during a request.
         """
-        log_event(name, level=level, message=message, **fields)
+        if name is _NO_NAME:  # given as name=, which is then among the fields
+            log_event(level=level, message=message, **fields)
+        else:
+            log_event(name, level=level, message=message, **fields)
 
     def json_encoder(self, tp: type, fn: Callable[[Any], Any]):
         self._json_encoders[tp] = fn
