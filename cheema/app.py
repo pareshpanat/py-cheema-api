@@ -3449,6 +3449,8 @@ class Cheema:
                     deferred = scope.pop("cheema.deferred_cleanups", None)
                     if deferred:
                         await run_cleanups(deferred, failed)
+                    # It holds on to the request, and so would keep its uploaded files on disk until the next garbage collection.
+                    scope.pop("cheema.receive", None)
         finally:
             # Also for a request cancelled while it waits for a slot: shutdown must not wait for it.
             self._inflight_http -= 1

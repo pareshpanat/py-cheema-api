@@ -15,6 +15,8 @@ from urllib.parse import parse_qs
 from .errors import HTTPError
 
 MAX_QUERY_FIELDS = 2048
+# Multipart text that belongs to no field or file: what comes before the first part, and one part's headers.
+MAX_MULTIPART_HEADERS = 64 * 1024
 
 
 class State:
@@ -23,7 +25,8 @@ class State:
 
     def __getattr__(self, name: str):
         try:
-            return self._store[name]
+            # Not self._store: a copy being built has none yet, and would ask here for it forever.
+            return self.__dict__["_store"][name]
         except KeyError as exc:
             raise AttributeError(name) from exc
 
@@ -147,7 +150,7 @@ def _split_params(value: str) -> list[str]:
 
 
 def _parse_content_type(value: str):
-    parts = [p.strip() for p in value.split(";") if p.strip()]
+    parts = [p.strip() for p in _split_params(value) if p.strip()]
     if not parts:
         return "", {}
     media_type = parts[0].lower()
@@ -160,7 +163,7 @@ def _parse_content_type(value: str):
     return media_type, params
 
 def _parse_disposition(value: str):
-    parts = [p.strip() for p in value.split(";") if p.strip()]
+    parts = [p.strip() for p in _split_params(value) if p.strip()]
     disp = parts[0].lower() if parts else ""
     params: dict[str, str] = {}
     for p in parts[1:]:
@@ -169,6 +172,22 @@ def _parse_disposition(value: str):
         k, v = p.split("=", 1)
         params[k.strip().lower()] = v.strip().strip('"')
     return disp, params
+
+def _scope_state(scope: dict) -> State:
+    state = scope.get("state")
+    if state is None:
+        state = State()
+        scope["state"] = state
+        return state
+    if isinstance(state, State):
+        return state
+    wrapped = State()
+    if isinstance(state, dict):
+        for k, v in state.items():
+            setattr(wrapped, str(k), v)
+    scope["state"] = wrapped
+    return wrapped
+
 
 @dataclass(slots=True)
 class UploadFile:
@@ -185,6 +204,7 @@ class UploadFile:
         self.file.close()
 
     def seek(self, offset: int):
+        """Move ``file`` to ``offset``, for code that reads ``file`` itself. ``read()`` always returns the whole file."""
         self.file.seek(offset)
 
     @property
@@ -259,16 +279,8 @@ class WebSocket:
     def cookies(self)->Dict[str,str]:
         if self._cookies is not None:
             return self._cookies
-        raw = self.headers.get("cookie", "")
-        out: Dict[str, str] = {}
-        for token in raw.split(";"):
-            token = token.strip()
-            if not token or "=" not in token:
-                continue
-            k, v = token.split("=", 1)
-            out[k.strip()] = v.strip()
-        self._cookies = out
-        return out
+        self._cookies = _parse_cookies(self.headers_multi.get("cookie", []))
+        return self._cookies
 
     @property
     def requested_subprotocols(self) -> list[str]:
@@ -544,6 +556,7 @@ class Request:
     _cookies: Optional[Dict[str, str]] = None
     _form_multi: Optional[Dict[str, list[Any]]] = None
     multipart_limits: Optional[dict[str, int]] = None
+    _form_streamed: bool = False
 
     @property
     def method(self)->str: return self.scope["method"]
@@ -555,19 +568,7 @@ class Request:
 
     @property
     def state(self) -> State:
-        state = self.scope.get("state")
-        if state is None:
-            state = State()
-            self.scope["state"] = state
-            return state
-        if isinstance(state, State):
-            return state
-        wrapped = State()
-        if isinstance(state, dict):
-            for k, v in state.items():
-                setattr(wrapped, str(k), v)
-        self.scope["state"] = wrapped
-        return wrapped
+        return _scope_state(self.scope)
 
     @property
     def base_url(self) -> str:
@@ -639,16 +640,8 @@ class Request:
     def cookies(self)->Dict[str,str]:
         if self._cookies is not None:
             return self._cookies
-        raw = self.headers.get("cookie", "")
-        out: Dict[str, str] = {}
-        for token in raw.split(";"):
-            token = token.strip()
-            if not token or "=" not in token:
-                continue
-            k, v = token.split("=", 1)
-            out[k.strip()] = v.strip()
-        self._cookies = out
-        return out
+        self._cookies = _parse_cookies(self.headers_multi.get("cookie", []))
+        return self._cookies
 
     @property
     def session(self) -> Dict[str, Any]:
@@ -699,6 +692,7 @@ class Request:
         if self._body is not None:
             yield self._body
             return
+        receive = self._receiver(receive)
         chunks = []
         more = True
         while more:
@@ -715,7 +709,7 @@ class Request:
             more=bool(event.get("more_body", False))
         self._body=b"".join(chunks)
 
-    async def body(self, receive)->bytes:
+    async def body(self, receive=None)->bytes:
         if self._body is not None:
             return self._body
         chunks = []
@@ -725,7 +719,7 @@ class Request:
             self._body = b"".join(chunks)
         return self._body
 
-    async def json(self, receive):
+    async def json(self, receive=None):
         b=await self.body(receive)
         if not b:
             return None
@@ -744,7 +738,7 @@ class Request:
             return default
         return int(self.multipart_limits.get(key, default))
 
-    async def form_multi(self, receive)->Dict[str,list[Any]]:
+    async def form_multi(self, receive=None)->Dict[str,list[Any]]:
         if self._form_multi is not None:
             return self._form_multi
         content_type = self.headers.get("content-type", "")
@@ -782,18 +776,20 @@ class Request:
                 return {"type": "http.disconnect"}
             await self._parse_multipart_stream(chunks, out, boundary=boundary, max_fields=max_fields, max_file_size=max_file_size, max_part_size=max_part_size, spool_threshold=spool_threshold)
         else:
+            receive = self._receiver(receive)
+            self._form_streamed = True
             await self._parse_multipart_stream(self._iter_http_chunks(receive), out, boundary=boundary, max_fields=max_fields, max_file_size=max_file_size, max_part_size=max_part_size, spool_threshold=spool_threshold)
         self._form_multi = out
         return out
 
-    async def form(self, receive)->Dict[str, Any]:
+    async def form(self, receive=None)->Dict[str, Any]:
         multi = await self.form_multi(receive)
         out: Dict[str, Any] = {}
         for k, vals in multi.items():
             out[k] = vals if len(vals) > 1 else vals[0]
         return out
 
-    async def parse_payload(self, receive, *, media_type: Optional[str] = None):
+    async def parse_payload(self, receive=None, *, media_type: Optional[str] = None):
         content_type = media_type or self.headers.get("content-type", "")
         ctype, _ = _parse_content_type(content_type)
         if not ctype:
@@ -850,9 +846,14 @@ class Request:
             except StopIteration:
                 return None
 
+        def _too_long():
+            return HTTPError(413, "Multipart headers too large", {"max_header_size": MAX_MULTIPART_HEADERS})
+
         while True:
-            if delim in buffer:
-                start = buffer.index(delim)
+            start = buffer.find(delim)
+            if start > MAX_MULTIPART_HEADERS or (start < 0 and len(buffer) > MAX_MULTIPART_HEADERS + len(delim)):
+                raise _too_long()
+            if start >= 0:
                 buffer = buffer[start + len(delim):]
                 break
             nxt = await _next_chunk()
@@ -866,12 +867,16 @@ class Request:
             buffer = buffer[2:]
 
         while True:
-            while b"\r\n\r\n" not in buffer:
+            while (end := buffer.find(b"\r\n\r\n")) < 0:
+                if len(buffer) > MAX_MULTIPART_HEADERS + 3:
+                    raise _too_long()
                 nxt = await _next_chunk()
                 if nxt is None:
                     return
                 buffer += nxt
-            raw_headers, buffer = buffer.split(b"\r\n\r\n", 1)
+            if end > MAX_MULTIPART_HEADERS:
+                raise _too_long()
+            raw_headers, buffer = buffer[:end], buffer[end + 4:]
             headers: dict[str, str] = {}
             # Browsers send file names as UTF-8. Reading them that way is opt-in, since an app may
             # already decode the Latin-1 text it gets itself.
@@ -886,16 +891,13 @@ class Request:
                 except UnicodeDecodeError:
                     headers[key] = v.decode("latin1").strip()
             disp, disp_params = _parse_disposition(headers.get("content-disposition", ""))
-            if disp != "form-data":
-                return
-            name = disp_params.get("name")
-            if not name:
-                return
+            # A part without a name can't be given to anyone: it is read past, and the others kept.
+            name = disp_params.get("name") if disp == "form-data" else None
             field_count += 1
             if field_count > max_fields:
                 raise HTTPError(413, "Too many form fields", {"max_fields": max_fields})
 
-            filename = disp_params.get("filename")
+            filename = disp_params.get("filename") if name else None
             size = 0
             text_chunks: list[bytes] = []
             file_obj = SpooledTemporaryFile(max_size=spool_threshold, mode="w+b") if filename is not None else None
@@ -957,7 +959,8 @@ class Request:
                 )
             else:
                 value = b"".join(text_chunks).decode("utf-8", "ignore")
-            out.setdefault(name, []).append(value)
+            if name:
+                out.setdefault(name, []).append(value)
 
             if not buffer.startswith(delim):
                 while not buffer.startswith(delim):
@@ -966,6 +969,11 @@ class Request:
                         return
                     buffer += nxt
             buffer = buffer[len(delim):]
+            while len(buffer) < 2:  # whether this is the last boundary may come in the next chunk
+                nxt = await _next_chunk()
+                if nxt is None:
+                    return
+                buffer += nxt
             if buffer.startswith(b"--"):
                 return
             if buffer.startswith(b"\r\n"):
