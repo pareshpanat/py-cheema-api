@@ -409,7 +409,7 @@ def check_websockets() -> None:
 
 
 def check_logs() -> None:
-    """Logs hold one valid JSON object a line, no secrets, and nothing that a client can forge or make disappear"""
+    """Logs hold one valid JSON object a line, no secrets, and nothing that a client can add to or make disappear"""
     source = """
     import logging
     from cheema import Cheema, Model
