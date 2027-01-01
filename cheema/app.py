@@ -2205,6 +2205,10 @@ class Cheema:
         """Send an app event to its listeners, in the background unless ``wait=True``."""
         return await self._event_bus.emit(name, data, wait=wait)
 
+    def _warn_name_taken(self, what: str, known: dict[str, Any], name: str, new: Any, loss: str) -> None:
+        if known.get(name, new) is not new:
+            warnings.warn(f"a {what} named {name!r} was already added; the new one takes its place and the first {loss}. Give each a name of its own with name=.", stacklevel=3)
+
     def add_broadcast(self, broadcast: Any, *, name: str = "main"):
         """Connect ``broadcast`` at startup and disconnect it at shutdown. ``app.broadcasts[name]`` returns it.
 
@@ -2219,6 +2223,7 @@ class Cheema:
         async def _close(b, _app):
             await b.disconnect()
 
+        self._warn_name_taken("broadcast", self._broadcasts, name, broadcast, "is never connected")
         self._broadcasts[name] = broadcast
         self.add_state_resource(f"broadcast:{name}", _open, cleanup=_close)
         return broadcast
@@ -2235,6 +2240,7 @@ class Cheema:
         store reuses (``RedisJobStore(database=...)``) before it.
         """
         name = str(getattr(queue, "name", None) or "jobs")
+        self._warn_name_taken("job queue", self._job_queues, name, queue, "gets no workers")
         self._job_queues[name] = queue
         self._job_queue_workers[name] = workers
 
@@ -2267,11 +2273,15 @@ class Cheema:
         ``False`` only publishes from this process, for API processes when ``cheema worker`` consumes.
         """
         name = str(getattr(broker, "name", None) or getattr(broker, "kind", None) or "broker")
+        self._warn_name_taken("broker", self._brokers, name, broker, "is never connected and its subscribers never run")
         self._brokers[name] = broker
         self._broker_consume[name] = bool(consume)
 
         async def _open(_app):
             await broker.connect()
+            declare = getattr(broker, "_declare_all", None)
+            if declare is not None and not self._broker_consume.get(name, True):
+                await declare()
             log_event("broker.connected", broker=name, backend=getattr(broker, "kind", type(broker).__name__))
             return broker
 
