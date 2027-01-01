@@ -1,6 +1,8 @@
 # py-cheema-api Tutorial
 
-This is the shortest production-ready path from `pip install py-cheema-api` to a validated, tested API.
+This is the shortest production-ready path from `pip install py-cheema-api` to a validated, tested
+API. It builds one file, `app.py`: add each section's code to the end of it, unless the section says
+otherwise.
 
 ## 1. Install and run
 
@@ -37,9 +39,8 @@ Open:
 ## 2. Add models and CRUD routes
 
 ```python
-from cheema import Cheema, Model, field, HTTPError
+from cheema import Model, field, HTTPError
 
-app = Cheema(title="Todo API", version="1.0.0")
 db: dict[int, dict] = {}
 
 class TodoIn(Model):
@@ -81,20 +82,28 @@ async def search(
 ):
     return {"q": q, "api_version": version}
 
-# App-level dependency (runs on every route)
-async def mark_request(req):
-    req.app.state.total_requests = int(req.app.state.get("total_requests", 0)) + 1
-    req.state.request_number = req.app.state.total_requests
-
-app = Cheema(dependencies=[Depends(mark_request)])
-
-# Router-level + include-time dependencies
+# Route-level + include-time dependencies
 router = APIRouter(prefix="/v1")
 @router.get("/items", dependencies=[Depends(require_api_version)])
 async def list_items():
     return {"ok": True}
 app.include_router(router, dependencies=[Depends(require_api_version)])
 ```
+
+An app-level dependency runs on every route, so the app takes it when it is created. At the top of
+`app.py`, put this in place of the line `app = Cheema(...)`:
+
+```python
+from cheema import Depends, Request
+
+async def mark_request(req: Request):
+    req.app.state.total_requests = int(req.app.state.get("total_requests", 0)) + 1
+    req.state.request_number = req.app.state.total_requests
+
+app = Cheema(title="Cheema Tutorial", version="1.0.0", dependencies=[Depends(mark_request)])
+```
+
+Write the type `Request` on the parameter: without it, `req` is a required query parameter.
 
 ## 4. Security (API key example)
 
@@ -169,27 +178,32 @@ async def ws_echo(ws: WebSocket):
 
 ## 8. Testing with `TestClient` and `AsyncTestClient`
 
+Create `test_app.py`. The test clients send no `Host` header of their own, so the tests pass one
+that `TrustedHostMiddleware` allows.
+
 ```python
 from cheema import AsyncTestClient, TestClient
 from app import app
 import asyncio
 
+HOST = {"host": "localhost"}
+
 def test_ping():
     c = TestClient(app)
-    r = c.get("/ping")
+    r = c.get("/ping", headers=HOST)
     assert r.status_code == 200
     assert r.json() == {"ok": True}
 
 def test_create_todo():
     c = TestClient(app)
-    r = c.post("/todos", json_body={"title": "write docs"})
+    r = c.post("/todos", json_body={"title": "write docs"}, headers=HOST)
     assert r.status_code == 201
     assert r.json()["title"] == "write docs"
 
 def test_ws_async():
     async def scenario():
         async with AsyncTestClient(app) as c:
-            ws = await c.websocket_connect("/ws")
+            ws = await c.websocket_connect("/ws", headers=HOST)
             await ws.send_text("hi")
             assert (await ws.receive_text()) == "echo:hi"
             await ws.close()
@@ -204,7 +218,8 @@ pytest -q
 
 ## 9. Optional: Pydantic v2 models
 
-If installed, you can use `pydantic.BaseModel` for request and response models.
+If installed, you can use `pydantic.BaseModel` for request and response models. These two can take
+the place of `TodoIn` and `TodoOut` from section 2.
 
 ```bash
 pip install "py-cheema-api[pydantic]"
