@@ -232,6 +232,9 @@ class MCPServer:
         self.audience = audience
         self.allow_writes = bool(allow_writes)
         self.forward_headers = forwarded
+        # Marks are also kept on the function, so a decorator that copies its attributes carries
+        # them on, under this key: another endpoint of the app must not read them as its own.
+        self._mark_key = object()
         self._marked: dict[Any, _ExposeOptions] = {}
         self._resource_marked: dict[Any, _ResourceOptions] = {}
         self._custom_tools: list[tuple[Callable[..., Any], _ExposeOptions, bool, bool, str]] = []
@@ -260,6 +263,18 @@ class MCPServer:
         self._answered: dict[str, float] = {}  # requestState already used, until it expires
 
     # -- choosing routes -----------------------------------------------------------------
+    def _mark(self, func: Callable[..., Any], attribute: str, options: Any) -> None:
+        marks = getattr(func, attribute, None)
+        try:
+            # a new dict: the old one may be shared with a function this one was wrapped from
+            setattr(func, attribute, {**(marks if isinstance(marks, dict) else {}), self._mark_key: options})
+        except (AttributeError, TypeError):
+            pass
+
+    def _mark_of(self, func: Callable[..., Any], attribute: str) -> Any:
+        marks = getattr(func, attribute, None)
+        return marks.get(self._mark_key) if isinstance(marks, dict) else None
+
     def expose(self, fn: Optional[Callable[..., Any]] = None, *, name: Optional[str] = None, title: Optional[str] = None, description: Optional[str] = None):
         """Make a route an MCP tool. Works above or below the route decorator.
 
@@ -270,10 +285,7 @@ class MCPServer:
 
         def deco(func: Callable[..., Any]):
             self._marked[func] = options
-            try:
-                setattr(func, _MARK, options)
-            except (AttributeError, TypeError):
-                pass
+            self._mark(func, _MARK, options)
             self._tools = None
             return func
 
@@ -355,10 +367,7 @@ class MCPServer:
 
         def deco(func: Callable[..., Any]):
             self._resource_marked[func] = options
-            try:
-                setattr(func, _RESOURCE_MARK, options)
-            except (AttributeError, TypeError):
-                pass
+            self._mark(func, _RESOURCE_MARK, options)
             self._resources = None
             return func
 
@@ -678,7 +687,7 @@ class MCPServer:
         handler = route.handler
         options = self._marked.get(handler)
         if options is None:
-            options = getattr(handler, _MARK, None)
+            options = self._mark_of(handler, _MARK)
         return options if isinstance(options, _ExposeOptions) else None
 
     def _build_tools(self) -> dict[str, MCPTool]:
@@ -762,7 +771,7 @@ class MCPServer:
         if not slug[0].isalpha():
             slug = "app-" + slug
         for route in self._public_routes():
-            options = self._resource_marked.get(route.handler) or getattr(route.handler, _RESOURCE_MARK, None)
+            options = self._resource_marked.get(route.handler) or self._mark_of(route.handler, _RESOURCE_MARK)
             if not isinstance(options, _ResourceOptions):
                 continue
             if route.method.upper() != "GET":
