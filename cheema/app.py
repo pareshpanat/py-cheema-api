@@ -2660,6 +2660,8 @@ class Cheema:
                                 added.remove(pair)
                         req.scope["cheema.handler_headers"] = added
                 returned = res
+                # A dependency that is finishing can see what is sent, such as a stream still to be read.
+                req.scope["cheema.handler_result"] = res
                 if route.validate_response_fn is not None:
                     if not isinstance(res, Response):
                         res=route.validate_response_fn(res)
