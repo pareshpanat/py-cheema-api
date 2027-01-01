@@ -150,6 +150,160 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v1.5.3
+
+The last 1.5.x release. Every feature of every release was tested again, on running servers and with
+options combined, and the bugs that turned up are fixed here. Upgrade: several of them are security
+holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps will notice a change.
+
+**Security: sign-in and access**
+
+- Scopes are checked on every use of a sign-in dependency. When a request used the same one twice, as
+  with `Depends(user)` on the app and `Security(user, scopes=["admin"])` on a route, only the first
+  use's scopes were checked.
+- Every `auth=` gate (`mount()`, `mount_host()`, `docs_auth=`, the actuator, the status route, MCP) is
+  asked in the same way. Gates with `Depends()` parameters, gates that `yield` or answer with a
+  redirect, `require_scopes(claim=...)` and sign-in helpers with `auto_error=False` let callers in.
+- `login_required(check=...)` waits for an `async` check. Before, it let every signed-in user pass.
+- A second `mount()` at the same prefix without `auth=` no longer removes the gate, and
+  `current_principal()` never names the user of an earlier request on the same connection.
+- With several MCP endpoints on an app, `expose()` on one no longer offers the tool on the others. A
+  tool call always runs the route it was made from, `add_jobs(scheduler=...)` keeps to that scheduler,
+  and OAuth codes and refresh tokens work only at the endpoint that gave them out.
+- `security=[...]` on a route, which only documents it, no longer counts as an auth check for
+  `deny_by_default`, and the production check finds weak secrets in more places.
+
+**Security: data of one user reaching another**
+
+- A response object that a handler returns again and again no longer keeps the cookies, headers and
+  background tasks that an earlier request added.
+- A parameter default that is a list, dict or set is copied for each request.
+- A database connection whose query was cut off by a timeout is never handed to another request.
+- `@cached` on methods, `cache=` routes with `vary=`, and `ResponseCacheMiddleware` with a custom
+  `key_func` no longer mix up callers. Pages that start or change a session, or hold a CSRF token,
+  aren't cached.
+- Undeclared fields are left out of a reply in more shapes: inside tuples, sets, mappings and generic
+  models, in pydantic objects, and in rows and events of streams. `response_model_exclude` and the
+  like apply there too.
+- Session changes and sign-outs made in a mounted app, or behind `ProxyHeadersMiddleware`, are saved,
+  and a slow request can't bring back a session that was signed out.
+
+**Security: input**
+
+- `Annotated[Item, "a note"]` no longer turns off validation of a parameter or body, and declared limits
+  are enforced where they were skipped without a word (`Decimal`, number enums, sets, unions, `bytes`,
+  dicts). Validators written above `@classmethod` run.
+- Requests that could hold up the whole server are answered quickly: long paths on routes with several
+  parameters in one part, deeply nested unions, hostile text with `redact_secrets=True`, large form
+  headers, ZIP files that lie about their size, long MCP resource addresses.
+- `check_sql()` closes more ways around `tables=`, `check_url()` and `fetch()` read addresses as browsers
+  do, `fetch()` has a limit on the whole call (`total_timeout=`), `TrustedHostMiddleware` refuses odd
+  `Host` values, and a webhook delivery can't be sent again with its headers respelled.
+- Templates escape values unless the file is plain text (`.txt`, `.md`, `.csv` and the like). Names such
+  as `page.html.j2` and `page.jinja2` were not escaped.
+- Secrets stay out of more places: exceptions and named fields in JSON logs, lists and URLs in
+  `/actuator/env`, lists in audit events, and errors about wrong settings. A request can't forge a log
+  line or a metric.
+
+**Fixed**
+
+- **Behind a path prefix:** routes, docs, static files, mounts, MCP and WebSockets answer under
+  `--root-path` and inside a Starlette-based app. They were all a 404. Redirects keep the prefix.
+- **Requests:** declared `Body()` defaults are used; repeated cookies and headers are all read; file names
+  with `;` arrive whole; odd text, NaN and huge numbers are a 422 rather than a 500; `request.json()` and
+  the like work without `receive`; WebSockets have `app` and `state`, so `use_database()` works there.
+- **Replies:** DuckDB 2 relations, tables with `columns=`, missing values as `null`, text with half an
+  emoji, `headers=` as a dict, repeated headers on files, `If-Range`, and download names in any language.
+  App encoders and `strict_json` reach replies that you build yourself. Background tasks run after the
+  reply behind compression too. Large downloads leave room for other requests.
+- **Dependencies:** every `yield` dependency is closed, also after a timeout or when another one fails to
+  close, and a refused request rolls back `use_database(transaction=True)`.
+- **Errors:** handlers for 500, 408, 404 and 403 run wherever that status arises; a handler that fails is
+  logged and answered; WebSocket errors are logged; a failed startup shuts down what it had started.
+- **Databases:** DuckDB transactions commit and roll back; a slow or silent server no longer freezes other
+  routes; streamed replies and background tasks keep a working connection; TLS options in a MySQL URL are
+  used; migrations of several processes no longer block each other.
+- **Jobs, brokers, schedules:** a killed Redis worker loses no job; workers take only jobs they have a
+  handler for; Postgres broadcasts reconnect; broker handlers may finish when the app stops; RabbitMQ
+  queues exist before the first message; `timezone="local"` follows clock changes.
+- **Ops:** health checks run side by side and off the event loop; totals over several workers are right;
+  feature flags and settings read hyphens, comments and odd values as documented; `cheema run
+  --no-access-log`; bulkheads and circuit breakers cover functions with `yield`.
+- **OpenAPI:** the document is valid 3.0.3, describes containers, nullable fields, several bodies and
+  pydantic models as they are, and has the same order on every start.
+- **MCP and test clients:** tools read and answer more kinds of routes, errors are told as tool errors with
+  their reason, `def` resources no longer block the server, `cheema mcp` survives any input, and the test
+  clients decode paths, end cookies and take `files=` in the async client too.
+
+#### Upgrading from 1.5.2
+
+No names or settings were removed. These cases behave differently, most of them because what the docs
+say now happens:
+
+| Case | 1.5.2 | 1.5.3 | What you may need to change |
+|---|---|---|---|
+| The same sign-in dependency used twice in a request, with scopes on the second use | the second use's scopes were ignored | 403 without them | Give those users the scope, or take it off the route |
+| `auth=jwt_auth(auto_error=False)`, or another optional sign-in, as a gate | let everyone in | 401 without a user | To let everyone in, pass a function that returns `None` |
+| `SecurityPolicy.strict()` and a route whose only sign-in is `security=[...]` or a dependency not marked `@auth_check` | started | stops at startup | Add `@auth_check`, a real dependency or `@public`; `CHEEMA_SECURITY_CHECK=warn` only warns |
+| A parameter default that is a list, dict, set, dataclass or model, used to keep data between requests | shared by all requests | a copy for each request | Keep the data in a module-level name and use that in the function. Names that start with `_` are not copied |
+| A parameter with a note in `Annotated`, such as `n: Annotated[int, "page"]` | text, unchecked | an `int`, or a 422 | Annotate it `str` to keep the text |
+| Limits on `Decimal`, enum, set, union, `bytes` and dict fields, and validators that never ran | ignored | enforced, 422 | Correct the limit or validator if it refuses good data |
+| `Body(default=...)` that isn't sent | `None`, or a 422 without a body | the default | Write `default=None` to get `None` |
+| Templates named `.html.j2`, `.jinja2`, `.svg` and other names that aren't plain text | values not escaped | escaped | `{{ value\|safe }}` for ready-made HTML, or `Jinja2Templates(dir, autoescape=...)` |
+| Text events that end in a line break, such as `yield "[DONE]\n"` | the break was dropped | it arrives | Leave it off where the client compares the text |
+| An app under `--root-path` | 404 for its own routes | answers, `/docs` and the actuator included | Set `docs_auth=` and `auth=` if those pages were only hidden by the bug |
+| `@mcp.expose()` with several endpoints | the tool was on all | only on that endpoint | Mark the route with each endpoint |
+| `def` MCP resources and prompts, and plain health checks | ran on the event loop | run in a thread, with the timeout | Use `async def` for objects tied to the server's thread, such as a module-level `sqlite3` connection |
+| A request refused after a dependency wrote rows with `transaction=True` | rows kept | rolled back | Write such rows (a log of failed tries) without `transaction=True` |
+| DuckDB `transaction()` | did nothing | real, so two writers can conflict | Retry on a conflict |
+| `conn.raw` writes on MySQL, SQL Server and Oracle without a commit | sometimes saved by a later request | rolled back | Call `conn.raw.commit()` |
+| `@bulkhead` and `CircuitBreaker` on a function with `yield` | had no effect | limit it; a `@bulkhead` stream stops when its client leaves | Take the decorator off if you don't want the limit |
+| A job without a handler | failed at once | waits, with a warning, and fails after 7 days | Nothing |
+| Stopping with a broker handler running | cut off at once | waits up to 30 seconds | `stop_timeout=0` on the broker |
+| `CORSMiddleware` | `Vary: Origin` on some replies | on every reply | Nothing |
+| `RateLimitMiddleware` | `/items` and `/items/` counted apart | counted together | `key_func=` to count your own way |
+| POST, PUT and DELETE on a page of a single-page app | the page | 404 | Nothing |
+| The OpenAPI 3.0.3 document | `webhooks`, numeric `exclusiveMinimum`, `oneOf` for unions | `x-webhooks`, `minimum` with `exclusiveMinimum: true`, `anyOf` | Generate clients again; `openapi_version="3.1.0"` keeps the first two |
+| `redact_secrets=True` | left some secrets | hides more text, and fields named `password`, `api_key` and the like | Nothing |
+| A `FEATURE_*` variable that can't be read, such as `enabled` | ignored | turns the flag off | Write `true` or a percentage |
+| `TestClient(follow_redirects=True)` and a redirect to another host, your public one included | followed inside the app | returned | Send that host in the `Host` header |
+| Undeclared fields inside tuples, sets, mappings, generic models and streamed rows | sent | left out | Declare them; `Cheema(filter_response_containers=False)` for the nested ones |
+| Workers of 1.5.2 and 1.5.3 side by side during a deploy | | a schedule with a name of its own can run twice, and a killed 1.5.2 worker can still lose a Redis job | Stop the old workers first where that matters |
+
+Smaller changes:
+
+- **Replies:** missing values of a DataFrame or Arrow table are `null` in JSON and empty in CSV. CSV column
+  names that look like formulas are escaped, numbers aren't. `columns=` on a table picks columns by name.
+  App encoders and `strict_json` apply to responses you build yourself (`encoders={}` turns that off).
+  `RedirectResponse` encodes spaces and letters outside ASCII. HEAD on a file sends no body.
+- **Errors:** handlers for 500, 408, 401, 403 and 404 run in more cases, and more errors reach the
+  `cheema.error` log. `build_bearer_guard` answers 401, not 422 or 500. `require_scopes(user=...)` adds
+  `mode` to its 403, uses `status=`, and `any_of=True` needs one of the scopes, not all.
+- **Sign-in:** an expired JWT key set stays in use while a new one is fetched, for at most a day.
+  `redact_secrets`, `check_sql()`, `check_url()` and `TrustedHostMiddleware` refuse or hide more.
+- **Outbound calls:** `fetch()` and `afetch()` stop after 30 seconds in all, or later with a longer
+  `timeout` or a larger `max_bytes`; set `total_timeout=` to choose. A reply shorter than its
+  `Content-Length` raises `OutboundBlocked`.
+- **Webhooks:** the same signed body sent twice within the window gets a 409, also with another
+  `X-GitHub-Delivery`. Use one `verify_webhook()` per hook.
+- **Uploads:** text that starts with an HTML tag is `text/html`, Markdown included. Archives inside archives
+  are found by their contents. Names are cut at 255 bytes.
+- **WebSockets:** a broadcast goes to all clients at once, and one that takes no message for 10 seconds is
+  closed (`manager.send_timeout`).
+- **Databases:** a wrong `ssl_ca` path in a MySQL URL stops the connection, and other unknown options give a
+  warning. Postgres waits at most 5 seconds for open connections when the app stops.
+- **Jobs:** `InMemoryJobQueue` keeps the newest 100,000 finished jobs (`keep_finished=`). Two queues, brokers
+  or databases with one name give a warning.
+- **Settings:** `add_settings(PydanticModel, strict=True)` stops at startup for keys the model doesn't have.
+- **Health, logs, metrics:** a plain check slower than `health_timeout` is down. Static files are one route,
+  `/static/{path}`, and mounted apps show their own route with the prefix. Methods that no route uses
+  count as `OTHER`.
+- **MCP:** a value with `/` for a one-part path parameter is a tool error; use `{name:path}`. Replies cut at
+  `max_result` from tools with an output schema, and redirects, are tool errors.
+
+Requests take 1 to 4 microseconds longer, which doesn't show behind a server; large CSV exports are
+about 10 % slower, and routes with `async` `yield` dependencies over a third faster.
+
 ### v1.5.2
 
 JWT sign-in fixes. Upgrade if you use `jwt_auth`, `websocket_jwt_auth` or an `oauth2_*` helper
@@ -395,7 +549,7 @@ A security check for production, new security helpers, guards for apps that call
 Production mode is on when `CHEEMA_ENV` is `production` or `prod`, an active profile is `prod` or `production`, or you pass `Cheema(production=True)`. Attackers now use AI tools to find weak settings within hours of an app going live, and the check shows you those settings first. By default it only logs warnings, so nothing about how your app answers changes:
 
 - **Startup check:** warns, with the fix, about a session or JWT secret that is short or well known, CORS open to every website, `/docs` and `/openapi.json` without `docs_auth`, an MCP endpoint without `auth` or with `fixed_token_auth`, `CHEEMA_DEBUG` and `cheema dev`, a missing host list, no rate limit, a session cookie without `https_only`, debug logging and public actuator details.
-- **Opt-in protections:** `SecurityPolicy(startup_check="refuse")` stops the app instead of warning; `deny_by_default=True` makes every route need an auth check (`jwt_auth`, `api_key_auth`, `require_roles`, app or router dependencies, or your own marked `@auth_check`) unless you mark it `@public`; `headers=True` adds the new `SecurityHeadersMiddleware` (nosniff, frame and referrer policies, a strict CSP on JSON, HSTS on HTTPS, `no-store` on signed-in replies); `allowed_hosts=[...]` or `CHEEMA_ALLOWED_HOSTS` adds `TrustedHostMiddleware`. `SecurityPolicy.strict()` turns on the first three together.
+- **Opt-in protections:** `SecurityPolicy(startup_check="refuse")` stops the app instead of warning; `deny_by_default=True` reports every route without an auth check, and with `startup_check="refuse"` stops the app for it (`jwt_auth`, `api_key_auth`, `require_roles`, app or router dependencies, or your own marked `@auth_check`) unless you mark it `@public`; `headers=True` adds the new `SecurityHeadersMiddleware` (nosniff, frame and referrer policies, a strict CSP on JSON, HSTS on HTTPS, `no-store` on signed-in replies); `allowed_hosts=[...]` or `CHEEMA_ALLOWED_HOSTS` adds `TrustedHostMiddleware`. `SecurityPolicy.strict()` turns on the first three together.
 - **Checks you can run:** `cheema security main:app` (with `--strict` for routes without auth) and `app.security_report()` show the findings in any environment, and `cheema run --production` turns the mode on. `rate_limit_key` gives `RateLimitMiddleware` one bucket per signed-in user or per address.
 - **Safe outbound requests:** `cheema.outbound.fetch()` and `afetch()` fetch a URL a user or agent gave you while refusing private, loopback and cloud metadata addresses, checked after DNS (and connected to the checked address) and on every redirect, so they stop server-side request forgery.
 - **Secrets kept out of logs:** `Cheema(redact_secrets=True)` hides tokens, keys, passwords and card numbers in log lines and `HTTPError` replies, through `cheema.logs.RedactingFilter`.
@@ -511,7 +665,7 @@ Apps that use none of the new features behave as before, apart from the cases be
 | A WebSocket route behind `SessionMiddleware` | no session | `websocket.session` is there, read-only | Nothing |
 | A handler returns a DataFrame, pyarrow table, DuckDB relation or DB-API cursor | `{"ok": true, "result": "<...>"}` | the rows, streamed as a JSON array (CSV or NDJSON when `Accept` asks) | Update clients that parsed the old shape |
 | An unhandled exception | logged by the server only | also logged on the `cheema.error` logger with its traceback | Nothing; filter `cheema.error` if you log errors yourself |
-| `Cheema(log_format=...)` under uvicorn or `cheema run` | uvicorn wrote the only access line | Cheema writes one too | Start uvicorn with `--no-access-log`, or set the `uvicorn.access` logger to `WARNING`, to keep one line per request |
+| `Cheema(log_format=...)` under uvicorn or `cheema run` | uvicorn wrote the only access line | Cheema writes one too | Start uvicorn or `cheema run` with `--no-access-log`, or set the `uvicorn.access` logger to `WARNING`, to keep one line per request |
 | `RequestIDMiddleware` together with `LoggingMiddleware` | two different IDs | one shared ID | Nothing |
 | Async SQLAlchemy URLs in `register_sqlalchemy()` | failed | `AsyncSession`s with `expire_on_commit=False` | Nothing |
 | Readiness probe while the app shuts down | ready until the server stopped | refuses traffic as soon as shutdown begins | Nothing; load balancers stop sending sooner |
@@ -624,7 +778,7 @@ If you removed `from __future__ import annotations` to work around this bug, you
 - `cheema dev main:app` / `cheema run main:app` (also `python -m cheema`): serve with uvicorn, with a stdlib-only reloader that polls for file changes and restarts the server. Install uvicorn with `pip install "py-cheema-api[server]"`.
 - `url_for()`: `app.url_path_for(name, **params)`, `request.url_for(...)` (absolute URL) and `request.url_path_for(...)`, plus `mount_static(..., name=)`, `mount(..., name=)` (`"mount:route"`) and `include_router(..., name_prefix=)`. Raises `NoMatchFound`.
 - `Jinja2Templates` (optional `[templates]` extra): `templates.TemplateResponse(request, "page.html", {...})`, with `url_for` available inside templates.
-- Problem details: `Cheema(problem_details=True)` (or `CHEEMA_PROBLEM_DETAILS=true`) returns RFC 9457 `application/problem+json` errors; off by default. `ProblemDetailsResponse` and `HTTPError(..., problem_type=...)` for custom problems.
+- Problem details: `Cheema(problem_details=True)` (or `CHEEMA_PROBLEM_DETAILS=true` with `Cheema.from_env()`) returns RFC 9457 `application/problem+json` errors; off by default. `ProblemDetailsResponse` and `HTTPError(..., problem_type=...)` for custom problems.
 - API versioning: `app.include_version("v1", router, deprecated=date(...), sunset=date(...), link="...")` serves `/v1` and `/v2` side by side, namespaces route names and operation ids per version, and adds `Deprecation`, `Sunset` and `Link` headers to deprecated versions.
 - Fix: a handler function registered on two paths (for example shared by `/v1` and `/v2`) now serves both instead of 404ing on the first one.
 
@@ -648,7 +802,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.5.0
+- Current status: v1.5.3
 
 ## Install
 
