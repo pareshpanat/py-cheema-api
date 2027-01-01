@@ -102,8 +102,12 @@ class BaseDatabase:
         try:
             yield conn
         finally:
-            self.stats.in_use -= 1
-            await self._checkin(conn)
+            if getattr(conn, "_kept", False) is not True:  # otherwise it is given back later, with _release()
+                await self._release(conn)
+
+    async def _release(self, conn: Any) -> None:
+        self.stats.in_use -= 1
+        await self._checkin(conn)
 
     async def ping(self) -> bool:
         if not self._connected:
@@ -116,6 +120,12 @@ class BaseDatabase:
 
     def info(self) -> dict[str, Any]:
         return {"backend": self.kind, "connected": self._connected, **self.stats.as_dict()}
+
+    def _none_free(self, timeout: Any) -> TimeoutError:
+        """The error for a request that waited in vain. It is answered like any timeout, so the log says why."""
+        message = f"no free connection in database {self.name!r} after {timeout}s"
+        db_logger.warning("%s (%s in use)", message, self.stats.in_use, extra={"event": "db.pool_exhausted", "database": self.name})
+        return TimeoutError(message)
 
     # -- query bookkeeping ------------------------------------------------------------------
     def on_query(self, hook: QueryHook) -> QueryHook:

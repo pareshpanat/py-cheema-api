@@ -6,7 +6,11 @@ event loop never waits on the network or the disk. ``DBAPIDatabase`` takes any d
 from __future__ import annotations
 
 import asyncio
-import time
+import contextlib
+import functools
+import itertools
+import re
+import socket
 from contextlib import asynccontextmanager
 from typing import (
     Any,
@@ -20,8 +24,16 @@ from typing import (
 )
 from urllib.parse import unquote, urlsplit
 
-from .base import BaseDatabase
+from .base import db_logger
 from .extras import _need
+from .pooled import (
+    CLOSE_TIMEOUT,
+    Link,
+    Step,
+    ThreadedConnection,
+    ThreadedDatabase,
+    _wait_for,
+)
 
 Params = Union[Sequence[Any], Mapping[str, Any], None]
 
@@ -41,7 +53,7 @@ def _execute(cur: Any, sql: str, params: Params) -> None:
         cur.execute(sql)
 
 
-class DBAPIConnection:
+class DBAPIConnection(ThreadedConnection):
     """One pooled DB-API connection, with the same helpers as ``SQLiteConnection``.
 
     Rows come back as dicts keyed by column name. Placeholders are the driver's own (its
@@ -50,48 +62,36 @@ class DBAPIConnection:
     committed as it runs. ``raw`` is the driver's connection.
     """
 
-    __slots__ = ("raw", "_db", "_depth", "_broken", "_dirty")
+    __slots__ = ()
 
-    def __init__(self, raw: Any, db: "DBAPIDatabase"):
-        self.raw = raw
-        self._db = db
-        self._depth = 0
-        self._broken = False
-        self._dirty = False  # a call failed before its commit, so a transaction may be open
+    _db: "DBAPIDatabase"
 
     # -- plumbing ---------------------------------------------------------------------------
-    def _after(self) -> None:
-        """Runs in the worker thread after a call: commit it unless a transaction is open."""
-        db = self._db
-        if db.transactions and not db.autocommits and self._depth == 0:
-            self.raw.commit()
+    @property
+    def _broken(self) -> bool:
+        return self._link.broken
 
-    async def _run(self, statement: str, fn: Callable[[], Any]) -> Any:
-        started = time.perf_counter()
-        error: Optional[BaseException] = None
-        try:
-            return await asyncio.to_thread(fn)
-        except BaseException as exc:
-            error = exc
-            self._failed(exc)
-            raise
-        finally:
-            self._db._record(statement, started, error)
+    @property
+    def _dirty(self) -> bool:
+        return self._link.dirty
 
     def _failed(self, exc: BaseException) -> None:
-        self._dirty = True
-        if type(exc).__name__ in _BROKEN_ERRORS:
-            self._broken = True
+        self._db._failed(self._link, exc)
 
-    def _call(self, sql: str, params: Params, read: Callable[[Any], Any]) -> Callable[[], Any]:
-        def run():
-            cur = self.raw.cursor()
+    def _query(self, sql: str, params: Params, read: Callable[[Any], Any]) -> Callable[[Link], Any]:
+        db = self._db
+
+        if db.autocommits and str(sql).lstrip()[:5].lower() in ("begin", "start"):
+            self._link.dirty = True  # the caller's own transaction, which may be left open
+
+        def run(link: Link):
+            cur, close = db._cursor(link, sql)
             try:
                 _execute(cur, sql, params)
                 result = read(cur)
             finally:
-                cur.close()
-            self._after()
+                close()
+            db._after(link)
             return result
 
         return run
@@ -99,78 +99,48 @@ class DBAPIConnection:
     # -- queries ----------------------------------------------------------------------------
     async def execute(self, sql: str, params: Params = None) -> int:
         """Run one statement; returns the number of rows changed (``-1`` when the driver doesn't say)."""
-        return await self._run(sql, self._call(sql, params, lambda cur: cur.rowcount))
+        return await self._run(sql, self._query(sql, params, lambda cur: cur.rowcount))
 
     async def execute_returning_id(self, sql: str, params: Params = None) -> Any:
         """Run an INSERT and return the driver's ``lastrowid`` (``None`` where the driver has none)."""
-        return await self._run(sql, self._call(sql, params, lambda cur: getattr(cur, "lastrowid", None)))
+        return await self._run(sql, self._query(sql, params, lambda cur: getattr(cur, "lastrowid", None)))
 
     async def executemany(self, sql: str, seq_of_params: Iterable[Params]) -> int:
-        rows = list(seq_of_params)
+        db, rows = self._db, list(seq_of_params)
 
-        def run():
-            cur = self.raw.cursor()
+        def run(link: Link):
+            cur, close = db._cursor(link, sql)
             try:
                 cur.executemany(sql, rows)
                 result = cur.rowcount
             finally:
-                cur.close()
-            self._after()
+                close()
+            db._after(link)
             return result
 
         return await self._run(sql, run)
 
     async def fetch_all(self, sql: str, params: Params = None) -> list[dict[str, Any]]:
-        return await self._run(sql, self._call(sql, params, lambda cur: _rows(cur, cur.fetchall())))
+        return await self._run(sql, self._query(sql, params, lambda cur: _rows(cur, cur.fetchall())))
 
     async def fetch_one(self, sql: str, params: Params = None) -> Optional[dict[str, Any]]:
         def read(cur):
             row = cur.fetchone()
             return _rows(cur, [row])[0] if row is not None else None
 
-        return await self._run(sql, self._call(sql, params, read))
+        return await self._run(sql, self._query(sql, params, read))
 
     async def fetch_val(self, sql: str, params: Params = None, default: Any = None) -> Any:
         def read(cur):
             row = cur.fetchone()
             return row[0] if row is not None else default
 
-        return await self._run(sql, self._call(sql, params, read))
-
-    async def iterate(self, sql: str, params: Params = None, *, batch_size: int = 500) -> AsyncIterator[dict[str, Any]]:
-        """Yield rows in batches with ``fetchmany``, so a large result never sits in memory at once."""
-        started = time.perf_counter()
-        error: Optional[BaseException] = None
-        cur = await asyncio.to_thread(self.raw.cursor)
-        try:
-            await asyncio.to_thread(_execute, cur, sql, params)
-            while True:
-                batch = await asyncio.to_thread(cur.fetchmany, batch_size)
-                if not batch:
-                    break
-                for row in _rows(cur, batch):
-                    yield row
-        except BaseException as exc:
-            error = exc
-            self._failed(exc)
-            raise
-        finally:
-            await asyncio.to_thread(cur.close)
-            if error is None:
-                await asyncio.to_thread(self._after)
-            self._db._record(sql, started, error)
+        return await self._run(sql, self._query(sql, params, read))
 
     # -- transactions -----------------------------------------------------------------------
     @property
     def in_transaction(self) -> bool:
-        return self._depth > 0
-
-    def _exec_plain(self, statement: str) -> None:
-        cur = self.raw.cursor()
-        try:
-            cur.execute(statement)
-        finally:
-            cur.close()
+        return self._link.depth > 0
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator["DBAPIConnection"]:
@@ -180,38 +150,14 @@ class DBAPIConnection:
         the outer transaction. Warehouses without transactions (Databricks SQL, BigQuery) run each
         statement as it comes, so the block only groups them.
         """
-        db = self._db
-        if not db.transactions:
+        if not self._db.transactions:
             yield self
             return
-        self._depth += 1
-        depth = self._depth
-        savepoint = f"cheema_sp_{depth}" if depth > 1 and db.savepoints else None
-        try:
-            if depth == 1:
-                begin = db.begin_statement
-                if db.autocommits and begin:
-                    await self._run(begin, lambda: self._exec_plain(begin))
-            elif savepoint:
-                await self._run(f"SAVEPOINT {savepoint}", lambda: self._exec_plain(f"SAVEPOINT {savepoint}"))
-            try:
-                yield self
-            except BaseException:
-                if depth == 1:
-                    await self._run("ROLLBACK", self.raw.rollback)
-                elif savepoint:
-                    await self._run(f"ROLLBACK TO SAVEPOINT {savepoint}", lambda: self._exec_plain(f"ROLLBACK TO SAVEPOINT {savepoint}"))
-                raise
-            else:
-                if depth == 1:
-                    await self._run("COMMIT", self.raw.commit)
-                elif savepoint:
-                    await self._run(f"RELEASE SAVEPOINT {savepoint}", lambda: self._exec_plain(f"RELEASE SAVEPOINT {savepoint}"))
-        finally:
-            self._depth -= 1
+        async with self._transaction():
+            yield self
 
 
-class DBAPIDatabase(BaseDatabase):
+class DBAPIDatabase(ThreadedDatabase):
     """A pool of connections from any PEP 249 driver.
 
     ``connect`` is a callable with no arguments that returns a new driver connection, for example
@@ -256,9 +202,10 @@ class DBAPIDatabase(BaseDatabase):
         self.transactions = bool(transactions)
         self.savepoints = bool(savepoints)
         self.begin_statement = begin
-        self._idle: list[DBAPIConnection] = []
+        self._idle: list[Link] = []
         self._open_count = 0
-        self._slots: Optional[asyncio.Semaphore] = None
+        self._slots: Any = None  # a semaphore, made when the pool opens
+        self._only_copy = False  # the connection holds the database itself, so it is never replaced
 
     # -- driver hook ------------------------------------------------------------------------
     def _connect_raw(self) -> Any:
@@ -273,72 +220,206 @@ class DBAPIDatabase(BaseDatabase):
     def _release_shared(self) -> None:
         """Close what ``_prepare()`` built. Runs in a worker thread after the pool closes."""
 
-    # -- pool -------------------------------------------------------------------------------
-    async def _new(self) -> DBAPIConnection:
-        raw = await asyncio.to_thread(self._connect_raw)
-        self._open_count += 1
-        return DBAPIConnection(raw, self)
+    def _cursor(self, link: Link, sql: str) -> tuple[Any, Callable[[], Any]]:
+        """A cursor to run ``sql`` on, and what to call when its result has been read."""
+        cur = link.raw.cursor()
+        return cur, cur.close
 
-    async def _discard(self, conn: DBAPIConnection) -> None:
+    def _is_lost(self, exc: BaseException) -> bool:
+        """Whether ``exc`` says that the connection is gone."""
+        return any(cls.__name__ in _BROKEN_ERRORS for cls in type(exc).__mro__)
+
+    def _begins(self, link: Link) -> Optional[str]:
+        """The statement ``transaction()`` begins with, or ``None`` when the driver always has a transaction open."""
+        return self.begin_statement if self.autocommits else None
+
+    def _rollback(self, link: Link) -> None:
+        link.raw.rollback()
+
+    def _abort(self, link: Link) -> None:
+        """Make a call that nobody waits for end sooner, if the driver has a way."""
+
+    def _tidy(self, link: Link) -> None:
+        """Runs in a worker thread before the connection goes back to the pool."""
+
+    # -- calls ------------------------------------------------------------------------------
+    def _after(self, link: Link) -> None:
+        """Runs in the worker thread after a call: commit it unless a transaction is open."""
+        if self.transactions and not self.autocommits and link.depth == 0 and not link.stop:
+            link.raw.commit()
+
+    def _failed(self, link: Link, exc: BaseException) -> None:
+        link.dirty = True
+        if isinstance(exc, asyncio.CancelledError):
+            if not callable(getattr(link.raw, "interrupt", None)):
+                # The driver was left halfway, so this connection isn't used for another request.
+                link.broken = True
+            if self.transactions and not self.autocommits and link.depth == 0:
+                link.undo.append(functools.partial(self._rollback, link))
+        elif self._is_lost(exc):
+            link.broken = True
+
+    def _transaction_steps(self, link: Link, depth: int) -> tuple[Optional[Step], list[Step], Optional[Step]]:
+        if depth == 1:
+            return self._begin_step(link), [("ROLLBACK", self._ended(self._rollback))], ("COMMIT", self._ended(lambda link: link.raw.commit()))
+        if not self.savepoints:
+            return None, [], None
+        name = f"cheema_sp_{depth}"
+        begin, undo, done = (self._step(f"{verb} {name}") for verb in ("SAVEPOINT", "ROLLBACK TO SAVEPOINT", "RELEASE SAVEPOINT"))
+        return begin, [undo], done
+
+    def _step(self, statement: str) -> Step:
+        def run(link: Link) -> None:
+            cur, close = self._cursor(link, statement)
+            try:
+                cur.execute(statement)
+            finally:
+                close()
+
+        return statement, run
+
+    def _begin_step(self, link: Link) -> Optional[Step]:
+        begin = self._begins(link)
+        if begin:
+            return self._step(begin)
+        if getattr(link.raw, "autocommit", None) is not True:
+            return None
+
+        def run(link: Link) -> None:  # a connection opened with autocommit=True
+            link.raw.autocommit = False
+            link.switched = True
+
+        return "BEGIN", run
+
+    def _ended(self, end: Callable[[Link], Any]) -> Callable[[Link], None]:
+        def run(link: Link) -> None:
+            end(link)
+            if link.switched:
+                link.raw.autocommit = True
+                link.switched = False
+
+        return run
+
+    def _reader(self, link: Link) -> Any:
+        return link.raw.cursor()
+
+    def _read_query(self, link: Link, cur: Any, sql: str, params: Params) -> None:
+        _execute(cur, sql, params)
+
+    def _next_rows(self, link: Link, cur: Any, batch_size: int) -> list[dict[str, Any]]:
+        return _rows(cur, cur.fetchmany(batch_size))
+
+    def _end_reader(self, link: Link, cur: Any, finished: bool) -> None:
+        cur.close()
+        if finished:
+            self._after(link)
+
+    # -- pool -------------------------------------------------------------------------------
+    async def _discard(self, link: Link) -> None:
         self._open_count -= 1
-        try:
-            await asyncio.to_thread(conn.raw.close)
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            await self._call(link, link.raw.close)
 
     async def _open(self) -> None:
+        self._start_threads(self.pool_size + 1)
         self._slots = asyncio.Semaphore(self.pool_size)
         self._idle = []
         self._open_count = 0
         try:
-            await asyncio.to_thread(self._prepare)
+            await asyncio.wrap_future(self._threads.submit(self._prepare))
             for _ in range(self.min_size):
-                self._idle.append(await self._new())
+                raw = await self._connect(self._connect_raw)
+                self._open_count += 1
+                self._idle.append(Link(raw))
         except BaseException:
             await self._shutdown()
             raise
 
     async def _shutdown(self) -> None:
         idle, self._idle = self._idle, []
-        for conn in idle:
-            await self._discard(conn)
-        await asyncio.to_thread(self._release_shared)
+        self._open_count -= len(idle)
+        await self._close_links(idle)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await asyncio.wrap_future(self._threads.submit(self._release_shared))
+        await self._stop_threads()
 
     async def _checkout(self) -> DBAPIConnection:
         slots = self._slots
-        assert slots is not None
         if slots.locked():
             self.stats.waits += 1
         try:
-            await asyncio.wait_for(slots.acquire(), self.acquire_timeout)
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"no free connection in database {self.name!r} after {self.acquire_timeout}s") from None
+            if slots.locked():
+                async with asyncio.timeout(self.acquire_timeout):
+                    await slots.acquire()
+            else:
+                await slots.acquire()
+        except TimeoutError:
+            raise self._none_free(self.acquire_timeout) from None
+        if self._idle:
+            link = self._idle.pop()
+        else:
+            try:
+                call = self._threads.submit(self._connect_raw)
+                link = Link(await asyncio.wrap_future(call))
+            except asyncio.CancelledError:
+                if self._unwanted(call):
+                    slots.release()
+                else:  # the thread is still connecting: its place in the pool is free when it has finished
+                    self._background(self._connected_late(call, slots))
+                raise
+            except BaseException:
+                slots.release()
+                raise
+            self._open_count += 1
+        link.slots = slots
+        return DBAPIConnection(link, self)
+
+    async def _connected_late(self, call: Any, slots: asyncio.Semaphore) -> None:
         try:
-            if self._idle:
-                return self._idle.pop()
-            return await self._new()
-        except BaseException:
+            await _wait_for(call)
+        finally:
             slots.release()
-            raise
 
     async def _checkin(self, conn: DBAPIConnection) -> None:
+        link = conn._give_up()
+        if link.busy or link.undo or link.broken or link.temp is not None or not self._connected or self._may_be_open(link):
+            if link.left is not None and link.broken:
+                self._abort(link)
+            await self._clean_up(link, self._clean(link))
+        else:
+            self._keep(link)
+            link.slots.release()
+
+    def _may_be_open(self, link: Link) -> bool:
+        """Whether a transaction may be open: never hand one to the next request."""
+        return self.transactions and (link.depth > 0 or link.dirty or link.raw_read or bool(link.cursors))
+
+    async def _clean(self, link: Link) -> None:
         try:
-            if conn._broken or not self._connected:
-                await self._discard(conn)
-                return
-            if self.transactions and (conn._depth > 0 or conn._dirty):
-                # Never hand an open transaction to the next request.
-                try:
-                    await asyncio.to_thread(conn.raw.rollback)
-                except Exception:
-                    await self._discard(conn)
+            async with link.lock:
+                if link.left is not None:
+                    await self._settle_call(link)
+                if (link.broken and not self._only_copy) or link.slots is not self._slots or not self._connected:
+                    await self._discard(link)
                     return
-            conn._depth = 0
-            conn._dirty = False
-            self._idle.append(conn)
+                try:
+                    await self._settle(link)
+                    if self._may_be_open(link):
+                        await self._call(link, functools.partial(self._ended(self._rollback), link))
+                    await self._call(link, functools.partial(self._tidy, link))
+                except Exception:
+                    if not self._only_copy:
+                        await self._discard(link)
+                        return
+                    db_logger.warning("rollback failed on database %s", self.name, exc_info=True)
+            self._keep(link)
         finally:
-            if self._slots is not None:
-                self._slots.release()
+            link.slots.release()
+
+    def _keep(self, link: Link) -> None:
+        link.reset()
+        self._idle.append(link)
 
     async def _ping(self) -> bool:
         async with self.acquire() as conn:
@@ -388,7 +469,28 @@ class MySQLDatabase(DBAPIDatabase):
         self.connect_kwargs = settings
 
     def _connect_raw(self) -> Any:
-        return _need("pymysql", "mysql", "MySQLDatabase").connect(**self.connect_kwargs)
+        pymysql = _need("pymysql", "mysql", "MySQLDatabase")
+        if "read_timeout" in self.connect_kwargs or "defer_connect" in self.connect_kwargs or not hasattr(pymysql, "Connection"):
+            return pymysql.connect(**self.connect_kwargs)
+        # PyMySQL's connect_timeout covers opening the socket only. Without a limit on the sign-in that
+        # follows, a server that accepts connections and then stays silent would block this thread for good.
+        raw = pymysql.connect(**self.connect_kwargs, defer_connect=True)
+        raw._read_timeout = raw.connect_timeout
+        raw.connect()
+        raw._read_timeout = None
+        return raw
+
+    def _begins(self, link: Link) -> Optional[str]:
+        # With autocommit=True (or a server that decides so) no transaction is open yet.
+        autocommit = getattr(link.raw, "get_autocommit", None)
+        return self.begin_statement if callable(autocommit) and autocommit() else None
+
+    def _abort(self, link: Link) -> None:
+        # The thread is waiting for the server. Shut the socket under it, so that it stops now.
+        sock = getattr(link.raw, "_sock", None)
+        if isinstance(sock, socket.socket):
+            with contextlib.suppress(OSError):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
 
 def _odbc_value(value: Any) -> str:
@@ -466,6 +568,33 @@ class OracleDatabase(DBAPIDatabase):
         return _need("oracledb", "oracle", "OracleDatabase").connect(**self.connect_kwargs)
 
 
+_DUCKDB_SESSION = re.compile(r"(?i)^\s*(?:set|reset|use)\b|\btemp(?:orary)?\b")
+_DUCKDB_TEMPORARY = (
+    "SELECT 'TABLE', table_name FROM duckdb_tables() WHERE temporary "
+    "UNION ALL SELECT 'VIEW', view_name FROM duckdb_views() WHERE temporary AND NOT internal"
+)
+
+
+class _WholeResult:
+    """Reads a result at once. A DuckDB connection has one open result, which the next statement replaces."""
+
+    def __init__(self, raw: Any):
+        self.raw = raw
+        self.rows: Any = iter(())
+        self.description: Any = None
+
+    def execute(self, sql: str, *params: Any) -> None:
+        self.raw.execute(sql, *params)
+        self.description = self.raw.description
+        self.rows = iter(self.raw.fetchall())
+
+    def fetchmany(self, size: int) -> list[Any]:
+        return list(itertools.islice(self.rows, size))
+
+    def close(self) -> None:
+        self.rows = iter(())
+
+
 class DuckDBDatabase(DBAPIDatabase):
     """DuckDB, the in-process analytics database (``pip install 'py-cheema-api[duckdb]'``).
 
@@ -481,10 +610,56 @@ class DuckDBDatabase(DBAPIDatabase):
         self.path = path
         self.read_only = read_only
         self.config = dict(config or {})
+        self._only_copy = memory
 
     def _connect_raw(self) -> Any:
         duckdb = _need("duckdb", "duckdb", "DuckDBDatabase")
         return duckdb.connect(database=self.path, read_only=self.read_only, config=self.config)
+
+    # A DuckDB cursor is a connection of its own. That suits single statements, but what belongs to
+    # one connection (a transaction, a temporary table, a SET) has to run on ``raw`` itself.
+    def _on_raw(self, link: Link, sql: Any = "") -> bool:
+        if not callable(getattr(link.raw, "execute", None)):
+            return False
+        if link.temp is None and _DUCKDB_SESSION.search(str(sql)):
+            link.temp = self._temporary(link)
+        return link.depth > 0 or link.dirty or link.temp is not None
+
+    def _cursor(self, link: Link, sql: str) -> tuple[Any, Callable[[], Any]]:
+        if self._on_raw(link, sql):
+            return link.raw, lambda: None
+        link.target = cur = link.raw.cursor()
+        return cur, cur.close
+
+    def _step(self, statement: str) -> Step:
+        def run(link: Link) -> None:
+            raw = link.raw
+            (raw if callable(getattr(raw, "execute", None)) else raw.cursor()).execute(statement)
+
+        return statement, run
+
+    def _reader(self, link: Link) -> Any:
+        return _WholeResult(link.raw) if self._on_raw(link) else link.raw.cursor()
+
+    def _failed(self, link: Link, exc: BaseException) -> None:
+        """An error or an interrupted call leaves the connection as good as it was."""
+
+    def _rollback(self, link: Link) -> None:
+        try:
+            link.raw.rollback()
+        except Exception as exc:
+            if "no transaction is active" not in str(exc):
+                raise
+
+    def _temporary(self, link: Link) -> set[tuple[str, str]]:
+        return set(link.raw.execute(_DUCKDB_TEMPORARY).fetchall())
+
+    def _tidy(self, link: Link) -> None:
+        if link.temp is not None:  # drop what this request made, as the next one may use the same names
+            before, link.temp = link.temp, None
+            for kind, name in self._temporary(link) - before:
+                quoted = name.replace('"', '""')
+                link.raw.execute(f'DROP {kind} IF EXISTS temp."{quoted}"')
 
 
 class DatabricksSQLDatabase(DBAPIDatabase):
@@ -507,6 +682,10 @@ class DatabricksSQLDatabase(DBAPIDatabase):
                 self.connect_kwargs[key] = value
         self.connect_kwargs.update(connect_kwargs)
 
+    def _is_lost(self, exc: BaseException) -> bool:
+        # An expired session is a plain DatabaseError, and there is no rollback that would notice it.
+        return super()._is_lost(exc) or "SessionHandle" in str(exc)
+
     def _connect_raw(self) -> Any:
         return _need("databricks.sql", "databricks", "DatabricksSQLDatabase").connect(**self.connect_kwargs)
 
@@ -526,6 +705,8 @@ class SnowflakeDatabase(DBAPIDatabase):
         super().__init__(name=name, pool_size=pool_size, min_size=min_size, acquire_timeout=acquire_timeout, autocommits=True, begin="BEGIN", slow_query_ms=slow_query_ms)
         if "account" not in connect_kwargs:
             raise ValueError("SnowflakeDatabase needs account=")
+        if connect_kwargs.get("autocommit") is False:  # then a transaction is always open, as with MySQL
+            self.autocommits = False
         self.connect_kwargs = connect_kwargs
 
     def _connect_raw(self) -> Any:
