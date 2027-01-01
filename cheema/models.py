@@ -308,6 +308,7 @@ def _copied(value: Any) -> Any:
 
 
 def _is_large(value: Any) -> bool:
+    inner: Any
     waiting, found = [value], 0
     while waiting and found <= _LARGE_DEFAULT:
         value = waiting.pop()
