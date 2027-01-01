@@ -23,7 +23,12 @@ from typing import (
 )
 from uuid import UUID
 
-from .annotations import class_annotations, inherited_annotations, is_unresolved
+from .annotations import (
+    class_annotations,
+    inherited_annotations,
+    is_unresolved,
+    names_state,
+)
 from .errors import HTTPError
 from .pydantic_compat import is_pydantic_model_class, validate_pydantic_model
 
@@ -228,6 +233,8 @@ def _collect_model_validators(model_cls: type[Model]):
 
 
 _VALIDATOR_CACHE: Dict[type, Any] = {}
+# Validators of models that name something not defined yet: kept until more names exist.
+_PROVISIONAL: Dict[type, tuple[Any, Any]] = {}
 _TYPE_VALIDATORS: dict[type, dict[str, list[Any]]] = {}
 
 
@@ -268,6 +275,9 @@ def _fast_model(model_cls: type[Model]):
         pass
     if model_cls in _FAST_BUILDING:  # self-referential model: use the slow path
         return None
+    held = _PROVISIONAL.get(model_cls)
+    if held is not None and held[0] == names_state(model_cls):
+        return None  # no new names since its annotations were last read
     if any(is_unresolved(a) for a in _model_fields(model_cls).values()):
         return None  # ask again once the class it names exists
     _FAST_BUILDING.add(model_cls)
@@ -545,6 +555,9 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
 def compile_model_validator(model_cls: type[Model]):
     if model_cls in _VALIDATOR_CACHE:
         return _VALIDATOR_CACHE[model_cls]
+    held = _PROVISIONAL.get(model_cls)
+    if held is not None and held[0] == names_state(model_cls):
+        return held[1]
 
     annotations = _model_fields(model_cls)
     # A field that names a class defined later is not kept, or it would go unchecked for good.
@@ -675,6 +688,9 @@ def compile_model_validator(model_cls: type[Model]):
 
     if complete:
         _VALIDATOR_CACHE[model_cls] = validate
+        _PROVISIONAL.pop(model_cls, None)
+    else:
+        _PROVISIONAL[model_cls] = (names_state(model_cls), validate)
     return validate
 
 

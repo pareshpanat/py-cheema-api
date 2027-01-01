@@ -206,6 +206,11 @@ def class_annotations(cls: type, localns: Optional[Mapping[str, Any]] = None) ->
     return resolved
 
 
+def names_state(cls: type) -> tuple[int, int]:
+    """Changes when a name that ``cls`` could not look up may have become known."""
+    return len(_module_namespace(cls)), len(_CLASSES)
+
+
 def inherited_annotations(cls: type, localns: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Like `class_annotations`, including base classes (for dataclass fields)."""
     out: dict[str, Any] = {}
