@@ -2837,6 +2837,10 @@ class Cheema:
             prefix, root = mount.prefix, mount.root
             if path == prefix or path.startswith(prefix + "/"):
                 rel = path[len(prefix):].lstrip("/")
+                if "\x00" in rel:  # no file has such a name, and the file system raises on it
+                    if not misses:
+                        continue
+                    return self._error_response(404, "Not Found", path)
                 target = os.path.realpath(os.path.join(root, rel))
                 if not _within_root(target, root):
                     return self._error_response(403, "Forbidden", path)

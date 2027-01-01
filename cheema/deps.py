@@ -347,6 +347,7 @@ def compile_route_plan(handler: Callable, *, request_type):
 def _cast_single(raw: str, ann):
     if ann is inspect._empty or ann is None:
         return raw
+    accepts_text = get_origin(ann) in (Union, types.UnionType) and str in get_args(ann)
     ann = unwrap_optional(ann)
     try:
         if ann is str:
@@ -363,6 +364,8 @@ def _cast_single(raw: str, ann):
                 return False
             raise ValueError()
     except Exception:
+        if accepts_text:  # ``int | str``: text that isn't a number is still a str
+            return raw
         raise ValueError(f"invalid value '{raw}' for {ann}")
     return raw
 
