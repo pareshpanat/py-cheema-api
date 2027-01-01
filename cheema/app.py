@@ -42,6 +42,7 @@ from .annotations import (
     resolved_return,
     signature,
 )
+from .authz import _principal
 from .cache import (
     CacheBackend,
     MemoryCache,
@@ -118,6 +119,7 @@ from .pydantic_compat import (
 )
 from .request import Request, State, WebSocket
 from .response import (
+    APP_ENCODERS,
     EventSourceResponse,
     FileResponse,
     HTMLResponse,
@@ -3166,10 +3168,29 @@ class Cheema:
                         pass
             else:
                 self._security_checked = True
-        if self._security_refusal is not None and scope.get("type") in ("http", "websocket"):
+        if scope.get("type") not in ("http", "websocket"):
+            await self._asgi_app(scope, receive, send)
+            return
+        if self._security_refusal is not None:
             await self._send_refusal(scope, send)
             return
-        await self._asgi_app(scope, receive, send)
+        nested = "cheema.mcp_call" in scope
+        principal = _principal.get()
+        if not nested and "cheema.entered" not in scope:
+            # Servers can start a request in the context of the one before it on the connection.
+            scope["cheema.entered"] = True
+            if principal is not None:
+                _principal.set(None)
+        encoders, outer_encoders = self._json_encoders or None, APP_ENCODERS.get()
+        if encoders is not outer_encoders:
+            APP_ENCODERS.set(encoders)
+        try:
+            await self._asgi_app(scope, receive, send)
+        finally:
+            if encoders is not outer_encoders:
+                APP_ENCODERS.set(outer_encoders)
+            if nested and principal is not None:  # with none, the audit log names the user of the tool call
+                _principal.set(principal)
 
     async def _security_startup(self) -> None:
         self._security_checked = True
