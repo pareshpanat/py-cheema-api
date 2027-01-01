@@ -17,6 +17,7 @@ from .annotations import signature
 from .cache import MemoryCache
 from .logs import log_event
 from .problem import raw_error_body
+from .request import session_state, share_session
 from .security import api_key_headers
 
 HTTPMiddleware = Callable[..., Awaitable[Any]]
@@ -823,20 +824,26 @@ class SecurityHeadersMiddleware:
 class MemorySessionBackend:
     def __init__(self):
         self._store: dict[str, tuple[dict[str, Any], Optional[float]]] = {}
+        self._next_sweep = 0.0
 
     def get(self, session_id: str):
         item = self._store.get(session_id)
         if item is None:
             return None
         data, exp = item
-        if exp is not None and exp <= __import__("time").time():
+        if exp is not None and exp <= time.time():
             self._store.pop(session_id, None)
             return None
         return dict(data)
 
     def set(self, session_id: str, data: dict[str, Any], max_age: int):
-        exp = __import__("time").time() + int(max_age) if max_age > 0 else None
+        now = time.time()
+        exp = now + int(max_age) if max_age > 0 else None
         self._store[session_id] = (dict(data), exp)
+        # Most visitors never come back with their cookie, so their expired sessions are looked for, once a minute at most.
+        if now >= self._next_sweep:
+            self._store = {k: v for k, v in self._store.items() if v[1] is None or v[1] > now}
+            self._next_sweep = now + (min(60, int(max_age)) if max_age > 0 else 60)
 
     def delete(self, session_id: str):
         self._store.pop(session_id, None)
@@ -882,13 +889,17 @@ class SessionMiddleware:
         self.backend = backend
         self.session_id_bytes = int(session_id_bytes)
         self._keys = [secret_key.encode("utf-8")] + [k.encode("utf-8") for k in (secret_key_fallbacks or [])]
+        try:
+            self._sign("", self._keys[0])
+        except (TypeError, ValueError) as exc:  # known by name, but it can't sign here, such as shake_128
+            raise ValueError(f"unsupported signer_digest: {signer_digest}") from exc
         from .production import _note_secret
 
         _note_secret(self, secret_key, "SessionMiddleware secret_key")
 
     def _sign(self, value: str, key: bytes) -> str:
         msg = f"{self.signer_salt}.{value}".encode("utf-8")
-        return hmac.new(key, msg, getattr(hashlib, self.signer_digest)).hexdigest()
+        return hmac.new(key, msg, getattr(hashlib, self.signer_digest, self.signer_digest)).hexdigest()
 
     def _encode_token(self, value: str) -> str:
         signed = f"{value}.{int(time.time()):x}"
@@ -914,7 +925,10 @@ class SessionMiddleware:
         return value
 
     def _encode_payload(self, data: dict[str, Any]) -> str:
-        payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        try:
+            payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:  # half of a surrogate pair: only its JSON escape can be stored
+            payload = json.dumps(data, separators=(",", ":")).encode("ascii")
         b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
         return self._encode_token(b64)
 
@@ -931,7 +945,7 @@ class SessionMiddleware:
 
     def _cookie_value(self, scope_headers: list[tuple[bytes, bytes]] | None) -> str:
         headers = _headers_to_map(scope_headers)
-        raw = (headers.get("cookie") or [""])[-1]
+        raw = "; ".join(headers.get("cookie") or [])  # HTTP/2 clients may send several lines
         for item in raw.split(";"):
             item = item.strip()
             if not item or "=" not in item:
@@ -949,7 +963,7 @@ class SessionMiddleware:
             bits.append(f"Domain={self.domain}")
         if clear:
             bits.append("Max-Age=0")
-        else:
+        elif self.max_age > 0:  # otherwise the cookie lasts until the browser is closed
             bits.append(f"Max-Age={self.max_age}")
         if self.https_only:
             bits.append("Secure")
@@ -958,21 +972,42 @@ class SessionMiddleware:
         return "; ".join(bits).encode("latin1")
 
     def __call__(self, app: ASGIApp):
-        async def load(scope):
+        async def load(scope) -> bool:
+            """Put the session into the scope. Says whether the backend had one for the cookie."""
             token = self._cookie_value(scope.get("headers"))
-            scope["cheema.session_dirty"] = False
-            scope["cheema.session_clear"] = False
-            scope["cheema.session_rotate"] = False
+            loaded = None
             if self.backend is None:
-                scope["cheema.session"] = self._decode_payload(token) if token else {}
+                data = self._decode_payload(token) if token else {}
             else:
                 session_id = self._decode_token(token) if token else None
                 scope["cheema.session_id"] = session_id
                 if session_id:
                     loaded = await _call_maybe_await(self.backend.get, session_id)
-                    scope["cheema.session"] = dict(loaded or {})
-                else:
-                    scope["cheema.session"] = {}
+                data = dict(loaded or {})
+            state = scope.get("cheema.session_state")
+            if state is None or "data" in state:  # CSRFMiddleware makes an empty one, when it runs first
+                state = scope["cheema.session_state"] = {}
+            state.update(data=data, dirty=False, clear=False, rotate=False, csrf_new=False, changes=0)
+            share_session(scope, state)
+            return bool(loaded)
+
+        async def save(scope, state, had_data: bool) -> Optional[str]:
+            """Save a changed session and return the cookie value to send, or ``None`` to send none."""
+            if self.backend is None:
+                return self._encode_payload(state["data"])
+            sid = scope.get("cheema.session_id")
+            if sid and state["rotate"]:
+                await _call_maybe_await(self.backend.delete, sid)
+                sid = None
+            elif sid and had_data and not await _call_maybe_await(self.backend.get, sid):
+                # Signed out, or moved to a new id, by another request while this one ran: saving
+                # would make the old cookie work again.
+                return None
+            if not sid:
+                sid = secrets.token_urlsafe(self.session_id_bytes)
+                scope["cheema.session_id"] = sid
+            await _call_maybe_await(self.backend.set, sid, state["data"], self.max_age)
+            return self._encode_token(sid)
 
         async def wrapped(scope, receive, send):
             scope_type = scope.get("type")
@@ -986,31 +1021,21 @@ class SessionMiddleware:
                 await app(scope, receive, send)
                 return
 
-            await load(scope)
+            had_data = await load(scope)
 
             async def send_wrapper(msg):
                 if msg.get("type") == "http.response.start":
                     headers = list(msg.get("headers", []))
-                    if scope.get("cheema.session_clear"):
+                    state = session_state(scope)
+                    if state["clear"]:
                         sid = scope.get("cheema.session_id")
                         if self.backend is not None and sid:
                             await _call_maybe_await(self.backend.delete, sid)
                         headers.append((b"set-cookie", self._build_set_cookie("", clear=True)))
-                    elif scope.get("cheema.session_dirty"):
-                        session_data = scope.get("cheema.session") or {}
-                        if self.backend is None:
-                            cookie_val = self._encode_payload(session_data)
-                        else:
-                            sid = scope.get("cheema.session_id")
-                            if sid and scope.get("cheema.session_rotate"):
-                                await _call_maybe_await(self.backend.delete, sid)
-                                sid = None
-                            if not sid:
-                                sid = secrets.token_urlsafe(self.session_id_bytes)
-                                scope["cheema.session_id"] = sid
-                            await _call_maybe_await(self.backend.set, sid, session_data, self.max_age)
-                            cookie_val = self._encode_token(sid)
-                        headers.append((b"set-cookie", self._build_set_cookie(cookie_val, clear=False)))
+                    elif state["dirty"] or state["csrf_new"]:
+                        cookie_val = await save(scope, state, had_data)
+                        if cookie_val is not None:
+                            headers.append((b"set-cookie", self._build_set_cookie(cookie_val, clear=False)))
                     msg = dict(msg)
                     msg["headers"] = headers
                 await send(msg)
@@ -1052,7 +1077,7 @@ class CSRFMiddleware:
 
     def _cookie_value(self, scope_headers: list[tuple[bytes, bytes]] | None) -> str:
         headers = _headers_to_map(scope_headers)
-        raw = (headers.get("cookie") or [""])[-1]
+        raw = "; ".join(headers.get("cookie") or [])  # HTTP/2 clients may send several lines
         for item in raw.split(";"):
             item = item.strip()
             if not item or "=" not in item:
@@ -1080,7 +1105,8 @@ class CSRFMiddleware:
             method = scope.get("method", "GET").upper()
             path = scope.get("path", "")
 
-            session = scope.get("cheema.session") if self.use_session else None
+            state = session_state(scope)
+            session = (state["data"] if state is not None else scope.get("cheema.session")) if self.use_session else None
             session_token = None
             if isinstance(session, dict):
                 raw = session.get(self.session_key)
@@ -1097,10 +1123,16 @@ class CSRFMiddleware:
             if isinstance(session, dict):
                 if session.get(self.session_key) != token:
                     session[self.session_key] = token
-                    scope["cheema.session"] = session
-                    scope["cheema.session_dirty"] = True
-                    scope["cheema.session_clear"] = False
+                    if state is not None:
+                        # Not "dirty": a cached reply is kept from others only when the app changed the session.
+                        state.update(csrf_new=True, clear=False)
+                        share_session(scope, state)
+                    else:
+                        scope["cheema.session"] = session
+                        scope["cheema.session_dirty"] = True
+                        scope["cheema.session_clear"] = False
             scope["cheema.csrf_token"] = token
+            scope.setdefault("cheema.session_state", {})["csrf_read"] = False
 
             # A tool call the app's MCP endpoint makes to itself carries "cheema.mcp_call" in its
             # scope, which no HTTP client can set; it was checked when it reached the endpoint.

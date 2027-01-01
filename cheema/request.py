@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookies
 import json
 import math
+import re
+import sys
 import time
 from dataclasses import dataclass
 from tempfile import SpooledTemporaryFile
@@ -38,6 +41,110 @@ class State:
 
     def get(self, name: str, default: Any = None):
         return self._store.get(name, default)
+
+    def __copy__(self) -> "State":
+        other = State()
+        other._store.update(self._store)
+        return other
+
+
+def session_state(scope: dict) -> Optional[dict]:
+    """The session that ``SessionMiddleware`` loaded, shared by every copy of this scope.
+
+    A mounted app works on a copy, and so does the app behind some middleware, so a change marked
+    in the scope alone would never reach ``SessionMiddleware``. The scope's own ``cheema.session*``
+    keys are kept up to date for code that reads them, and a change written straight into them
+    counts too. ``None`` without ``SessionMiddleware``.
+    """
+    state = scope.get("cheema.session_state")
+    if state is None or "data" not in state:
+        return None
+    seen = scope.get("cheema.session_seen")
+    if seen is None or seen[0] != state["changes"]:
+        share_session(scope, state)  # changed through another copy
+        return state
+    now = (scope.get("cheema.session"), scope.get("cheema.session_dirty"), scope.get("cheema.session_clear"), scope.get("cheema.session_rotate"))
+    if now[0] is not seen[1] or now[1:] != seen[2:]:
+        state.update(data=now[0] if isinstance(now[0], dict) else {}, dirty=bool(now[1]), clear=bool(now[2]), rotate=bool(now[3]))
+        state["csrf_new"] = state["csrf_new"] and bool(now[1])
+        state["changes"] += 1
+        share_session(scope, state)
+    return state
+
+
+def share_session(scope: dict, state: dict) -> None:
+    """Write the shared session state into this scope's own keys."""
+    dirty = state["dirty"] or state["csrf_new"]
+    scope["cheema.session"] = state["data"]
+    scope["cheema.session_dirty"] = dirty
+    scope["cheema.session_clear"] = state["clear"]
+    scope["cheema.session_rotate"] = state["rotate"]
+    scope["cheema.session_seen"] = (state["changes"], state["data"], dirty, state["clear"], state["rotate"])
+
+
+def _change_session(scope: dict, data: dict, *, dirty: bool = True, clear: bool = False, rotate: Optional[bool] = None) -> None:
+    state = session_state(scope)
+    if state is not None:
+        state.update(data=data, dirty=dirty, clear=clear, csrf_new=state["csrf_new"] and not clear)
+        if rotate is not None:
+            state["rotate"] = rotate
+        state["changes"] += 1
+        share_session(scope, state)
+        return
+    scope["cheema.session"] = data
+    scope["cheema.session_dirty"] = dirty
+    scope["cheema.session_clear"] = clear
+    if rotate is not None:
+        scope["cheema.session_rotate"] = rotate
+
+
+def note_csrf_read(scope: dict) -> None:
+    """Remember that this reply may hold the visitor's CSRF token, so no cache keeps it for others."""
+    state = scope.get("cheema.session_state")
+    if state is not None:
+        state["csrf_read"] = True
+
+
+def _cookie_value(raw: str) -> str:
+    """Undo the quotes and escapes of a value ``set_cookie()`` wrote, and only of such a value."""
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return raw
+    value = http.cookies._unquote(raw)
+    return value if http.cookies._quote(value) == raw else raw
+
+
+def _parse_cookies(lines: list[str]) -> Dict[str, str]:
+    """All cookies of a request. HTTP/2 clients may spread them over several ``Cookie`` lines."""
+    out: Dict[str, str] = {}
+    for token in "; ".join(lines).split(";"):
+        token = token.strip()
+        if not token or "=" not in token:
+            continue
+        k, v = token.split("=", 1)
+        out[k.strip()] = _cookie_value(v.strip())
+    return out
+
+
+_PARAM_MARK = re.compile(r'\\["\\]|[";]')
+
+
+def _split_params(value: str) -> list[str]:
+    """Split a header value at each ``;`` that isn't inside quotes."""
+    if '"' not in value or ("\\" not in value and not any(";" in text for text in value.split('"')[1::2])):
+        return value.split(";")
+    parts: list[str] = []
+    start, quoted = 0, False
+    for m in _PARAM_MARK.finditer(value):
+        mark = m.group()
+        if mark == '"':
+            quoted = not quoted
+        elif mark == ";" and not quoted:
+            parts.append(value[start : m.start()])
+            start = m.end()
+    if quoted:  # a quote that is never closed, such as a name that ends in a backslash
+        return value.split(";")
+    return [*parts, value[start:]]
+
 
 def _parse_content_type(value: str):
     parts = [p.strip() for p in value.split(";") if p.strip()]
@@ -486,7 +593,10 @@ class Request:
     @property
     def csrf_token(self)->Optional[str]:
         token = self.scope.get("cheema.csrf_token")
-        return str(token) if token is not None else None
+        if token is None:
+            return None
+        note_csrf_read(self.scope)
+        return str(token)
 
     @property
     def headers(self)->Dict[str,str]:
@@ -542,6 +652,9 @@ class Request:
 
     @property
     def session(self) -> Dict[str, Any]:
+        state = session_state(self.scope)
+        if state is not None:
+            return state["data"]
         data = self.scope.setdefault("cheema.session", {})
         if not isinstance(data, dict):
             data = {}
@@ -549,16 +662,12 @@ class Request:
         return data
 
     def set_session(self, data: Dict[str, Any]):
-        self.scope["cheema.session"] = dict(data)
-        self.scope["cheema.session_dirty"] = True
-        self.scope["cheema.session_clear"] = False
+        _change_session(self.scope, dict(data))
 
     def set_session_value(self, key: str, value: Any):
         data = self.session
         data[key] = value
-        self.scope["cheema.session"] = data
-        self.scope["cheema.session_dirty"] = True
-        self.scope["cheema.session_clear"] = False
+        _change_session(self.scope, data)
 
     def rotate_session(self):
         """Give this visitor a new session id and keep their session data. Call it when someone signs in.
@@ -569,18 +678,24 @@ class Request:
         Without a backend the cookie holds the data itself and is re-issued on every change, so
         this only makes sure it is sent again.
         """
-        self.scope["cheema.session"] = dict(self.session)
-        self.scope["cheema.session_dirty"] = True
-        self.scope["cheema.session_clear"] = False
-        self.scope["cheema.session_rotate"] = True
+        _change_session(self.scope, dict(self.session), rotate=True)
 
     def clear_session(self):
-        self.scope["cheema.session"] = {}
-        self.scope["cheema.session_dirty"] = False
-        self.scope["cheema.session_clear"] = True
-        self.scope["cheema.session_rotate"] = False
+        _change_session(self.scope, {}, dirty=False, clear=True, rotate=False)
 
-    async def stream(self, receive):
+    def _receiver(self, receive):
+        """What to read the body with: ``receive``, or the one the app is answering this request with."""
+        receive = receive or self.scope.get("cheema.receive")
+        if receive is None:
+            raise RuntimeError("the request body can't be read here without the ASGI receive function: pass it in")
+        if self._form_streamed:
+            raise RuntimeError(
+                "the request body was already read as a multipart form, which isn't kept: "
+                "call body() before the form is read, or use the form"
+            )
+        return receive
+
+    async def stream(self, receive=None):
         if self._body is not None:
             yield self._body
             return

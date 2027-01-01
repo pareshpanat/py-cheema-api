@@ -18,7 +18,7 @@ from urllib.request import urlopen
 
 from .deps import Form
 from .errors import HTTPError
-from .request import Request
+from .request import Request, note_csrf_read
 
 MAX_AUTH_HEADER_BYTES = 8192
 
@@ -745,6 +745,7 @@ def oauth2_client_credentials(
 def csrf_token(req: Request, *, auto_error: bool = True) -> Optional[str]:
     token = req.scope.get("cheema.csrf_token")
     if isinstance(token, str) and token:
+        note_csrf_read(req.scope)
         return token
     if auto_error:
         raise HTTPError(500, "CSRF middleware is not configured")
