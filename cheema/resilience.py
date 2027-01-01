@@ -799,6 +799,16 @@ class CircuitBreaker:
 # --------------------------------------------------------------------------- bulkhead
 
 
+# Streams that hold a slot until they end.
+_holding: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def holds_slot(stream: Any) -> bool:
+    """Whether ``stream`` came from a ``@bulkhead`` function with ``yield``. The app stops such a
+    stream once its client has left, as an endless one would keep its slot for good."""
+    return isinstance(stream, (types.GeneratorType, types.AsyncGeneratorType)) and stream in _holding
+
+
 class Bulkhead:
     """Let at most ``max_concurrent`` calls run at once.
 
@@ -807,7 +817,7 @@ class Bulkhead:
     of 0 fails straight away, which keeps a slow dependency from tying up
     every worker. Use it as a decorator, with ``with`` / ``async with``, or via
     ``bulkhead()``. It is safe to share across threads and event loops. A function
-    with ``yield`` holds its slot until its stream ends.
+    with ``yield`` holds its slot until its stream ends; as a reply, that is also when the client leaves.
     """
 
     def __init__(self, max_concurrent: int, *, max_wait: float = 0.0, name: Optional[str] = None):
@@ -925,7 +935,10 @@ class Bulkhead:
                 if held:
                     self.release()
 
-            return _until_done(func, result, end, begin=None if held else begin)
+            guarded = _until_done(func, result, end, begin=None if held else begin)
+            if yields:
+                _holding.add(guarded)
+            return guarded
 
         wrapper.bulkhead = self  # type: ignore[attr-defined]
         if yields:

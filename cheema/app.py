@@ -119,6 +119,7 @@ from .pydantic_compat import (
     validate_pydantic_model,
 )
 from .request import Request, State, WebSocket
+from .resilience import holds_slot
 from .response import (
     APP_ENCODERS,
     EventSourceResponse,
@@ -3517,6 +3518,8 @@ class Cheema:
         if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
             return None
         wanted = resp.stop_on_disconnect
+        if wanted is None and (holds_slot(resp.content) or holds_slot(req.scope.get("cheema.handler_result"))):
+            wanted = True
         # A quiet event stream sends only pings, so nothing else would ever end it once its client
         # has gone, and it would hold its request slot for good.
         pings = 0.0

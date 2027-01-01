@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import time
 import warnings
 
 import pytest
@@ -139,8 +140,13 @@ def test_bulkhead_limits_a_streaming_route():
         async def send(message):
             sent.append(message)
 
+        events = [{"type": "http.request", "body": b"", "more_body": False}]
+
         async def receive():
+            if events:
+                return events.pop()
             await asyncio.sleep(5)
+            return {"type": "http.disconnect"}
 
         await app({"type": "http", "method": "GET", "path": "/n", "headers": [], "query_string": b""}, receive, send)
 
@@ -400,3 +406,64 @@ def test_retry_warns_about_functions_with_yield():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         retry(lambda: 1)
+
+
+@pytest.mark.parametrize("kind, wrapped", [("async", False), ("async", True), ("plain", False)])
+def test_an_endless_reply_gives_its_slot_back_when_the_client_leaves(kind, wrapped):
+    from cheema import StreamingResponse
+
+    app = Cheema()
+    guard = bulkhead(1, name=f"endless-{kind}-{wrapped}")
+
+    if kind == "async":
+        async def ticks():
+            while True:
+                yield {"n": 1} if not wrapped else b"x"
+                await asyncio.sleep(0.01)
+    else:
+        def ticks():
+            while True:
+                yield {"n": 1}
+                time.sleep(0.01)
+    guarded = guard(ticks)
+    if wrapped:
+        @app.get("/ticks")
+        async def page():
+            return StreamingResponse(guarded())
+    else:
+        app.get("/ticks")(guarded)
+
+    async def visit(stay):
+        gone = asyncio.Event()
+        sent = []
+        asked = False
+
+        async def receive():
+            nonlocal asked
+            if not asked:
+                asked = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "GET", "path": "/ticks", "query_string": b"", "headers": [], "http_version": "1.1"}
+        task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.sleep(stay)
+        active = guard.active
+        gone.set()
+        await asyncio.wait_for(task, 5)
+        return sent[0]["status"], active
+
+    async def main():
+        for _ in range(3):
+            assert await visit(0.1) == (200, 1)
+            for _ in range(100):  # a plain generator first finishes the step it is in
+                if guard.active == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert guard.active == 0
+
+    asyncio.run(main())
