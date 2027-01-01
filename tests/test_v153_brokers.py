@@ -134,6 +134,23 @@ def test_stop_timeout_cuts_a_handler_that_takes_too_long():
     assert SQSBroker(stop_timeout=5).stop_timeout == AzureServiceBusBroker("c", stop_timeout=5).stop_timeout == 5.0
 
 
+def test_a_handler_can_stop_its_own_broker():
+    async def scenario():
+        broker, stopped = MemoryBroker(), asyncio.Event()
+
+        @broker.subscriber("q")
+        async def handle(data):
+            await broker.stop()
+            stopped.set()
+
+        async with broker:
+            await broker.start()
+            await broker.publish("q", 1)
+            await asyncio.wait_for(stopped.wait(), 2)
+
+    run(scenario())
+
+
 def test_a_second_queue_broker_or_broadcast_with_the_same_name_gives_a_warning(recwarn):
     app = Cheema()
     queue = app.add_job_queue(JobQueue())

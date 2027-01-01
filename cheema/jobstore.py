@@ -198,14 +198,15 @@ class MemoryJobStore:
                 j for j in self._jobs.values()
                 if (j.status == "queued" and j.run_at <= now) or (j.status == "running" and (j.lease_until or 0) < now)
             ]
-            if names is not None:
-                mine = [j for j in due if not _for_others(j, names, now)]
-                for name in {j.name for j in due} - {j.name for j in mine}:
-                    _note_waiting(self._waiting, name)
-                due = mine
             if not due:
                 return None
             job = min(due, key=lambda j: (j.run_at, j.created_at))
+            if _for_others(job, names, now):
+                _note_waiting(self._waiting, job.name)
+                due = [j for j in due if not _for_others(j, names, now)]
+                if not due:
+                    return None
+                job = min(due, key=lambda j: (j.run_at, j.created_at))
             job.status = "running"
             job.attempts += 1
             job.lease_until = lease_until

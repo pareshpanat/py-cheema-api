@@ -215,12 +215,17 @@ def test_timeout_covers_a_coroutine_that_a_plain_callable_returns():
         s.add(lambda: refresh(5), Every(3600), name="slow", timeout=0.05)
         s.add(lambda: refresh(0), Every(3600), name="quick", timeout=5)
         s.add(lambda: refresh(0.01), Every(3600), name="no limit")
+
+        async def hands_back():
+            return refresh(0.02)
+
+        s.add(hands_back, Every(3600), name="async")
         began = time.perf_counter()
-        statuses = [await s.run_now(n) for n in ("slow", "quick", "no limit")]
+        statuses = [await s.run_now(n) for n in ("slow", "quick", "no limit", "async")]
         return statuses, done, time.perf_counter() - began
 
     statuses, done, took = run(main())
-    assert statuses == ["timed_out", "succeeded", "succeeded"] and done == [0, 0.01] and took < 2
+    assert statuses == ["timed_out", "succeeded", "succeeded", "succeeded"] and done == [0, 0.01, 0.02] and took < 2
 
 
 def test_a_paused_job_does_not_run_at_start():

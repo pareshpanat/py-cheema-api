@@ -170,20 +170,24 @@ class Broker:
         tasks, self._tasks = self._tasks, []
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.stop_timeout
-        waiting = set(tasks)
-        while waiting:
-            now = loop.time()
-            # A consumer that has just run a handler may still have to acknowledge the message.
-            busy = {t for t in waiting if now < deadline and (t in self._in_hand or self._handled_at.get(t, 0.0) > now - 1.0)}
-            for task in waiting - busy:
+        waiting = set(tasks) - {asyncio.current_task()}  # a handler may be the one that stops us
+        try:
+            while waiting:
+                now = loop.time()
+                # A consumer that has just run a handler may still have to acknowledge the message.
+                busy = {t for t in waiting if now < deadline and (t in self._in_hand or self._handled_at.get(t, 0.0) > now - 1.0)}
+                for task in waiting - busy:
+                    task.cancel()
+                waiting = (await asyncio.wait(busy, timeout=0.05))[1] if busy else set()
+        finally:
+            for task in tasks:
                 task.cancel()
-            waiting = (await asyncio.wait(busy, timeout=0.05))[1] if busy else set()
+            self._stopping = False
         for task in tasks:
             try:
                 await task
             except BaseException:
                 pass
-        self._stopping = False
 
     @contextmanager
     def _holding(self) -> Iterator[None]:
