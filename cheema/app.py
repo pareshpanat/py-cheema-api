@@ -33,6 +33,7 @@ from urllib.parse import quote
 from .annotations import (
     has_later_names,
     is_unresolved,
+    later_fields,
     namespace_size,
     resolve_name,
     resolved_return,
@@ -509,6 +510,12 @@ def _sri_attrs(url: str) -> str:
     return f' integrity="{digest}" crossorigin="anonymous"' if digest else ""
 
 
+def _describe_later(what: str, ann: Any) -> str:
+    """How a warning names what can't be looked up: the fields, when the type itself is known."""
+    fields = later_fields(ann)
+    return f"type of {', '.join(fields)} (used by the {what})" if fields else f"{what} {ann!r}"
+
+
 def _wraps_an_app(mw: Any) -> bool:
     """True for an ASGI middleware, ``mw(app)``, which can't take ``(request, call_next)``."""
     if isinstance(mw, type):
@@ -828,7 +835,7 @@ class Cheema:
     def _warn_later(self, item: "_Unsettled", later: list[str]) -> None:
         warnings.warn(
             f"{getattr(item.fn, '__qualname__', item.fn)}: cannot resolve the {', '.join(later)}; "
-            "it will not be validated or filtered. Import the type at runtime (not only under TYPE_CHECKING), "
+            "what it names will not be validated or filtered. Import the type at runtime (not only under TYPE_CHECKING), "
             "and define it at module level.",
             stacklevel=2,
         )
@@ -962,17 +969,17 @@ class Cheema:
             if model is None and self.response_model_from_annotation:
                 returns = resolved_return(fn, localns)
                 if has_later_names(returns):
-                    later.append(f"return annotation {returns!r}")
+                    later.append(_describe_later("return annotation", returns))
                 if not is_unresolved(returns) and wraps_model(returns):
                     model, derived = returns, True
             elif model is not None and self.resolve_later_response_models:
                 if is_unresolved(model):
                     model = resolve_name(model, fn, localns)
                 if has_later_names(model):
-                    later.append(f"response_model {model!r}")
+                    later.append(_describe_later("response_model", model))
             prepare_annotations(localns, calls=[fn, *(d.call for d in explicit_dependencies)], types_=[model])
             specs,sig=compile_route_plan(fn, request_type=Request)
-            later.extend(f"parameter {p.name!r} ({p.annotation!r})" for p in specs if p.kind in ("auto", "param") and has_later_names(p.annotation))
+            later.extend(_describe_later(f"parameter {p.name!r}", p.annotation) for p in specs if p.kind in ("auto", "param") and has_later_names(p.annotation))
             if explicit_dependencies:
                 specs = [*_dependency_specs(explicit_dependencies), *specs]
             path_params=_path_param_names(path)
@@ -1199,7 +1206,7 @@ class Cheema:
             def plan(fn: Handler, localns: Any):
                 prepare_annotations(localns, calls=[fn, *(d.call for d in explicit_dependencies)])
                 specs, sig = compile_route_plan(fn, request_type=WebSocket)
-                later = [f"parameter {p.name!r} ({p.annotation!r})" for p in specs if p.kind in ("auto", "param") and has_later_names(p.annotation)]
+                later = [_describe_later(f"parameter {p.name!r}", p.annotation) for p in specs if p.kind in ("auto", "param") and has_later_names(p.annotation)]
                 if explicit_dependencies:
                     specs = [*_dependency_specs(explicit_dependencies), *specs]
                 return specs, sig, later
