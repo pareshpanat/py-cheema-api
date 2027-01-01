@@ -22,7 +22,7 @@ from typing import (
     Sequence,
     Union,
 )
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .base import db_logger
 from .extras import _need
@@ -451,10 +451,50 @@ def _parse_url(url: str, scheme: str) -> dict[str, Any]:
     return out
 
 
+def _flag(value: str) -> bool:
+    text = value.strip().lower()
+    if text not in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+        raise ValueError(value)
+    return text in ("1", "true", "yes", "on")
+
+
+# Options a MySQL URL may carry. Those that change what statements do (charset, sql_mode...) were
+# never read from it, and starting now could change how a working app's data is stored.
+_MYSQL_URL_OPTIONS: dict[str, Callable[[str], Any]] = {
+    "connect_timeout": int,
+    "read_timeout": int,
+    "write_timeout": int,
+    "unix_socket": str,
+    "ssl_ca": str,
+    "ssl_cert": str,
+    "ssl_key": str,
+    "ssl_disabled": _flag,
+    "ssl_verify_cert": _flag,
+    "ssl_verify_identity": _flag,
+}
+
+
+def _mysql_url_options(url: str) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    unused: list[str] = []
+    for key, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        if key == "charset" and value.lower() == "utf8mb4":
+            continue
+        try:
+            options[key] = _MYSQL_URL_OPTIONS[key](value)
+        except (KeyError, ValueError):
+            unused.append(key)
+    if unused:
+        names = ", ".join(unused)
+        db_logger.warning("these options in the MySQL URL have no effect: %s; pass them to MySQLDatabase() as keyword arguments", names, extra={"event": "db.url_options_ignored"})
+    return options
+
+
 class MySQLDatabase(DBAPIDatabase):
     """MySQL and MariaDB through PyMySQL (``pip install 'py-cheema-api[mysql]'``).
 
-    Pass a URL (``mysql://user:password@host:3306/app``) or PyMySQL's own keyword arguments.
+    Pass a URL (``mysql://user:password@host:3306/app``) or PyMySQL's own keyword arguments. The URL
+    may end in ``?ssl_ca=...``, ``connect_timeout`` and the other TLS, timeout and socket options.
     Placeholders are ``%s`` or ``%(name)s``; nested transactions use savepoints.
     """
 
@@ -465,6 +505,7 @@ class MySQLDatabase(DBAPIDatabase):
         settings: dict[str, Any] = {"charset": "utf8mb4"}
         if url:
             settings.update(_parse_url(url, "mysql"))
+            settings.update(_mysql_url_options(url))
         settings.update(connect_kwargs)
         self.connect_kwargs = settings
 
