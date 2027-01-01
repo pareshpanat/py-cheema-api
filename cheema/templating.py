@@ -1,4 +1,4 @@
-"""Optional Jinja2 templates, in the style of FastAPI's ``Jinja2Templates``.
+"""Optional Jinja2 templates, in the style of ``Jinja2Templates`` in Starlette-based apps.
 
 Install with ``pip install "py-cheema-api[templates]"``. The core package keeps working
 without Jinja2; it is imported only when ``Jinja2Templates`` is created.
@@ -42,11 +42,27 @@ def _content_type(media_type: str) -> bytes:
     return media_type.encode("latin1")
 
 
+# Templates whose text is not markup, where ``&amp;`` in place of ``&`` would be wrong.
+_PLAIN_TEXT = (".txt", ".md", ".rst", ".csv", ".tsv", ".json", ".js", ".css", ".yaml", ".yml", ".toml", ".ini", ".sql")
+
+
+def _autoescape(name: Optional[str]) -> bool:
+    """Escape values in every template but plain text ones: a reply is HTML whatever the file is called."""
+    base = (name or "").lower()
+    for ending in (".jinja2", ".jinja", ".j2"):
+        base = base.removesuffix(ending)
+    return not base.endswith(_PLAIN_TEXT)
+
+
 class Jinja2Templates:
     """Render Jinja2 templates into HTML responses.
 
     ``url_for(name, **path_params)`` is available inside every template and resolves
     routes through the current request, so pass ``request`` to ``TemplateResponse``.
+
+    Values are HTML-escaped, except in templates named as plain text (``.txt``, ``.md``,
+    ``.csv``, ``.json``, ``.js``, ``.css`` and a few more, with or without ``.j2``). Pass
+    ``autoescape=`` to decide that yourself; an ``env=`` of your own is left as it is.
     """
 
     def __init__(
@@ -61,7 +77,7 @@ class Jinja2Templates:
         if (directory is None) == (env is None):
             raise ValueError("pass exactly one of directory= or env=")
         if env is None:
-            env_options.setdefault("autoescape", jinja2.select_autoescape())
+            env_options.setdefault("autoescape", _autoescape)
             env = jinja2.Environment(loader=jinja2.FileSystemLoader(directory), **env_options)
         self.env = env
         self.context_processors = list(context_processors or [])
@@ -111,7 +127,7 @@ class Jinja2Templates:
         if getattr(self.env, "is_async", False):
             raise RuntimeError("use await templates.TemplateResponseAsync(...) with an async Jinja2 environment")
         content = template.render(merged)
-        return _TemplateResponse(template, merged, content, status=status_code, headers=_encode_headers(headers), media_type=media_type, background=background)
+        return _TemplateResponse(template, merged, content, status=status_code, headers=headers, media_type=media_type, background=background)
 
     async def TemplateResponseAsync(
         self,
@@ -134,14 +150,4 @@ class Jinja2Templates:
             content = await template.render_async(merged)
         else:
             content = template.render(merged)
-        return _TemplateResponse(template, merged, content, status=status_code, headers=_encode_headers(headers), media_type=media_type, background=background)
-
-
-def _encode_headers(headers: Any):
-    if headers is None:
-        return None
-    items = headers.items() if isinstance(headers, Mapping) else headers
-    out = []
-    for k, v in items:
-        out.append((k if isinstance(k, bytes) else str(k).lower().encode("latin1"), v if isinstance(v, bytes) else str(v).encode("latin1")))
-    return out
+        return _TemplateResponse(template, merged, content, status=status_code, headers=headers, media_type=media_type, background=background)
