@@ -170,6 +170,23 @@ Documentation: https://pycheemaapi.devconsole.org/
   default) ended after the ping. It now stays open. A `TimeoutError` raised by the generator is
   now an error, not a ping.
 - A stream whose content never waits no longer holds up other requests once its client has left.
+- A client that left while sending its body froze the whole server, and a cut-off upload reached the
+  handler as a shorter file. Both are now a `400`.
+- The response caches could give one caller another's reply: requests with an API key header were
+  cached for everyone, `ResponseCacheMiddleware` ignored the host and `Accept-Encoding`, and
+  `Cache-Control`, `Set-Cookie` and `Vary` set through `response: Response` on a `cache=` route
+  were not looked at.
+- `check_sql(tables=...)` could be passed by naming a table another way, such as `"users"`,
+  `(users)` or `TABLE users`.
+- `app.use(GZipMiddleware())` and the app's other ASGI middleware made every request a `500`.
+- `GZipMiddleware`, `CompressionMiddleware` and `ResponseCacheMiddleware` held a stream back until
+  it ended. The compression ones also compressed `206` range replies.
+- Two models with the same name shared one schema in OpenAPI and MCP.
+- A client could set a `ClassVar` of a `Model`, and one without a value was a required field.
+- A route's `max_file_size=` didn't let a file over `max_body_bytes` (1 MB) in.
+- `int | str` parameters refused text, a NUL in a static file path was a `500`, and so was an MCP
+  request holding a number with thousands of digits.
+- A `Model` that names something never defined is no longer rebuilt for every nested value.
 - A request body class defined after its route is read and validated. It was taken for a query
   parameter, so every request got a `422`.
 - `response_model="User"`, `list["User"]` and models that name a class defined later now filter and
@@ -186,6 +203,19 @@ Documentation: https://pycheemaapi.devconsole.org/
 - A parameter whose class is defined later is now validated and converted like any other. Values
   that don't fit are a `422`.
 - The "cannot resolve" warning comes when the app is first used, not at the decorator.
+- The caches no longer store replies to requests with `x-api-key` or a header given to
+  `api_key_auth()`. Where such a reply is the same for everyone, use
+  `RouteCache(skip_authorized=False)` or `ResponseCacheMiddleware(private_headers=())`. A route
+  whose `vary=` names the header is still cached per key.
+- `ResponseCacheMiddleware` keeps one entry per host and `Accept-Encoding`. A `cache=` route no
+  longer stores a reply marked private, or with a cookie, through `response: Response`, by the
+  handler or a dependency.
+- `check_sql()` refuses more: quoted names that aren't allowed, dollar quoting, `nextval` and text
+  that SQL dialects read differently. `check_sql(..., strict=False)` checks as 1.4.0 did.
+- A request can't set a `ClassVar` of a `Model`. `model_config = {"class_var_fields": True}` makes
+  it a field again.
+- A route with `max_file_size=` takes uploads of that size. Set `max_body_bytes=` on the route to
+  keep a lower cap.
 
 ### v1.4.0
 

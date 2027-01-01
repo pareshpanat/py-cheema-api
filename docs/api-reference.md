@@ -369,7 +369,7 @@ Each of these can change how a working app answers, so each is off until you swi
 
 ### Route options
 
-- `max_body_bytes=` and `max_file_size=` raise or lower the limits for one route, such as an upload.
+- `max_body_bytes=` and `max_file_size=` raise or lower the limits for one route, such as an upload. A `max_file_size=` above `max_body_bytes` lifts the route's body limit for multipart uploads, unless the route sets its own `max_body_bytes=`.
 - `response_model_include=`, `response_model_exclude=` (top-level field names), `response_model_exclude_unset=` and `response_model_exclude_none=`.
 
 ## 2. Request and WebSocket API
@@ -722,6 +722,8 @@ def me():
 
 Request bodies and the OpenAPI schema use only the model's own fields unless you set `model_config = {"inherit_fields": True}` on the model or a parent. Parent fields are then validated, required when they have no default, and listed in the schema. With `False`, parent fields are ignored in replies too.
 
+A `ClassVar` on a `Model` belongs to the class: a request can't set it, and one with no value isn't a field. `model_config = {"class_var_fields": True}` makes it an ordinary field, as before 1.4.1.
+
 Without `True`, parent fields are copied into a `response_model=User` reply as returned: they are not validated, and field validators don't run on them.
 
 ### Classes named before they are defined
@@ -825,7 +827,7 @@ See [Sign-in security](login-security.md).
 - `SecurityFinding(code, level, message, fix, items)`: one result of `app.security_report()`; `level` is `"error"` or `"warning"`.
 - `InsecureSettingsError`: raised at startup in production with `startup_check="refuse"` when a finding is an error; `findings` lists them.
 - `rate_limit_key(scope)`: a `RateLimitMiddleware` key with one bucket per `Authorization` token (hashed) and per IP address for anonymous callers.
-- `cheema.llm`: `untrusted()`, `UNTRUSTED_NOTICE`, `check_sql()`, `safe_argv()`, `check_url()`, `safe_html()`, `redact_secrets()`, `redact_value()` and `LLMOutputError`, for apps that call a language model.
+- `cheema.llm`: `untrusted()`, `UNTRUSTED_NOTICE`, `check_sql(sql, *, tables=None, max_length=10000, strict=True)`, `safe_argv()`, `check_url()`, `safe_html()`, `redact_secrets()`, `redact_value()` and `LLMOutputError`, for apps that call a language model.
 - `cheema.outbound`: `fetch(url, *, method="GET", headers=None, body=None, timeout=10.0, max_bytes=5000000, max_redirects=5, allowed_hosts=None, schemes=("https", "http"), allow_private=False, context=None)`, `afetch(...)`, `check_address(ip)`, `OutboundResponse` and `OutboundBlocked`.
 - `cheema.webhooks`: `verify_webhook(secret, *, scheme="hmac-sha256", tolerance=300.0, header=None, timestamp_header=None, id_header=None, replay_cache=None, max_seen=100000)` (schemes `hmac-sha256`, `stripe`, `github`, `slack`, `standard`) and `sign_webhook(secret, body, *, scheme=..., timestamp=None, delivery_id="msg_1")`.
 - `cheema.uploads`: `detect_type(source)`, `check_upload(upload, *, allowed=None, max_bytes=None, archives=True, max_files=1000, max_total_size=100000000, max_ratio=100.0)`, `check_archive(source, ...)` and `safe_filename(name, *, default="file", max_length=120)`.
@@ -857,13 +859,13 @@ def token(form: OAuth2PasswordRequestForm = Depends()):
 
 ## 7. Middleware
 
-Add middleware via `app.use(...)` or `app.use_asgi(...)`.
+Add middleware via `app.use(...)` for a `middleware(request, call_next)`, or `app.use_asgi(...)` for the classes below. `app.use()` also takes one of these and adds it the same way.
 
 - `CORSMiddleware(allow_origins=None, allow_methods=None, allow_headers=None, expose_headers=None, allow_credentials=False, max_age=600, allow_origin_regex=None)`: with no `allow_origins`, any origin is allowed unless `allow_origin_regex` is set; then only origins the regex matches are. `allow_credentials=True` needs explicit origins or a regex and raises `ValueError` with `*`, because any website could otherwise read a signed-in user's responses.
 - `GZipMiddleware(minimum_size=500)`
 - `CompressionMiddleware(minimum_size=500, prefer=None, brotli_quality=5, gzip_level=6, deflate_level=6)`
 - `RateLimitMiddleware(max_requests=60, window_seconds=60, key_fn=None, include_headers=True, max_keys=100000)`: keeps at most `max_keys` counters, dropping finished windows first and then the oldest keys.
-- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None)`: requests with an `Authorization` or `Cookie` header are passed through uncached, and responses with `Cache-Control: no-store` or `private`, or a `Set-Cookie` header, are not stored.
+- `ResponseCacheMiddleware(ttl_seconds=10.0, *, methods=None, key_func=None, max_entries=1024, cache_statuses=None, cache=None, private_headers=None)`: requests with an `Authorization` or `Cookie` header are passed through uncached, as are those with `x-api-key` or a header given to `api_key_auth()` (`private_headers=` names other headers, and `()` caches them). Streams, and responses with `Cache-Control: no-store` or `private` or a `Set-Cookie` header, are not stored. The default key holds the method, path, query, host, `Accept` and `Accept-Encoding`. An app that reads its callers' identity from any other header must not use this cache for those routes.
 - `MemoryCache(max_entries=1024, sweep_interval=None, clock=time.monotonic)`: in-process cache shared by `ResponseCacheMiddleware` and your code. Async `get(key, default=None)`, `set(key, value, ttl=None, tags=None)`, `delete`, `clear`, `get_or_set(key, factory, ttl=None, tags=None)`, `invalidate(tag=None, tags=None, prefix=None)` (returns the number removed) and `sweep()`; sync `stats()`. When full it drops expired entries first, then the least recently used one. `get_or_set` runs the factory once per key while other callers for the same key wait for its result (an error reaches all of them and is not cached). Expired entries are removed when read, when the cache is full, by `sweep()`, and every `sweep_interval` seconds during writes if set. `stats()` returns `hits`, `misses`, `sets`, `evictions`, `expirations`, `size`, `max_entries` and `tags`.
 - `TrustedHostMiddleware(allowed_hosts)`
 - `SecurityHeadersMiddleware(hsts_max_age=31536000, hsts_include_subdomains=False, frame_options="DENY", referrer_policy="strict-origin-when-cross-origin", content_type_options="nosniff", cross_origin_opener_policy="same-origin", permissions_policy="camera=(), microphone=(), geolocation=(), payment=()", json_csp="default-src 'none'; frame-ancestors 'none'", no_store_when_authorized=True)`: adds each header the response doesn't set already (`None` leaves one out). HSTS goes on HTTPS requests only, the CSP on JSON responses only, and `Cache-Control: no-store` on replies to requests with an `Authorization` header. `SecurityPolicy(headers=True)` adds it in production mode.
