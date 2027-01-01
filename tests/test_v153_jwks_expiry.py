@@ -6,11 +6,11 @@ import time
 
 import pytest
 
-jwt = pytest.importorskip("jwt")
 try:
+    import jwt
     from cryptography.hazmat.primitives.asymmetric import ec
 except ImportError:
-    pytest.skip("needs cryptography", allow_module_level=True)
+    pytest.skip("needs PyJWT and cryptography", allow_module_level=True)
 
 from cheema import (  # noqa: E402
     Cheema,
