@@ -10,7 +10,17 @@ import time
 
 import pytest
 
-from cheema import Cheema, Depends, Header, HTTPError, jwt_auth, require_scopes
+from cheema import (
+    APIRouter,
+    Cheema,
+    Depends,
+    Header,
+    HTTPError,
+    jwt_auth,
+    oauth2_bearer,
+    require_roles,
+    require_scopes,
+)
 from cheema.mcp import MemoryOAuthStore, OAuthSignIn, SQLiteOAuthStore
 from cheema.testing import TestClient
 
@@ -61,6 +71,17 @@ def test_app_wide_dependencies_dont_hide_where_to_sign_in():
     assert asked == ["", "k", "closed"]
 
 
+def test_an_app_wide_sign_in_of_the_endpoints_own():
+    sign_in = OAuthSignIn(resource_url=f"{BASE}/mcp", secret=SECRET, authenticate=lambda u, p: {"sub": u})
+    app = Cheema(dependencies=[Depends(sign_in.auth)])
+    app.add_mcp("/mcp", oauth=sign_in)
+    client = TestClient(app)
+    refused = rpc(client)
+    assert refused.status_code == 401 and "resource_metadata=" in refused.headers["www-authenticate"]
+    for path in ("/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server/mcp"):
+        assert client.get(path).status_code == 200, path
+
+
 def test_app_wide_dependencies_still_guard_an_endpoint_without_sign_in():
     async def key(x_key: str = Header(default="")):
         if x_key != "k":
@@ -90,6 +111,24 @@ def test_a_mounted_endpoint_names_the_metadata_it_serves():
     assert client.get(url[len(BASE):]).json()["resource"] == f"{BASE}/v1/mcp"
 
 
+def test_the_outer_app_can_serve_the_metadata_of_a_mounted_sign_in():
+    """Clients look for it at the root of the host, so the outer app needs a route for it."""
+    sign_in = OAuthSignIn(resource_url=f"{BASE}/v1/mcp", secret=SECRET, authenticate=lambda u, p: {"sub": u})
+    child, app = Cheema(), Cheema()
+    child.add_mcp("/mcp", oauth=sign_in)
+    app.mount("/v1", child)
+
+    @app.get("/.well-known/oauth-authorization-server/v1/mcp")
+    async def metadata():
+        return sign_in.metadata()
+
+    client = TestClient(app)
+    found = client.get("/.well-known/oauth-authorization-server/v1/mcp").json()
+    assert found["issuer"] == f"{BASE}/v1/mcp"
+    for name, method in (("token_endpoint", "POST"), ("registration_endpoint", "POST"), ("authorization_endpoint", "GET")):
+        assert found[name].startswith(f"{BASE}/v1/") and client.request(method, found[name][len(BASE):]).status_code == 400, name
+
+
 @pytest.mark.parametrize("claims,status", [({"scope": "orders:read"}, 200), ({"scope": "other"}, 403), ({}, 403), ({"scope": ["orders:read"]}, 200), ({"scope": "orders:read orders:write"}, 200)])
 def test_only_a_missing_scope_sends_the_client_back_to_sign_in(claims, status):
     auth = jwt_auth(secret=SECRET)
@@ -109,6 +148,44 @@ def test_only_a_missing_scope_sends_the_client_back_to_sign_in(claims, status):
         assert result["isError"] and "belongs to someone else" in result["content"][0]["text"]
     else:
         assert 'error="insufficient_scope"' in reply.headers["www-authenticate"] and "orders:read" in reply.headers["www-authenticate"]
+
+
+def test_a_missing_role_is_not_a_missing_scope():
+    auth = jwt_auth(secret=SECRET)
+    app = Cheema()
+    mcp = app.add_mcp("/mcp", auth=auth, resource_url=f"{BASE}/mcp")
+
+    @mcp.expose()
+    @app.get("/orders")
+    async def orders(user=Depends(require_scopes("orders:read", user=auth)), admin=Depends(require_roles("admin", user=auth))):
+        """Needs a scope and a role."""
+        return {"ok": True}
+
+    def answer(**claims):
+        reply = rpc(TestClient(app), "tools/call", {"name": "orders"}, make_token(**claims))
+        return reply.status_code, "insufficient_scope" in reply.headers.get("www-authenticate", ""), reply.json().get("result", {}).get("isError")
+
+    assert answer(scope="orders:read", roles=["viewer"]) == (200, False, True)
+    assert answer(scope="other", roles=["admin"]) == (403, True, None)
+    assert answer(scope="orders:read", roles=["admin"]) == (200, False, False)
+
+
+def test_a_scope_asked_for_after_the_router_signed_the_user_in():
+    auth = oauth2_bearer("/token", secret=SECRET)
+    app = Cheema()
+    mcp = app.add_mcp("/mcp", auth=auth, resource_url=f"{BASE}/mcp")
+    router = APIRouter(dependencies=[Depends(auth)])
+
+    @mcp.expose()
+    @router.get("/orders")
+    async def orders(user=Depends(require_scopes("orders:read", user=auth))):
+        """Orders."""
+        return {"ok": True}
+
+    app.include_router(router)
+    refused = rpc(TestClient(app), "tools/call", {"name": "orders"}, make_token(scope="other"))
+    assert refused.status_code == 403 and 'scope="orders:read"' in refused.headers["www-authenticate"]
+    assert rpc(TestClient(app), "tools/call", {"name": "orders"}, make_token(scope="orders:read")).json()["result"]["isError"] is False
 
 
 def sign_in_app(store, name="mcp", **options):
@@ -161,8 +238,9 @@ def test_tokens_stored_before_they_named_their_endpoint_still_work():
     assert "access_token" in client.post("/mcp/oauth/token", data={"grant_type": "refresh_token", "client_id": client_id, "refresh_token": "old"}).json()
 
 
+@pytest.mark.parametrize("what", ["code", "refresh token"])
 @pytest.mark.parametrize("kind", ["memory", "sqlite"])
-def test_a_code_used_twice_at_once_ends_the_sign_in(tmp_path, kind):
+def test_a_code_or_refresh_token_used_twice_at_once_ends_the_sign_in(tmp_path, kind, what):
     class Slow(SQLiteOAuthStore if kind == "sqlite" else MemoryOAuthStore):
         async def get(self, key):
             await asyncio.sleep(0.01)
@@ -179,6 +257,9 @@ def test_a_code_used_twice_at_once_ends_the_sign_in(tmp_path, kind):
     async def run():
         code = await grant(sign_in, client_id, verifier)
         raw = f"grant_type=authorization_code&client_id={client_id}&code={code}&code_verifier={verifier}&redirect_uri={CALLBACK}".encode()
+        if what == "refresh token":
+            token = json.loads((await sign_in._token(raw)).body)["refresh_token"]
+            raw = f"grant_type=refresh_token&client_id={client_id}&refresh_token={token}".encode()
         replies = await asyncio.gather(sign_in._token(raw), sign_in._token(raw))
         ended = await sign_in.store.get("revoked:fam")
         return sorted(r.status for r in replies), ended

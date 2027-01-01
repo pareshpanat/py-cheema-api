@@ -290,6 +290,23 @@ def test_an_error_text_that_is_not_valid_unicode_is_saved(make_store):
     assert len(jobs) == 1 and jobs[0].error.startswith("bad name")
 
 
+def test_an_enqueue_that_failed_leaves_its_key_free(make_store):
+    async def scenario():
+        queue, charged = JobQueue(make_store()), []
+        queue.register("charge", lambda payload: charged.append(payload))
+        if queue.store.kind != "memory":  # which keeps the payload as it is
+            with pytest.raises(TypeError):
+                await queue.enqueue("charge", {("a", 1): 2}, idempotency_key="order-7")
+        job_id = await queue.enqueue("charge", {"order": 7}, idempotency_key="order-7")
+        assert await queue.enqueue("charge", {"order": 7}, idempotency_key="order-7") == job_id
+        await queue.run_until_empty()
+        job = await queue.get_job(job_id)
+        await queue.close()
+        return charged, job.status
+
+    assert run(scenario()) == ([{"order": 7}], "succeeded")
+
+
 @dataclass
 class Item:
     id: int

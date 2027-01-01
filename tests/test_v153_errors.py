@@ -67,6 +67,24 @@ def test_an_exception_handler_that_raises_is_answered(problem_details, errors):
     assert app._inflight_http == 0 and app._drain_event.is_set()
 
 
+def test_a_cleanup_that_fails_after_a_streamed_reply_does_not_count_for_ever():
+    app = Cheema(dependency_cleanup=True)
+
+    async def broken():
+        yield 1
+        raise RuntimeError("cleanup failed")
+
+    @app.get("/rows", dependencies=[Depends(broken)])
+    async def rows():
+        return NDJSONResponse(iter([{"a": 1}]))
+
+    try:
+        TestClient(app).get("/rows")
+    except RuntimeError:
+        pass
+    assert app._inflight_http == 0 and app._drain_event.is_set()
+
+
 def test_the_handler_for_another_status_answers_the_error_a_handler_raised():
     app = Cheema()
     raises(app, "/key", KeyError("k"))

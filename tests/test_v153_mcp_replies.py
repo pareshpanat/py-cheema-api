@@ -91,6 +91,46 @@ def test_an_abandoned_call_is_audited():
     assert event.outcome == "failure" and event.details["status"] == 499
 
 
+def test_a_client_that_leaves_during_progress_is_audited():
+    app = Cheema()
+    mcp = app.add_mcp("/mcp", allow_writes=True)
+    audit = app.use_audit()
+    ran = []
+
+    @mcp.tool(read_only=False)
+    async def purge(progress: Progress = Depends(mcp_progress)):
+        """Purge."""
+        ran.append(1)
+        progress(1, 2)
+        await asyncio.sleep(30)
+
+    version = "2026-07-28"
+    params = {"name": "purge", "arguments": {}, "_meta": {"progressToken": "t", "io.modelcontextprotocol/protocolVersion": version}}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}).encode()
+    headers = {"accept": "application/json, text/event-stream", "mcp-protocol-version": version, "mcp-method": "tools/call", "mcp-name": "purge"}
+
+    async def run():
+        left = asyncio.Event()
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            await left.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if b"progress" in message.get("body", b""):
+                left.set()
+
+        scope = {"type": "http", "method": "POST", "path": "/mcp", "query_string": b"", "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    asyncio.run(run())
+    event, = audit.query(action="mcp.tool_call")
+    assert ran == [1] and (event.target, event.outcome, event.details["status"]) == ("purge", "failure", 499)
+
+
 def test_a_redirect_is_not_a_success():
     app = Cheema()
     mcp = app.add_mcp("/mcp")
@@ -158,6 +198,12 @@ def test_output_schemas_accept_what_the_routes_send():
         return {"id": 1}
 
     @mcp.expose()
+    @app.get("/short", response_model=Item, response_model_include={"secret"})
+    async def short():
+        """One field."""
+        return {"id": 1}
+
+    @mcp.expose()
     @app.get("/odd", response_model=Odd)
     async def odd():
         """Odd names."""
@@ -177,7 +223,7 @@ def test_output_schemas_accept_what_the_routes_send():
         prop = schema["properties"][field]
         options = [schema["$defs"][o["$ref"].rsplit("/", 1)[1]] if "$ref" in o else o for o in prop.get("anyOf", [prop])]
         assert any(None in o.get("enum", ()) or o.get("type") == "null" for o in options), prop
-    assert "required" not in tools["public"]["outputSchema"]
+    assert "required" not in tools["public"]["outputSchema"] and "required" not in tools["short"]["outputSchema"]
     assert set(tools["odd"]["outputSchema"]["properties"]) == {"nullable", "properties"}
     assert sorted(tools["odd"]["outputSchema"]["required"]) == ["nullable", "properties"]
     assert "outputSchema" not in tools["head"]
@@ -558,3 +604,36 @@ def test_an_http_error_from_a_route_reads_as_before():
         raise HTTPError(418, "teapot")
 
     assert text(MCPTestClient(app).call_tool("teapot")) == 'HTTP 418: {"error":"teapot","detail":null}'
+
+
+def test_passwords_in_a_list_are_masked_in_the_audit_event():
+    class User(Model):
+        name: str
+        password: str
+
+    class Users(Model):
+        users: list[User]
+
+    app = Cheema()
+    mcp = app.add_mcp("/mcp", allow_writes=True)
+    audit = app.use_audit()
+
+    @mcp.expose()
+    @app.post("/users")
+    async def add_users(body: Users):
+        """Add users."""
+        return {"added": len(body.users)}
+
+    result = MCPTestClient(app).call_tool("add_users", {"body": {"users": [{"name": "ann", "password": "hunter22"}]}})
+    assert result["structuredContent"] == {"added": 1}
+    event, = audit.query(action="mcp.tool_call")
+    assert "ann" in str(event.details) and "hunter22" not in str(event.details)
+
+
+def test_a_list_of_messages_is_refused_whatever_the_version():
+    app = Cheema()
+    app.add_mcp("/mcp")
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    for version in ("2025-03-26", "2025-06-18", "2025-11-25"):
+        reply = TestClient(app).post("/mcp", json=[ping, ping], headers={"mcp-protocol-version": version})
+        assert reply.status_code == 400 and reply.json()["error"]["code"] == -32600, version

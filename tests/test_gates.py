@@ -22,7 +22,7 @@ from cheema.gates import ask_gate
 from cheema.security import api_key_auth, basic_auth, bearer_auth, jwt_auth
 from cheema.testing import AsyncTestClient, MCPTestClient, TestClient
 
-USERS = {"admin-key": {"name": "ann", "scope": "admin", "roles": ["admin"]}, "user-key": {"name": "bob", "scope": "", "roles": []}}
+USERS = {"admin-key": {"name": "ann", "scope": "admin", "scopes": ["admin"], "roles": ["admin"]}, "user-key": {"name": "bob", "scope": "", "roles": []}}
 ADMIN, USER = {"x-key": "admin-key"}, {"x-key": "user-key"}
 
 
@@ -127,8 +127,7 @@ def test_a_gate_keeps_strangers_out_and_lets_users_in(gate):
         assert ask(ADMIN) == 200, place
 
 
-@pytest.mark.parametrize("gate", SIGNED_IN, ids=lambda g: getattr(g, "__name__", "Depends"))
-def test_the_mcp_endpoint(gate):
+def mcp_status(gate, headers):
     app = Cheema()
 
     @app.get("/x", operation_id="x")
@@ -138,22 +137,27 @@ def test_the_mcp_endpoint(gate):
 
     app.add_mcp(include=["x"], auth=gate, resource_url="https://api.test/mcp", audience=False)
 
-    def status(headers):
-        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-        return TestClient(app).post("/mcp", json=body, headers={"accept": "application/json, text/event-stream", "host": "api.test", **headers}).status_code
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    return TestClient(app).post("/mcp", json=body, headers={"accept": "application/json, text/event-stream", "host": "api.test", **headers}).status_code
 
-    assert status({}) == 401
+
+@pytest.mark.parametrize("gate", SIGNED_IN, ids=lambda g: getattr(g, "__name__", "Depends"))
+def test_the_mcp_endpoint(gate):
+    assert mcp_status(gate, {}) == 401
     if gate is not request_and_dependency:  # it returns None, which add_mcp() takes for nobody
-        assert status(ADMIN) == 200
+        assert mcp_status(gate, ADMIN) == 200
 
 
 @pytest.mark.parametrize(
     "gate",
-    [Security(current, scopes=["admin"]), require_scopes("admin", user=current), require_roles("admin", user=current), require_scopes("admin", user=current, claim="roles")],
-    ids=["security", "scopes", "roles", "claim"],
+    [
+        Security(current, scopes=["admin"]), require_scopes("admin", user=current), require_roles("admin", user=current),
+        require_scopes("admin", user=current, claim="roles"), require_scopes("admin", user=current, claim="scopes"),
+    ],
+    ids=["security", "scopes", "roles", "claim", "claim-scopes"],
 )
 def test_a_gate_that_asks_for_rights(gate):
-    for place, ask in places(gate):
+    for place, ask in (*places(gate), ("/mcp", lambda headers: mcp_status(gate, headers))):
         assert ask({}) == 401, place
         assert ask(USER) == 403, place
         assert ask(ADMIN) == 200, place
@@ -254,7 +258,8 @@ def test_public_health_answers_when_the_gate_breaks():
     app = Cheema()
     app.add_actuator(include=["health", "env"], auth=lambda req: req.headers["authorization"] == "x")
     client = TestClient(app)
-    assert client.get("/actuator/health").json()["status"] == "UP"
+    for path in ("/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness"):
+        assert client.get(path).json()["status"] == "UP", path
     assert client.get("/actuator/env").status_code == 500
 
 

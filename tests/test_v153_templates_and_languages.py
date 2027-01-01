@@ -1,7 +1,15 @@
-"""Which templates escape, and the language picked for one with a script."""
+"""Which templates escape, and the language picked for a visitor."""
 import pytest
 
-from cheema import Cheema, Request, TestClient, Translations
+from cheema import (
+    Cheema,
+    Request,
+    Response,
+    ResponseCacheMiddleware,
+    TestClient,
+    Translations,
+    use_translator,
+)
 from cheema.templating import Jinja2Templates
 
 jinja2 = pytest.importorskip("jinja2")
@@ -49,3 +57,18 @@ def test_template_headers_and_media_type(tmp_path):
 )
 def test_language_with_a_script(locales, wanted, found):
     assert Translations(messages={loc: {"a": "b"} for loc in locales}).best_match([wanted]) == found
+
+
+def test_a_translated_page_behind_a_cache_names_what_it_depends_on():
+    app = Cheema()
+    app.use_asgi(ResponseCacheMiddleware(ttl_seconds=30))
+    app.add_translations(Translations(messages={"en": {"hi": "Hello"}, "fr": {"hi": "Bonjour"}}))
+
+    @app.get("/hi")
+    def hi(response: Response, t=use_translator()):
+        response.headers["vary"] = "accept-language, cookie"
+        return t("hi")
+
+    client = TestClient(app)
+    for _ in range(2):
+        assert [client.get("/hi", headers={"accept-language": tag}).text for tag in ("fr", "en")] == ["Bonjour", "Hello"]

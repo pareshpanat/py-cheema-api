@@ -1,5 +1,4 @@
 import asyncio
-import sys
 
 from cheema import (
     AsyncTestClient,
@@ -84,6 +83,4 @@ def test_the_audit_log_names_the_user_that_a_tools_own_check_let_in():
     app.add_mcp(include=["admin"], forward_headers=["x-user"])
     with MCPTestClient(app, headers={"x-user": "alice"}) as mcp:
         mcp.request("tools/call", {"name": "admin", "arguments": {}})
-    actor = app.audit.query(action="mcp.tool_call")[0].actor
-    # Before 3.12 the call runs in a context of its own.
-    assert actor == "alice" or sys.version_info < (3, 12)
+    assert app.audit.query(action="mcp.tool_call")[0].actor == "alice"
