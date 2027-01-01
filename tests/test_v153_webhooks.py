@@ -51,14 +51,17 @@ def test_another_spelling_of_the_headers_is_still_a_repeat(scheme, header, chang
     assert post(c, {**headers, header: change(headers[header])}) == 409
 
 
-def test_an_unsigned_id_header_cannot_make_a_repeat_new():
-    c = client(id_header="x-id", timestamp_header="")
-    headers = sign_webhook(SECRET, b"{}", timestamp_header="")
-    assert post(c, {**headers, "x-id": "1"}) == 200
-    assert post(c, {**headers, "x-id": "2"}) == 409
-    other = sign_webhook(SECRET, b"[]", timestamp_header="")
-    assert post(c, {**other, "x-id": "1"}, b"[]") == 409  # the same id again
-    assert post(c, {**other, "x-id": "3"}, b"[]") == 200
+def test_an_id_header_tells_deliveries_apart():
+    c = client(id_header="x-id", timestamp_header="")  # no time is signed: two pings have the same body
+    ping = sign_webhook(SECRET, b"{}", timestamp_header="")
+    assert post(c, {**ping, "x-id": "1"}) == 200
+    assert post(c, {**ping, "x-id": "2"}) == 200
+    assert post(c, {**ping, "x-id": "1"}) == 409
+    assert post(c, ping) == 200 and post(c, ping) == 409  # without one, the signature stands in
+    c = client(id_header="x-id")  # a signed time makes each delivery's signature its own
+    signed = sign_webhook(SECRET, b"{}")
+    assert post(c, {**signed, "x-id": "1"}) == 200
+    assert post(c, {**signed, "x-id": "2"}) == 409
 
 
 def test_other_deliveries_are_still_let_in():

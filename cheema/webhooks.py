@@ -251,7 +251,10 @@ def verify_webhook(
             raise _fail(401, "Invalid webhook signature", scheme, "bad_signature", req)
         # The first expected signature stands for what was signed, however the header spelled it.
         # ``webhook-id`` is signed itself, and a sender's retry has a new signature but the same id.
-        ids = [delivery] if scheme == "standard" else [delivery, f"signature:{expected[0]}"]
+        # Nor does a repeated body mean a repeated delivery where the sender's id tells them apart
+        # and no time is signed (two pings, say); GitHub's bodies hold ids and times of their own.
+        by_id = scheme == "standard" or (scheme == "hmac-sha256" and delivery and not ts_header)
+        ids = [delivery] if by_id else [delivery, f"signature:{expected[0]}"]
         if not await seen.check_and_add_all([f"{scheme}:{one}" for one in ids if one], keep):
             raise _fail(409, "Webhook delivery already received", scheme, "replay", req)
         return body
