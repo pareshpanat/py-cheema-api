@@ -471,14 +471,15 @@ def _trim_reply(returned: Any, reply: Any, trim: _ReplyTrim, top: bool = True) -
 
     ``include`` and ``exclude`` name top-level fields; the other two apply at every depth.
     """
-    if is_pydantic_model_instance(reply) or (is_dataclass(reply) and not isinstance(reply, type)):
-        encoder = _find_encoder(reply, trim.encoders)
-        reply = encoder(reply) if encoder is not None else dump_pydantic_model(reply) if is_pydantic_model_instance(reply) else asdict(reply)
-    if isinstance(reply, (list, tuple, set, frozenset, deque)):
-        sources = returned if isinstance(returned, (list, tuple, set, frozenset, deque)) and len(returned) == len(reply) else reply
-        return [_trim_reply(a, b, trim, top) for a, b in zip(sources, reply)]
     if not isinstance(reply, dict):
-        return reply
+        if is_pydantic_model_instance(reply) or (is_dataclass(reply) and not isinstance(reply, type)):
+            encoder = _find_encoder(reply, trim.encoders)
+            reply = encoder(reply) if encoder is not None else dump_pydantic_model(reply) if is_pydantic_model_instance(reply) else asdict(reply)
+        if isinstance(reply, (list, tuple, set, frozenset, deque)):
+            sources = returned if isinstance(returned, (list, tuple, set, frozenset, deque)) and len(returned) == len(reply) else reply
+            return [_trim_reply(a, b, trim, top) for a, b in zip(sources, reply)]
+        if not isinstance(reply, dict):
+            return reply
     include, exclude = (trim.include, trim.exclude) if top else (None, None)
     present = None
     if trim.unset:
