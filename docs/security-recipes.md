@@ -2,7 +2,7 @@
 
 ## API key authentication
 - Use `api_key_auth("X-API-Key")`
-- Inject with `Depends(...)`
+- Inject with `Depends(...)`. It returns the key and only checks that one was sent: compare it yourself
 - Fail closed on missing key
 
 ## Bearer token auth
@@ -41,7 +41,7 @@
 
 ## Docs pages
 - `/docs` and `/redoc` load exact Swagger UI and ReDoc versions from the CDN with integrity hashes, so the browser refuses a file that was changed
-- A custom `swagger_js_url`, `swagger_css_url` or `redoc_js_url` gets no hash; use `app.enable_docs_self_host(...)` to serve the files yourself instead
+- A custom `swagger_js_url`, `swagger_css_url` or `redoc_js_url` gets no hash; use `app.enable_docs_self_host("docs-assets")` to serve the files yourself instead. The folder must hold `swagger-ui-bundle.js`, `swagger-ui.css` and `redoc.standalone.js`
 
 ## WebSocket auth patterns
 - Token in query/header via dependency

@@ -22,6 +22,23 @@ async def create_order():
     ...
 ```
 
+An API key is not a user yet: `api_key_auth(...)` returns the key itself, which has no roles. Turn
+it into a user with a function of your own:
+
+```python
+from cheema import api_key_auth
+
+KEYS = {"k-7f3a": {"name": "billing", "roles": ["admin"]}}
+
+def key_user(key=Depends(api_key_auth())):
+    return KEYS.get(key)          # None answers 401
+
+
+@app.get("/invoices", dependencies=[Depends(require_roles("admin", user=key_user))])
+async def invoices():
+    ...
+```
+
 - No user (the `user` dependency returned `None`) answers **401** with `WWW-Authenticate: Bearer`.
 - A user without the roles answers **403** with `{"required": [...], "mode": "all"}`, and is
   logged as the `auth.forbidden` event.
@@ -33,7 +50,7 @@ async def create_order():
 | Option | Default | What it does |
 | --- | --- | --- |
 | `user` | `None` | The dependency that finds the user. With none, `request.state.user` is used, so a middleware can set it. |
-| `claim` | `"roles"` (`"scope"` for scopes) | Where the roles are. A dotted path such as `"realm_access.roles"` reaches into nested claims. |
+| `claim` | `"roles"` (`"scope"` for scopes) | Where the roles are. A dotted path such as `"realm_access.roles"` reaches into nested claims. A key that is the whole name, such as `"https://app.example.com/roles"`, comes first. |
 | `any_of` | `False` | `True` lets the user in with any one of the roles instead of all of them. |
 | `status` | `403` | The status for a user without the roles. `404` hides that the route exists. |
 | `hierarchy` | `None` | A `RoleHierarchy` so that one role includes others. |
@@ -55,8 +72,28 @@ async def reports(me=Depends(require_roles("viewer", user=auth, hierarchy=roles)
     ...  # admins and staff get in too
 ```
 
-A check with `user=` also works as a gate: pass it as the `auth=` of `mount`, `add_mcp`,
-`add_actuator` or `add_status_route`, or as `docs_auth=`, and the user is looked up first.
+## Gates: `auth=`
+
+`mount`, `mount_host`, `add_mcp`, `add_actuator` and `add_status_route` take a gate as `auth=`, and
+the docs pages take one as `docs_auth=`. A check with `user=` works there, and so does any function
+that says who may pass:
+
+```python
+def staff_only(req, me=Depends(auth)):
+    return "staff" in me["roles"]
+
+app.mount("/console", admin_app, auth=require_roles("admin", user=auth))
+app.add_status_route(auth=staff_only)
+```
+
+- It may be a plain or an async function. It gets the `Request`, and parameters with `Depends()` or
+  `Security()` are filled in first, as on a route. It may also `yield` its answer.
+- `False` refuses with 401. A raised `HTTPError` is sent as that error, and a `Response`, such as a
+  redirect, is sent as it is.
+- A built-in sign-in helper, such as `jwt_auth(...)` or `bearer_auth(auto_error=False)`, refuses
+  when it finds nobody.
+- Anything else lets the request in. That includes `None` from a function of your own, so return
+  `False` to refuse. (The MCP endpoint is stricter: there `None` refuses too.)
 
 ## Scopes in the OpenAPI document
 
