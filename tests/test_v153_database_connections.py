@@ -1,10 +1,11 @@
 """Connections per request: streams, background tasks, transactions, sharing, iterate() and settings."""
 import asyncio
 import logging
+import os
 import sqlite3
 import sys
 import types
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 from test_v153_database_cancel import run, server
@@ -31,7 +32,7 @@ from cheema import (
     use_database,
 )
 
-TABLE = "p7_conn"
+TABLE = f"cheema_conn_{os.getpid()}"
 KINDS = ["sqlite", "memory", "duckdb", "mysql", "postgres"]
 
 
@@ -213,30 +214,26 @@ def test_reply_cancelled_before_it_starts_gives_the_connection_back():
 # --- one connection per request ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("cleanup", [False, True])
-def test_everything_in_a_request_shares_one_connection(cleanup):
-    db = SQLiteDatabase(acquire_timeout=0.2)
-    app = app_with(db, dependency_cleanup=cleanup)
-    seen = []
+def test_each_use_written_out_has_a_connection_and_a_transaction_of_its_own(tmp_path):
+    app = app_with(SQLiteDatabase(str(tmp_path / "a.db")))
+    Conn = Annotated[Any, use_database()]
 
-    async def user(conn=use_database(transaction=True)):
-        seen.append(conn)
-        await conn.execute(f"INSERT INTO {TABLE} VALUES (-5)")
+    async def note(log: Any = use_database()):
+        await log.execute(f"INSERT INTO {TABLE} VALUES (-5)")  # must outlive the handler's rollback
+
+    async def user(conn: Conn):
+        return conn
 
     @app.post("/work")
-    async def work(_user=Depends(user), conn=use_database(transaction=True), fail: int = 0):
-        seen.append(conn)
-        assert await conn.fetch_val(f"SELECT count(*) FROM {TABLE} WHERE n = -5") == 1
-        if fail:
+    async def work(conn: Conn, same=Depends(user), _noted=Depends(note)):
+        assert same is conn  # one alias is one connection
+        async with conn.transaction():
+            await conn.execute(f"INSERT INTO {TABLE} VALUES (-4)")
             raise HTTPException(409, "no")
-        return {}
 
     with TestClient(app) as client:
-        assert client.post("/work?fail=1").status_code == 409
-        assert client.get("/count/-5").json() == 0
-        assert client.post("/work").status_code == 200
-        assert client.get("/count/-5").json() == 1
-    assert seen[0] is seen[1] and seen[2] is seen[3] and seen[0] is not seen[2]
+        assert client.post("/work").status_code == 409
+        assert (client.get("/count/-5").json(), client.get("/count/-4").json()) == (1, 0)
 
 
 def test_overriding_one_use_leaves_the_others_alone():

@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 from ..data import is_table
 from ..deps import Depends
@@ -91,33 +90,11 @@ async def _keep_for_reply(req: Request, conn: Any) -> None:
         task.add_done_callback(ended)
 
 
-def _shared(scope: Any) -> dict[Any, Any]:
-    """The connections this request already has. A copied scope is another request, such as a tool call."""
-    owner, conns = scope.get("cheema.db_connections") or (None, {})
-    return conns if owner is scope else {}
-
-
-@contextmanager
-def _sharing(scope: Any, key: Any, conn: Any) -> Iterator[None]:
-    """Let the rest of the request use ``conn`` too, so that it never waits for a second one from a pool it has emptied."""
-    conns = {**_shared(scope), key: conn}
-    scope["cheema.db_connections"] = (scope, conns)
-    try:
-        yield
-    finally:
-        conns = {k: c for k, c in _shared(scope).items() if k != key}
-        if conns:
-            scope["cheema.db_connections"] = (scope, conns)
-        else:
-            scope.pop("cheema.db_connections", None)
-
-
 def use_database(name: str = "main", *, transaction: bool = False):
     """Dependency that gives the route one connection from the named database.
 
     The connection goes back to the pool when the handler returns. What a streamed reply or a
-    background task does with it afterwards borrows a connection again, call by call. Everything in
-    one request that asks for the same database in the same way shares one connection. With
+    background task does with it afterwards borrows a connection again, call by call. With
     ``transaction=True`` the route's work is committed when the handler returns and rolled back when
     it raises (an ``HTTPException`` included).
 
@@ -134,48 +111,42 @@ def use_database(name: str = "main", *, transaction: bool = False):
         db = _lookup(req, name)
         if transaction and getattr(db, "kind", "") in _NO_TRANSACTIONS:
             raise RuntimeError(f"use_database({name!r}, transaction=True): a {db.kind} client has no transaction that spans a request; leave transaction out")
-        key = (name, bool(transaction))
-        shared = _shared(req.scope).get(key)
-        if shared is not None:
-            yield shared
-            return
         async with db.acquire() as conn:
-            with _sharing(req.scope, key, conn):
-                if not transaction or not hasattr(conn, "transaction"):
-                    try:
-                        yield conn
-                    finally:
-                        if _reply_reads(req, conn):
-                            await _keep_for_reply(req, conn)
-                    return
-                tx = conn.transaction()
-                await tx.__aenter__()
-                error: BaseException | None = None
+            if not transaction or not hasattr(conn, "transaction"):
                 try:
                     yield conn
-                except GeneratorExit:
-                    raise
-                except BaseException as exc:
-                    error = exc
-                    raise
                 finally:
-                    # Cheema closes yield dependencies with aclose(), so the handler's own error is
-                    # read from the request scope rather than arriving here.
-                    if error is None:
-                        handler_error = req.scope.get("cheema.handler_error")
-                        if isinstance(handler_error, BaseException):
-                            error = handler_error
-                        elif handler_error is not None:
-                            error = RuntimeError("handler failed")
-                    if error is None:
-                        await tx.__aexit__(None, None, None)
-                    else:
-                        try:
-                            await tx.__aexit__(type(error), error, error.__traceback__)
-                        except BaseException as raised:
-                            if raised is not error:
-                                raise
                     if _reply_reads(req, conn):
                         await _keep_for_reply(req, conn)
+                return
+            tx = conn.transaction()
+            await tx.__aenter__()
+            error: BaseException | None = None
+            try:
+                yield conn
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                # Cheema closes yield dependencies with aclose(), so the handler's own error is
+                # read from the request scope rather than arriving here.
+                if error is None:
+                    handler_error = req.scope.get("cheema.handler_error")
+                    if isinstance(handler_error, BaseException):
+                        error = handler_error
+                    elif handler_error is not None:
+                        error = RuntimeError("handler failed")
+                if error is None:
+                    await tx.__aexit__(None, None, None)
+                else:
+                    try:
+                        await tx.__aexit__(type(error), error, error.__traceback__)
+                    except BaseException as raised:
+                        if raised is not error:
+                            raise
+                if _reply_reads(req, conn):
+                    await _keep_for_reply(req, conn)
 
     return Depends(_dep)

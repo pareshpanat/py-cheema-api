@@ -1,6 +1,7 @@
 """A cancelled database call (a request that timed out, a client that left) must not harm the next one."""
 import asyncio
 import gc
+import os
 import random
 import socket
 import sqlite3
@@ -24,7 +25,7 @@ from cheema.databases import check_database
 
 MYSQL = {"host": "127.0.0.1", "port": 33061, "user": "root", "password": "test", "database": "test"}
 POSTGRES = "postgresql://test:test@127.0.0.1:5432/test"
-TABLE = "p7_cancel"
+TABLE = f"cheema_cancel_{os.getpid()}"
 
 
 def run(coro):

@@ -48,7 +48,7 @@ async def list_notes(conn: Conn):
 
 `add_database()` connects at startup and closes at shutdown. If something fails at startup, the databases already opened are closed again. Each request that asks for `use_database()` gets one connection from the pool, and it goes back when the handler returns. A streamed reply or a background task can go on using `conn`: each call then borrows a connection again. For `conn.raw` inside a stream, set `Cheema(dependency_cleanup=True)`, which keeps the connection until the reply has been sent.
 
-Everything in one request that asks for the same database shares one connection (with `transaction=True` and without it count as two).
+Everything in one request that uses the same alias (`Conn` above) shares one connection. Each `use_database()` written out separately takes a connection of its own from the pool, with a transaction of its own, so give the pool room for it or use the alias.
 
 Several databases can sit side by side. Each has a name (`"main"` for the SQL backends and warehouses; `"redis"`, `"mongodb"`, `"dynamodb"`, `"cosmos"` and `"firestore"` for the others; or `name=`):
 
