@@ -46,11 +46,15 @@ async def list_notes(conn: Conn):
     return await conn.fetch_all("SELECT id, body FROM notes ORDER BY id")
 ```
 
-`add_database()` connects at startup and closes at shutdown. If something fails at startup, the databases already opened are closed again. Each request that asks for `use_database()` gets one connection from the pool, and the connection goes back when the response is done.
+`add_database()` connects at startup and closes at shutdown. If something fails at startup, the databases already opened are closed again. Each request that asks for `use_database()` gets one connection from the pool, and it goes back when the handler returns. A streamed reply or a background task can go on using `conn`: each call then borrows a connection again. For `conn.raw` inside a stream, set `Cheema(dependency_cleanup=True)`, which keeps the connection until the reply has been sent.
+
+Everything in one request that asks for the same database shares one connection (with `transaction=True` and without it count as two).
 
 Several databases can sit side by side. Each has a name (`"main"` for the SQL backends and warehouses; `"redis"`, `"mongodb"`, `"dynamodb"`, `"cosmos"` and `"firestore"` for the others; or `name=`):
 
 ```python
+from cheema import PostgresDatabase, RedisDatabase
+
 app.add_database(PostgresDatabase("postgresql://app@db/app"))
 app.add_database(RedisDatabase("redis://cache:6379/0"))
 
@@ -73,7 +77,7 @@ async def transfer(conn: Tx, amount: int):
     return {"ok": True}
 ```
 
-With `transaction=True` the work is committed when the handler returns and rolled back when it raises, `HTTPException` included. Inside a handler, `async with conn.transaction():` does the same for one block, and nested blocks use savepoints. A transaction that a request leaves open is rolled back before the connection is reused.
+With `transaction=True` the work is committed when the handler returns and rolled back when it raises, `HTTPException` included, or when another dependency or a parameter refuses the request. Inside a handler, `async with conn.transaction():` does the same for one block, and nested blocks use savepoints. A transaction that a request leaves open is rolled back before the connection is reused. That includes what you wrote through `conn.raw` without a commit. A request that times out is rolled back too.
 
 ## Connection helpers
 
@@ -92,6 +96,11 @@ With `transaction=True` the work is committed when the handler returns and rolle
 
 SQLite and the DB-API backends: `execute_returning_id()` (the driver's `lastrowid`). SQLite only: `executescript()`.
 
+- `fetch_val(default=...)` returns the default when there is no row; on Postgres also when the value is NULL.
+- Postgres takes `params=()` rather than `None`.
+- `execute()` can't count the rows of `INSERT ... RETURNING` on SQLite (0) and DuckDB (-1); use `fetch_all()` for those.
+- Queries run at once on one connection take turns.
+
 Placeholders are the driver's own: `?` or `:name` for SQLite, `$1`, `$2` for Postgres, `%s` for MySQL, `?` for SQL Server and DuckDB, `:name` for Oracle and Databricks SQL, `%(name)s` for Snowflake and BigQuery.
 
 ## SQLite
@@ -99,7 +108,7 @@ Placeholders are the driver's own: `?` or `:name` for SQLite, `$1`, `$2` for Pos
 `SQLiteDatabase(path=":memory:", *, pool_size=5, acquire_timeout=10.0, pragmas=None, begin="BEGIN", timeout=5.0, slow_query_ms=None, on_connect=None)`
 
 - Every call runs in a worker thread, so a slow disk never holds up other requests.
-- A file database keeps a pool of `pool_size` connections in WAL mode, with foreign keys on and a 5-second busy timeout. Pass `pragmas=` to choose your own.
+- A file database keeps a pool of `pool_size` connections in WAL mode, with foreign keys on; `timeout=` (5 seconds) is how long a write waits for another one. Pass `pragmas=` to choose your own.
 - `":memory:"` keeps one connection, because each connection to `:memory:` would be a separate empty database.
 - `begin="BEGIN IMMEDIATE"` takes the write lock at the start of a transaction, which avoids "database is locked" errors when several requests write at once.
 - Connections use autocommit outside `transaction()` blocks.
@@ -116,15 +125,19 @@ Placeholders are the driver's own: `?` or `:name` for SQLite, `$1`, `$2` for Pos
 
 ## MySQL, SQL Server and Oracle
 
-These use the drivers' standard (DB-API) interface. Calls run in worker threads, like SQLite, and connections are pooled: `min_size` open at startup, more as requests need them, up to `pool_size`. Outside `transaction()` each call is committed as it runs. A connection whose driver reports it lost (`OperationalError`, `InterfaceError`) is closed instead of going back to the pool.
+These use the drivers' standard (DB-API) interface. Calls run in worker threads, like SQLite, and connections are pooled: `min_size` open at startup, more as requests need them, up to `pool_size`. Outside `transaction()` each call is committed as it runs. A connection whose driver reports it lost (`OperationalError`, `InterfaceError`) is closed instead of going back to the pool. So is one whose call was cut off by a timeout.
 
 ```python
+from cheema import MySQLDatabase, OracleDatabase, SQLServerDatabase
+
 app.add_database(MySQLDatabase("mysql://app:secret@db:3306/shop", pool_size=10))
 app.add_database(SQLServerDatabase(server="sql.example.net", database="shop", user="app", password="..."))
 app.add_database(OracleDatabase("app", "secret", "db.example.com:1521/FREEPDB1"))
 ```
 
 - `MySQLDatabase(url=None, *, pool_size=5, min_size=1, acquire_timeout=10.0, slow_query_ms=None, **connect_kwargs)` works with MySQL and MariaDB. Pass a URL or PyMySQL's own keyword arguments (`host`, `user`, `ssl`...). Nested `transaction()` blocks use savepoints.
+  - A URL may carry `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_disabled`, `ssl_verify_cert`, `ssl_verify_identity`, `connect_timeout`, `read_timeout`, `write_timeout` and `unix_socket`. Other options are ignored with a warning, so pass `charset=` and the like as keyword arguments.
+  - `iterate()` reads the whole result into memory first, because PyMySQL does. For very large results use `LIMIT` or a key range.
 - `SQLServerDatabase(connection_string=None, *, server=None, database=None, user=None, password=None, driver="ODBC Driver 18 for SQL Server", encrypt=True, trust_server_certificate=False, ...)` works with SQL Server and Azure SQL. pyodbc needs Microsoft's ODBC driver installed on the machine. pyodbc has no `lastrowid`, so use `OUTPUT INSERTED.id` with `fetch_val()`.
 - `OracleDatabase(user=None, password=None, dsn=None, ...)` uses python-oracledb in thin mode, so no Oracle client is needed. The health check runs `SELECT 1 FROM DUAL`.
 
@@ -133,6 +146,11 @@ app.add_database(OracleDatabase("app", "secret", "db.example.com:1521/FREEPDB1")
 Warehouses suit reporting endpoints more than every request. Their connections open as requests need them (`min_size=0`), so starting the app doesn't wake a stopped warehouse. Set `min_size=1` to check the settings at startup, and `add_database(..., readiness=False)` if the readiness route shouldn't wake the warehouse either.
 
 ```python
+import os
+
+from cheema import DatabricksSQLDatabase
+from cheema.databases import DBAPIConnection
+
 app.add_database(DatabricksSQLDatabase(
     server_hostname="adb-1234567890.12.azuredatabricks.net",
     http_path="/sql/1.0/warehouses/abc123",
@@ -150,15 +168,17 @@ async def sales(conn: Warehouse, region: str):
 - `DatabricksSQLDatabase(server_hostname, http_path, access_token=None, *, catalog=None, schema=None, pool_size=4, min_size=0, ...)`. Any other keyword argument goes to `databricks.sql.connect()`, for example `credentials_provider=` for OAuth or a service principal. Warehouses have no multi-statement transactions, so `transaction()` only groups statements.
 - `SnowflakeDatabase(*, account, user, password / private_key / authenticator, warehouse, database, schema, role, ...)` passes its keyword arguments to `snowflake.connector.connect()`. `transaction()` starts a real transaction.
 - `BigQueryDatabase(project=None, *, location=None, credentials=None, ...)` uses Application Default Credentials unless you pass `credentials`, and shares one `bigquery.Client` (`db.client`). Like Databricks, `transaction()` only groups statements.
-- `DuckDBDatabase(path=":memory:", *, read_only=False, config=None, pool_size=4)` runs the DuckDB analytics engine inside your app, on a file, Parquet or CSV data, or in memory.
+- `DuckDBDatabase(path=":memory:", *, read_only=False, config=None, pool_size=4)` runs the DuckDB analytics engine inside your app, on a file, Parquet or CSV data, or in memory. Temporary tables and `SET` last until the request gives the connection back.
 
-For large results, `async for row in conn.iterate(sql)` reads in batches instead of loading everything at once.
+For large results, `async for row in conn.iterate(sql)` reads in batches instead of loading everything at once (not on MySQL, nor inside a DuckDB transaction).
 
 ## Cloud NoSQL: DynamoDB, Cosmos DB and Firestore
 
 These hold the cloud SDK's async client, opened at startup and closed at shutdown, and `use_database()` hands it to the route so you use the SDK's own API:
 
 ```python
+from cheema import DynamoDBDatabase
+
 app.add_database(DynamoDBDatabase("eu-west-1"))
 
 @app.get("/orders/{order_id}")
@@ -179,6 +199,8 @@ async def order(order_id: str, dynamodb=use_database("dynamodb")):
 import functools
 import psycopg  # or any other DB-API driver
 
+from cheema import DBAPIDatabase
+
 app.add_database(DBAPIDatabase(functools.partial(psycopg.connect, "postgresql://app@db/app"), pool_size=10))
 ```
 
@@ -196,7 +218,7 @@ The route pings every database at once and answers `200` when all are up and `50
 {"databases": {"main": {"ok": true, "latency_ms": 0.41}, "redis": {"ok": false, "latency_ms": 2000.3, "error": "timeout"}}, "status": "unavailable"}
 ```
 
-Pass `extra_checks={"disk": fn}` to add your own checks, and `timeout=` to change the 2-second limit per ping. `add_database(..., readiness=False)` leaves a database out, for example one that is only used by reports. `await app.check_databases()` gives the same results in code.
+Pass `extra_checks={"disk": fn}` to add your own checks (a check is down when it returns `False`, or a dict with `"ok": False` or `"status": "DOWN"`, raises or times out), and `timeout=` to change the 2-second limit per ping. `add_database(..., readiness=False)` leaves a database out, for example one that is only used by reports. `await app.check_databases()` gives the same results in code.
 
 ## Query stats and slow queries
 
@@ -212,11 +234,15 @@ def record(database_name, statement, duration_ms, error):
 
 Queries slower than `slow_query_ms` are logged on the `cheema.db` logger with `event="db.slow_query"`. Redis, MongoDB and the cloud NoSQL backends count connections handed out, not single commands.
 
+When no connection is free within `acquire_timeout`, the request gets a 408 and the log a `db.pool_exhausted` warning.
+
 ## SQLAlchemy
 
 `register_sqlalchemy()` now takes async URLs. An async driver in the URL (`postgresql+asyncpg://`, `sqlite+aiosqlite://`, `mysql+asyncmy://`...) or `async_=True` creates an `AsyncEngine` and an `async_sessionmaker`, and `make_sqlalchemy_session_dependency()` then hands out `AsyncSession` objects:
 
 ```python
+from sqlalchemy import select
+
 from cheema.integrations import make_sqlalchemy_session_dependency, register_sqlalchemy
 
 register_sqlalchemy(app, "postgresql+asyncpg://app@db/app", pool_size=10)
@@ -232,7 +258,7 @@ Async sessions are created with `expire_on_commit=False`, so objects can still b
 
 ## Migrations
 
-py-cheema-api doesn't run migrations. Use [Alembic](https://alembic.sqlalchemy.org/) with SQLAlchemy, or your own SQL files run from a startup handler.
+See [migrations](migrations.md) for versioned SQL files that run once, in order. With SQLAlchemy you can also use [Alembic](https://alembic.sqlalchemy.org/).
 
 ## Your own backend
 

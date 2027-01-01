@@ -36,11 +36,13 @@ def orders_ndjson():
 ```
 
 - Rows can be dicts, tuples or lists, dataclasses or models.
-- `columns=[...]` sets the CSV header and the column order. Without it the header comes from the first dict row, and tuple rows go out with no header. For NDJSON and JSON, `columns` turns tuple rows into objects.
-- CSV cells: `None` is empty, `True`/`False` are `true`/`false`, dates and times are ISO 8601, enums give their value, and lists or dicts are written as JSON. `header=False` and `delimiter=";"` are there when you need them.
+- `columns=[...]` sets the CSV header and the column order. Without it the header comes from the first dict row, and tuple rows go out with no header. For a table (DataFrame, Arrow table, cursor, DuckDB relation) `columns` picks columns by name, in every format; if it has a name the table doesn't, the names are put over the table's columns in order. For other rows, NDJSON and JSON use `columns` only to turn tuple rows into objects: dict rows are sent whole, so leave private keys out of them yourself.
+- CSV cells: `None` is empty, `True`/`False` are `true`/`false`, dates and times are ISO 8601, enums give their value, and lists or dicts are written as JSON. `header=False` and `delimiter=";"` are there when you need them. `encoders=` given to `CSVResponse` also applies to text, numbers and dates; the app's own encoders don't.
+- Missing values of a DataFrame or Arrow table (NaN, NaT, `pd.NA`) are empty in CSV and `null` in JSON.
 - `filename=` adds a `Content-Disposition: attachment` header so browsers save the file.
-- Text cells that start with `=`, `+`, `-`, `@`, a tab or a carriage return get a `'` in front, so Excel and Google Sheets show them as text instead of running them as formulas. This is on by default. `escape_formulas=False` turns it off, for files no spreadsheet opens whose cells must stay exactly as they are; `table_response()` takes the same setting.
+- Text cells and column names that start with `=`, `+`, `-`, `@`, a tab or a carriage return get a `'` in front, so Excel and Google Sheets show them as text instead of running them as formulas. Numbers are not escaped. This is on by default. `escape_formulas=False` turns it off, for files no spreadsheet opens whose cells must stay exactly as they are; `table_response()` takes the same setting.
 - `batch_size=` (default 1,000) sets how many rows go out per chunk.
+- A plain generator that you pass to a response class runs on the event loop, as in `orders_ndjson` above. That is fine for quick work; if it waits (a database, a file), use an async generator, or `yield` from the handler itself.
 
 ## Letting the client choose
 
@@ -76,7 +78,7 @@ A handler can return a table as it is. Cheema spots these by their methods, so i
 | pandas `DataFrame` | `itertuples()` |
 | polars `DataFrame` | `iter_rows()` |
 | pyarrow `Table` or `RecordBatchReader` | `to_batches()` / `read_next_batch()` |
-| DuckDB relation (`con.sql(...)`) | `fetchmany()` |
+| DuckDB relation (`con.sql(...)`) | `fetchmany()` (DuckDB 1.x) or `iter_rows()` (2.x) |
 | DB-API cursor (sqlite3, psycopg, PyMySQL, ...) or an async cursor | `fetchmany()` |
 
 ```python
@@ -97,7 +99,7 @@ Two things to know:
 - A sync DB-API cursor is read on the event loop, a batch at a time, so a slow fetch holds up other requests; an async driver avoids that. Return sqlite3 cursors from `async def` handlers: sync handlers run on worker threads, and sqlite3 refuses a cursor made on another thread.
 - A polars `LazyFrame` isn't a table yet; return `lf.collect()`.
 
-`is_table(value)` tells you whether Cheema will treat a value as a table, and `iter_rows(value)` iterates any of the above (or a list or async generator) in your own code.
+`is_table(data)` tells you whether Cheema will treat a value as a table, and `iter_rows(data)` iterates any of the above (or a list or async generator) in your own code.
 
 ## What Cheema can do with data
 
@@ -127,7 +129,7 @@ Exporting 1,000,000 rows of four columns (int, string, float, bool) from a Pytho
 
 ## A login gate for mounted apps
 
-Cheema's middleware runs in front of mounted apps, but route dependencies don't. `mount(..., auth=...)` fills that gap: the gate runs before every HTTP request and WebSocket connection reaches the mounted app.
+ASGI middleware added with `app.use_asgi()` runs in front of mounted apps. Middleware added with `app.use()` and route dependencies cover only the app's own HTTP routes. `mount(..., auth=...)` fills that gap: the gate runs before every HTTP request and WebSocket connection reaches the mounted app.
 
 ```python
 from cheema import Cheema, Request, SessionMiddleware, login_required
@@ -150,14 +152,16 @@ app.mount("/admin", admin_app, auth=login_required(login_url="/login"))
 
 - Lets the request through when `request.session["user"]` is set, and passes that value to the mounted app as `scope["cheema.mount_auth"]`.
 - Sends signed-out page requests (`GET`, `HEAD`) to `login_url`, with the page they asked for in `?next=`. `login_url` must be a path on your own site. Without it, and for every other method, the answer is 401.
-- `check=lambda user: user["role"] == "admin"` adds a test; when it fails the answer is 403.
+- `check=lambda user: user["role"] == "admin"` adds a test; when it fails the answer is 403. It may be async.
 - Refused WebSockets are closed with code 1008.
 
-Any function works as a gate. It gets the `Request` (sync or async), and:
+Any function works as a gate, plain or async. It gets the `Request`, may have `Depends()` or `Security()` parameters or `yield`, and:
 
 - returns `False`, or raises `HTTPError`, to refuse (401 for `False`);
 - returns a `Response`, such as a redirect, to answer itself;
-- returns anything else to let the request through.
+- returns anything else, `None` included, to let the request through.
+
+A built-in sign-in helper such as `jwt_auth(...)` refuses when it finds nobody. See [Gates](access-control.md#gates-auth).
 
 `mount_host(..., auth=...)` works the same way.
 
