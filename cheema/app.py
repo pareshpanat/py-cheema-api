@@ -12,9 +12,9 @@ import sys
 import time
 import types
 import warnings
-from collections import abc
+from collections import abc, deque
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, is_dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
 from html import escape
@@ -57,6 +57,7 @@ from .data import (
     NDJSONResponse,
     is_table,
     pick_format,
+    table_columns,
     table_response,
 )
 from .databases.base import check_database
@@ -122,11 +123,19 @@ from .response import (
     HTMLResponse,
     JSONResponse,
     Response,
+    SSEEvent,
     StreamingResponse,
     TextResponse,
+    _find_encoder,
     stream_until_disconnect,
 )
-from .response_filter import compile_response_filter, wraps_model
+from .response_filter import (
+    _FilteredTable,
+    compile_response_filter,
+    compile_validated_filter,
+    field_aliases,
+    wraps_model,
+)
 from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
 from .security import api_key_headers
 from .utils import call_callable, is_async_callable, run_sync
@@ -237,13 +246,13 @@ class Route:
     cache: Optional[RouteCache] = None
     max_body_bytes: Optional[int] = None
     max_file_size: Optional[int] = None
-    reply_trim: Optional[tuple[Any, Any, bool, bool]] = None
+    reply_trim: Optional[_ReplyTrim] = None
     stream_item: Any = None
     async_handler: Optional[Handler] = None  # ``handler`` if it is async, so requests don't inspect it again
 
 
 # The parts of a Route worked out from types, which change once a later name can be looked up.
-_RESPONSE_ROUTE_FIELDS = ("response_model", "validate_response_fn", "response_filter_fn", "response_model_derived", "stream_item")
+_RESPONSE_ROUTE_FIELDS = ("response_model", "validate_response_fn", "response_filter_fn", "response_model_derived", "stream_item", "reply_trim")
 _TYPED_ROUTE_FIELDS = (
     "param_specs", "sig", "request_body_model", "request_body_type", "request_body_param_name",
     "request_body_param_names", "validate_body_fn", *_RESPONSE_ROUTE_FIELDS,
@@ -282,26 +291,33 @@ def _database_info(db: Any) -> dict[str, Any]:
     return {"backend": type(db).__name__}
 
 
+def _row_class(response_class: Optional[type]) -> bool:
+    return response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
+
+
 def _filter_response(shape: Callable[[Any], Any], result: Any, response_class: Optional[type]) -> Any:
-    """Apply a ``response_model`` filter without changing which kind of reply the client gets."""
+    """Apply a ``response_model`` filter to what a handler returned."""
     if isinstance(result, Response):
         return result
-    streams_rows = response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
+    streams_rows = _row_class(response_class)
     if is_table(result):
         return result if response_class is not None and not streams_rows else shape(result)
-    if response_class is not None and issubclass(response_class, EventSourceResponse) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
-        return shape.events(result)
-    if (streams_rows or response_class is None) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
-        # A plain generator reply runs in a thread, so a slow one doesn't stop the server.
-        return shape.rows(_off_loop(result) if response_class is None and inspect.isgenerator(result) else result)
-    filtered = shape(result)
-    if filtered is result:
-        return result
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
+        if response_class is not None and issubclass(response_class, EventSourceResponse):
+            return shape.events(result)
+        if streams_rows or response_class is None:
+            # A plain generator reply runs in a thread, so a slow one doesn't stop the server.
+            return shape.rows(_off_loop(result) if response_class is None and inspect.isgenerator(result) else result)
+    return shape(result)
+
+
+def _same_envelope(result: Any, reply: Any, response_class: Optional[type]) -> Any:
+    """``reply``, made from ``result`` by a filter, without changing which kind of reply the client gets."""
+    if reply is result or response_class is not None or not isinstance(reply, (dict, list)):
+        return reply
     # _to_response sends anything that isn't a JSON value as {"ok": true, "result": ...}.
     plain = result is None or isinstance(result, (dict, list, int, float, str)) or is_pydantic_model_instance(result)
-    if response_class is None and not plain and isinstance(filtered, (dict, list)):
-        return {"ok": True, "result": filtered}
-    return filtered
+    return reply if plain else {"ok": True, "result": reply}
 
 
 def _finite_or_none(value: float) -> Optional[float]:
@@ -425,33 +441,96 @@ def _unknown_value(value: Any, encoders: dict, seen: Optional[set[int]] = None) 
     return None
 
 
-def _trim_reply(returned: Any, reply: Any, include: Optional[frozenset], exclude: Optional[frozenset], unset: bool, none: bool) -> Any:
-    """Apply ``response_model_include``, ``exclude``, ``exclude_unset`` and ``exclude_none``.
+@dataclass(frozen=True, slots=True)
+class _ReplyTrim:
+    """``response_model_include``, ``exclude``, ``exclude_unset`` and ``exclude_none`` of a route."""
+    include: Optional[frozenset]
+    exclude: Optional[frozenset]
+    unset: bool
+    none: bool
+    aliases: dict[str, frozenset[str]]  # every key of a field that has an alias
+    encoders: dict[type, Callable[[Any], Any]]
+
+
+def _reply_trim(model: Any, include: Any, exclude: Any, unset: bool, none: bool, encoders: dict) -> Optional[_ReplyTrim]:
+    if include is None and exclude is None and not unset and not none:
+        return None
+    top, every = field_aliases(model) if model is not None else ({}, {})
+
+    def keys(names: Any) -> Optional[frozenset]:
+        # A reply may hold a field under its name or its alias, and either may be given here.
+        return None if names is None else frozenset(k for name in names for k in top.get(name, (name,)))
+
+    return _ReplyTrim(keys(include), keys(exclude), bool(unset), bool(none), every, encoders)
+
+
+def _trim_reply(returned: Any, reply: Any, trim: _ReplyTrim, top: bool = True) -> Any:
+    """Apply a route's trim options to one reply, or to one row of a stream.
 
     ``include`` and ``exclude`` name top-level fields; the other two apply at every depth.
     """
-    if isinstance(reply, list):
-        sources = returned if isinstance(returned, (list, tuple)) and len(returned) == len(reply) else reply
-        return [_trim_reply(a, b, include, exclude, unset, none) for a, b in zip(sources, reply)]
+    if is_pydantic_model_instance(reply) or (is_dataclass(reply) and not isinstance(reply, type)):
+        encoder = _find_encoder(reply, trim.encoders)
+        reply = encoder(reply) if encoder is not None else dump_pydantic_model(reply) if is_pydantic_model_instance(reply) else asdict(reply)
+    if isinstance(reply, (list, tuple, set, frozenset, deque)):
+        sources = returned if isinstance(returned, (list, tuple, set, frozenset, deque)) and len(returned) == len(reply) else reply
+        return [_trim_reply(a, b, trim, top) for a, b in zip(sources, reply)]
     if not isinstance(reply, dict):
         return reply
+    include, exclude = (trim.include, trim.exclude) if top else (None, None)
     present = None
-    if unset:
+    if trim.unset:
         if is_pydantic_model_instance(returned):
             present = returned.model_fields_set
         elif isinstance(returned, dict):
-            present = set(returned)
+            present = returned
     out = {}
     for key, value in reply.items():
         if (include is not None and key not in include) or (exclude is not None and key in exclude):
             continue
-        if (present is not None and key not in present) or (none and value is None):
+        name = key
+        if present is not None and key not in present:
+            # The handler may have set it under its alias.
+            name = next((k for k in trim.aliases.get(key, ()) if k in present), None)
+            if name is None:
+                continue
+        if trim.none and value is None:
             continue
-        if (unset or none) and isinstance(value, (dict, list)):
-            source = returned.get(key, value) if isinstance(returned, dict) else getattr(returned, str(key), value)
-            value = _trim_reply(source, value, None, None, unset, none)
+        if (trim.unset or trim.none) and not isinstance(value, (str, int, float, bytes, type(None))):
+            source = returned.get(name, value) if isinstance(returned, dict) else getattr(returned, str(name), value)
+            value = _trim_reply(source, value, trim, False)
         out[key] = value
     return out
+
+
+def _trim_result(returned: Any, reply: Any, trim: _ReplyTrim, response_class: Optional[type]) -> Any:
+    """``_trim_reply`` for whatever a handler gave: a table or a generator is trimmed row by row."""
+    streams_rows = _row_class(response_class)
+    if is_table(reply):
+        columns = table_columns(reply)
+        if columns is None or (response_class is not None and not streams_rows):
+            return reply
+        kept = [c for c in columns if (trim.include is None or c in trim.include) and (trim.exclude is None or c not in trim.exclude)]
+        return _FilteredTable(reply, columns, kept, lambda row: _trim_reply(row, row, trim))
+    if not (inspect.isgenerator(reply) or inspect.isasyncgen(reply)):
+        return _trim_reply(returned, reply, trim)
+    events = response_class is not None and issubclass(response_class, EventSourceResponse)
+    if response_class is not None and not events and not streams_rows:
+        return reply
+
+    def one(row: Any) -> Any:
+        if isinstance(row, SSEEvent):  # a dataclass too, so this comes first
+            return replace(row, data=one(row.data))
+        return _trim_reply(row, row, trim)
+
+    if inspect.isgenerator(reply) and response_class is not None:
+        return (one(row) for row in reply)
+
+    async def rows():
+        async for row in _off_loop(reply):
+            yield one(row)
+
+    return rows()
 
 
 def _head_only(response: Response) -> Response:
@@ -1169,14 +1248,16 @@ class Cheema:
                 response_filter = compile_response_filter(list[model], self._json_encoders)
             elif model is not None and isinstance(model,type) and issubclass(model,Model):
                 rv=compile_model_validator(model)
+                drop_undeclared = compile_validated_filter(model, self._json_encoders) if self.filter_response_containers else None
                 def _vr(obj:Any):
                     if obj is None or not isinstance(obj,dict):
                         raise HTTPError(500,"Response must be a JSON object for response_model")
                     token = _REPLY.set(True)
                     try:
-                        return rv(obj)
+                        reply = rv(obj)
                     finally:
                         _REPLY.reset(token)
+                    return reply if drop_undeclared is None else drop_undeclared(reply)
                 validate_resp=_vr
             elif model is not None and is_pydantic_model_class(model):
                 def _vr_pyd(obj: Any):
@@ -1188,14 +1269,7 @@ class Cheema:
                 validate_resp = _vr_pyd
             elif model is not None and (self.filter_response_containers or derived):
                 response_filter = compile_response_filter(model, self._json_encoders)
-            reply_trim = None
-            if response_model_include is not None or response_model_exclude is not None or response_model_exclude_unset or response_model_exclude_none:
-                reply_trim = (
-                    None if response_model_include is None else frozenset(response_model_include),
-                    None if response_model_exclude is None else frozenset(response_model_exclude),
-                    bool(response_model_exclude_unset),
-                    bool(response_model_exclude_none),
-                )
+            reply_trim = _reply_trim(model, response_model_include, response_model_exclude, response_model_exclude_unset, response_model_exclude_none, self._json_encoders)
             inferred_security, security_schemes = _extract_security(specs)
             effective_security = security if security is not None else inferred_security
             r = Route(
@@ -2749,7 +2823,9 @@ class Cheema:
                 elif route.response_filter_fn is not None:
                     res = _filter_response(route.response_filter_fn, res, route.response_class)
                 if route.reply_trim is not None and not isinstance(res, Response):
-                    res = _trim_reply(returned, res, *route.reply_trim)
+                    res = _trim_result(returned, res, route.reply_trim, route.response_class)
+                if res is not returned and route.validate_response_fn is None:
+                    res = _same_envelope(returned, res, route.response_class)
             except BaseException as exc:
                 # Without dependency_cleanup, generator dependencies are closed, not thrown into;
                 # this lets them see the error.

@@ -13,10 +13,15 @@ from __future__ import annotations
 import inspect
 import logging
 import types
-from collections import deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
     Collection,
+    Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     MutableSequence,
@@ -40,15 +45,25 @@ from typing import (
 )
 
 from .annotations import class_annotations, inherited_annotations, is_unresolved
-from .data import is_table, iter_rows, table_columns
-from .models import FieldInfo, Model, _discriminator_tags_for_arg, _model_config
+from .data import _Rows, is_table, iter_rows, table_columns
+from .models import (
+    FieldInfo,
+    Model,
+    _discriminator_tags_for_arg,
+    _model_config,
+    _model_fields,
+    _split_annotated,
+    _ValidatedModel,
+    unwrap_optional,
+)
 from .pydantic_compat import is_pydantic_model_class, is_pydantic_model_instance
 from .response import SSEEvent, _find_encoder
 
 logger = logging.getLogger("cheema")
 
 _SEQUENCES = (list, tuple, set, frozenset, deque, Sequence, MutableSequence, Iterable, Collection, AbstractSet, MutableSet)
-_MAPPINGS = (dict, Mapping, MutableMapping)
+_STREAMS = (Iterator, Generator, AsyncIterator, AsyncIterable, AsyncGenerator)
+_MAPPINGS = (dict, Mapping, MutableMapping, OrderedDict, defaultdict)
 
 
 def _is_typed_dict(tp: Any) -> bool:
@@ -89,7 +104,7 @@ def _strip(tp: Any) -> Any:
     """Remove the wrappers that don't change the shape of a value."""
     while True:
         origin = get_origin(tp)
-        if origin is Annotated or getattr(origin, "_name", None) in ("Required", "NotRequired"):
+        if origin is Annotated or getattr(origin, "_name", None) in ("Required", "NotRequired", "Final", "ReadOnly"):
             tp = get_args(tp)[0]
         elif _is_root_model(tp):
             tp = tp.model_fields["root"].annotation
@@ -133,9 +148,8 @@ def _bind(ann: Any, typevars: dict[Any, Any]) -> Any:
     return ann
 
 
-def _field_types(cls: Any, typevars: dict[Any, Any]) -> tuple[dict[str, Any], bool]:
-    """``({key a reply may use: declared type}, keep unknown keys)`` for one class."""
-    out: dict[str, Any] = {}
+def _declared_fields(cls: Any, typevars: dict[Any, Any]) -> Iterator[tuple[list[str], Any]]:
+    """``(the keys a reply may use for it, its declared type)`` for each field of a class."""
     if is_pydantic_model_class(cls):
         for name, info in cls.model_fields.items():
             if info.exclude is True:  # pydantic never sends these
@@ -143,16 +157,10 @@ def _field_types(cls: Any, typevars: dict[Any, Any]) -> tuple[dict[str, Any], bo
             keys = [name, info.alias, info.serialization_alias]
             validation = info.validation_alias
             keys.extend(getattr(validation, "choices", None) or [validation])
-            for key in keys:
-                if isinstance(key, str):
-                    out[key] = info.annotation
+            yield [key for key in keys if isinstance(key, str)], info.annotation
         for name, computed in getattr(cls, "model_computed_fields", {}).items():
-            for key in (name, computed.alias):
-                if key:
-                    out[key] = computed.return_type
-        return out, cls.model_config.get("extra") == "allow"
-
-    if issubclass(cls, Model):
+            yield [key for key in (name, computed.alias) if key], computed.return_type
+    elif issubclass(cls, Model):
         # inherit_fields=False keeps a model to its own fields; otherwise parents' fields count.
         inherit = _model_config(cls).get("inherit_fields", True)
         for name, ann in (inherited_annotations if inherit else class_annotations)(cls).items():
@@ -162,28 +170,62 @@ def _field_types(cls: Any, typevars: dict[Any, Any]) -> tuple[dict[str, Any], bo
             if not isinstance(info, FieldInfo):
                 meta = get_args(ann)[1:] if get_origin(ann) is Annotated else ()
                 info = next((m for m in meta if isinstance(m, FieldInfo)), None)
-            declared = _bind(ann, typevars)
-            out[name] = declared
-            if info is not None and info.alias:
-                out[info.alias] = declared
-        return out, False
-
-    if is_dataclass(cls):
+            yield [name, info.alias] if info is not None and info.alias else [name], _bind(ann, typevars)
+    elif is_dataclass(cls):
         annotations = inherited_annotations(cls)
         for f in dataclass_fields(cls):
-            out[f.name] = _bind(annotations.get(f.name, f.type), typevars)
-        return out, False
+            yield [f.name], _bind(annotations.get(f.name, f.type), typevars)
+    else:
+        for name, ann in class_annotations(cls).items():  # a typed dict
+            yield [name], _bind(ann, typevars)
 
-    for name, ann in class_annotations(cls).items():  # a typed dict
-        out[name] = _bind(ann, typevars)
-    return out, False
+
+def _field_types(cls: Any, typevars: dict[Any, Any]) -> tuple[dict[str, Any], bool]:
+    """``({key a reply may use: declared type}, keep unknown keys)`` for one class."""
+    out = {key: declared for keys, declared in _declared_fields(cls, typevars) for key in keys}
+    return out, is_pydantic_model_class(cls) and cls.model_config.get("extra") == "allow"
+
+
+def field_aliases(tp: Any) -> tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]]:
+    """For each key of a field that has an alias, all the keys of that field.
+
+    The first dict covers the top-level objects of a reply of type ``tp``, the second every depth.
+    """
+    top: dict[str, frozenset[str]] = {}
+    every: dict[str, frozenset[str]] = {}
+    seen: set[tuple[Any, bool]] = set()
+
+    def walk(tp: Any, outer: bool) -> None:
+        try:
+            tp = _strip(tp)
+        except Exception:  # a type alias that names something missing
+            return
+        origin = get_origin(tp) or tp
+        if _is_object_class(origin):
+            if (origin, outer) in seen:
+                return
+            seen.add((origin, outer))
+            for keys, declared in _declared_fields(origin, dict(zip(getattr(origin, "__parameters__", ()), get_args(tp)))):
+                group = frozenset(keys)
+                for key in group if len(group) > 1 else ():
+                    every[key] = every.get(key, group) | group
+                    if outer:
+                        top[key] = top.get(key, group) | group
+                walk(declared, False)
+            return
+        for arg in get_args(tp):
+            walk(arg, outer and origin not in _MAPPINGS)
+
+    walk(tp, True)
+    return top, every
 
 
 class _Builder:
     """Turns a type into a function that drops undeclared keys, or ``None`` if nothing to do."""
 
-    def __init__(self, encoders: Optional[dict[type, Any]]):
+    def __init__(self, encoders: Optional[dict[type, Any]], keep_encoded: bool = False):
         self.encoders = encoders
+        self.keep_encoded = keep_encoded  # leave what a custom encoder writes as it is
         self.cache: dict[Any, Optional[_Shape]] = {}
 
     def build(self, declared: list[Any]) -> Optional[_Shape]:
@@ -235,6 +277,7 @@ class _Shape:
         self.items: Optional[_Shape] = None
         self.values: Optional[_Shape] = None
         self.empty = False
+        self.any_items = False  # a list of anything is allowed here
         self._fields: Optional[dict[type, tuple[dict[str, Any], bool]]] = None
         self._merged: dict[tuple[type, ...], tuple[dict[str, Optional[Callable[[Any], Any]]], bool]] = {}
         self._warned = False
@@ -252,6 +295,9 @@ class _Shape:
             if _is_object_class(origin):
                 self.classes.append(origin)
                 self.typevars.update(zip(getattr(origin, "__parameters__", ()), args))
+            elif origin in _STREAMS:
+                items.extend(args[:1])  # the rest of Generator[...] is what it is sent and returns
+                any_sequence = any_sequence or not args
             elif origin in _SEQUENCES:
                 found = [a for a in args if a is not Ellipsis]
                 if found:
@@ -268,6 +314,7 @@ class _Shape:
             self.classes, values = [], []
         if any_sequence:
             items = []
+        self.any_items = any_sequence
         self.items = self.builder.build(items) if items else None
         self.values = self.builder.build(values) if values else None
         self.empty = not (self.classes or self.items or self.values)
@@ -314,6 +361,8 @@ class _Shape:
 
     def project(self, data: Mapping[Any, Any], classes: Optional[tuple[type, ...]] = None) -> dict[Any, Any]:
         fields, keep_unknown = self.fields(classes or self._choose(data))
+        # A Model that was validated holds what it may: its fields and what its own validators added.
+        keep_unknown = keep_unknown or (self.builder.keep_encoded and isinstance(data, _ValidatedModel))
         out = {}
         for key, value in data.items():
             name = key if isinstance(key, str) else str(key)
@@ -344,7 +393,7 @@ class _Shape:
             data = {f.name: getattr(value, f.name) for f in dataclass_fields(value)}
             matching = tuple(c for c in self.classes if c is cls)
             return self.project(data, matching or None)
-        return value
+        return self._table(value, self) if is_table(value) else value
 
     # --- values -------------------------------------------------------------------------
 
@@ -353,6 +402,8 @@ class _Shape:
             return value
         encoder = _find_encoder(value, self.builder.encoders)
         if encoder is not None:
+            if self.builder.keep_encoded:
+                return value
             encoded = encoder(value)
             return self._plain(encoded) if isinstance(encoded, (dict, list, tuple)) else value
         return self._plain(value)
@@ -383,9 +434,13 @@ class _Shape:
         kept = columns if keep_unknown else [c for c in columns if c in fields]
         return _FilteredTable(table, columns, kept, item)
 
+    def _stream_item(self) -> Optional["_Shape"]:
+        """The shape of each item of a stream: this one, unless it says what its items are."""
+        return self.items if self.items is not None or self.any_items else self
+
     def events(self, source: Any) -> Any:
         """Filter the data of a generator that a server-sent event response streams."""
-        item = self.items
+        item = self._stream_item()
         if item is None or not (inspect.isgenerator(source) or inspect.isasyncgen(source)):
             return source
 
@@ -407,7 +462,7 @@ class _Shape:
 
     def rows(self, source: Any) -> Any:
         """Filter the rows of a generator that a CSV, NDJSON or JSON response streams."""
-        item = self.items
+        item = self._stream_item()
         if item is None or not (inspect.isgenerator(source) or inspect.isasyncgen(source)):
             return source
 
@@ -433,7 +488,7 @@ class _FilteredTable:
 
     async def fetchmany(self, size: int) -> list[Any]:
         if self._rows is None:
-            self._rows = iter_rows(self._source, batch_size=size).__aiter__()
+            self._rows = _Rows(self._source, None, size).__aiter__()  # missing values as None, like any table
         out: list[Any] = []
         while len(out) < size:
             try:
@@ -452,3 +507,36 @@ def compile_response_filter(tp: Any, encoders: Optional[dict[type, Any]] = None)
     ``encoders`` are the app's JSON encoders, so objects they turn into dicts are filtered too.
     """
     return _Builder(encoders).build([tp])
+
+
+def _checks_everything(tp: Any, seen: set[Any]) -> bool:
+    """Whether validating a value as ``tp`` leaves only declared keys, in the models inside it too."""
+    if isinstance(tp, type):
+        if is_pydantic_model_class(tp):  # an instance of a subclass is accepted as it is
+            return False
+        if not _is_object_class(tp) or tp in seen:
+            return True
+        seen.add(tp)
+        if issubclass(tp, Model):
+            return all(_checks_everything(unwrap_optional(_split_annotated(ann)[0]), seen) for ann in _model_fields(tp).values())
+        return all(_checks_everything(ann, seen) for _keys, ann in _declared_fields(tp, {}))
+    args = get_args(tp)
+    if _is_union(tp) or get_origin(tp) is list:
+        return all(_checks_everything(a, seen) for a in args)
+    if get_origin(tp) is dict:
+        return _checks_everything(args[1], seen)
+    return not wraps_model(tp)
+
+
+def compile_validated_filter(model: type[Model], encoders: Optional[dict[type, Any]] = None) -> Optional[Callable[[Any], Any]]:
+    """Drops undeclared keys from the fields of a validated reply whose types validation passes over.
+
+    That is a tuple, set, ``Sequence`` or ``Mapping`` of models, a generic model, a ``type`` alias
+    and the like. ``None`` if ``model`` has no such field.
+    """
+    if _checks_everything(model, set()):
+        return None
+    shape = _Builder(encoders, keep_encoded=True).build([model])
+    if shape is None:
+        return None
+    return lambda reply: shape(reply if isinstance(reply, _ValidatedModel) else _ValidatedModel(reply))
