@@ -1538,7 +1538,7 @@ class Cheema:
         """Serve another ASGI app under ``prefix``.
 
         ``lifespan`` forwards this app's startup and shutdown to the mounted app, so a
-        mounted FastAPI, NiceGUI or Cheema app runs its own startup code. The default,
+        mounted NiceGUI, other Starlette-based or Cheema app runs its own startup code. The default,
         ``None``, forwards it to Cheema apps and apps built on Starlette only; pass
         ``True`` for any other ASGI app that handles the lifespan scope. ``full_path``
         chooses how the prefix is passed on: ``True`` keeps it in ``scope["path"]`` and sets

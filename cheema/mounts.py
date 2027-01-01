@@ -3,7 +3,7 @@ forwarding, the ``login_required()`` gate and ``mount_streamlit()``.
 
 Two things other ASGI apps expect from the app they are mounted in:
 
-* **Lifespan.** Starlette-based apps (FastAPI, NiceGUI, Streamlit's ``st.App``) and other
+* **Lifespan.** Starlette-based apps (NiceGUI, Streamlit's ``st.App``) and other
   Cheema apps run their startup and shutdown code from the ASGI ``lifespan`` scope. The
   parent forwards its own lifespan to each mounted app, the way an ASGI server would.
 * **Paths.** Starlette expects ``scope["path"]`` to keep the mount prefix and
@@ -38,7 +38,7 @@ def public_path(scope: dict, path: str) -> str:
 
 
 def is_starlette_app(app: Any) -> bool:
-    """True if ``app`` is an instance of a Starlette subclass (FastAPI, NiceGUI, ...)."""
+    """True if ``app`` is an instance of a Starlette subclass, such as NiceGUI's."""
     for cls in type(app).__mro__:
         module = getattr(cls, "__module__", "") or ""
         if module == "starlette" or module.startswith("starlette."):

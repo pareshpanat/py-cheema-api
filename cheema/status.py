@@ -1,6 +1,6 @@
 """Named HTTP and WebSocket status codes, e.g. ``status.HTTP_201_CREATED``.
 
-Same names as ``fastapi.status`` / ``starlette.status``, so ``from cheema import status``
+Same names as ``starlette.status``, so ``from cheema import status``
 is a drop-in replacement. Generated from :class:`http.HTTPStatus`.
 """
 
