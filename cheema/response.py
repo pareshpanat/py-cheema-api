@@ -372,6 +372,7 @@ class StreamingResponse(Response):
     #: Stop the content when the client leaves. ``None`` does what the app says
     #: (``Cheema(stop_streams_on_disconnect=...)``).
     stop_on_disconnect: Optional[bool] = None
+    _last_event: float = 0.0  # when an event stream's content last gave an event, on the loop's clock
 
     def __init__(self, content, status: int = 200, headers: Optional[Headers] = None, media_type: str = "application/octet-stream", background: Optional[Background]=None):
         hdrs = list(headers or [])
@@ -502,8 +503,6 @@ def encode_sse_event(event: Any) -> bytes:
     return ("\n".join(lines) + "\n\n").encode("utf-8")
 
 class EventSourceResponse(StreamingResponse):
-    _last_event: float = 0.0  # when the content last gave an event, on the loop's clock
-
     def __init__(self, events, *, status: int = 200, headers: Optional[Headers] = None, ping_interval: Optional[float] = 15.0, ping_message: str = "ping", background: Optional[Background] = None):
         hdrs = list(headers or [])
         hdrs.append((b"cache-control", b"no-cache"))
