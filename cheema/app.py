@@ -99,7 +99,7 @@ from .models import (
     compile_type_validator,
     validate_value,
 )
-from .mounts import MountedLifespan, is_starlette_app
+from .mounts import PATH_ROOT, SENT_ROOT, MountedLifespan, is_starlette_app, public_path
 from .openapi import build_openapi
 from .problem import ProblemDetailsResponse, problem_from_error
 from .production import (
@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     from typing import Unpack
 
 Handler = Callable[..., Awaitable[Any]]
+_PATH_SAFE = "/:@!$&'()*+,;=-._~"  # what a URL path may hold as it is
 _STATE_MISSING = object()
 
 
@@ -875,6 +876,8 @@ class Cheema:
         self._actuators: list[Any] = []
         # Where parent apps mount this one: (parent, key in its _mount_auth).
         self._mounted_at: list[tuple[Cheema, tuple[str, str]]] = []
+        self._root_routes: dict[str, tuple[int, Router]] = {}
+        self._self_hosted_assets: set[str] = set()
         # Hide tokens, keys, passwords and card numbers in logs and HTTPError replies (opt-in).
         self._redact_secrets = bool(redact_secrets)
         self.log_format = log_format
@@ -937,9 +940,9 @@ class Cheema:
                     return refused
                 spec_url = json.dumps(self._spec_url(req)).replace("<", "\\u003c")
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{escape(self._title)} - Docs</title>
-<link rel="stylesheet" href="{escape(self._swagger_css_url)}"{_sri_attrs(self._swagger_css_url)}/></head>
+<link rel="stylesheet" href="{escape(self._asset_url(req, self._swagger_css_url))}"{_sri_attrs(self._swagger_css_url)}/></head>
 <body><div id="swagger-ui"></div>
-<script src="{escape(self._swagger_js_url)}"{_sri_attrs(self._swagger_js_url)}></script>
+<script src="{escape(self._asset_url(req, self._swagger_js_url))}"{_sri_attrs(self._swagger_js_url)}></script>
 <script>window.onload=()=>{{SwaggerUIBundle({{url:{spec_url},dom_id:"#swagger-ui"}});}};</script>
 </body></html>'''
                 return HTMLResponse(html)
@@ -951,14 +954,18 @@ class Cheema:
                 if refused is not None:
                     return refused
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{escape(self._title)} - ReDoc</title></head>
-<body><redoc spec-url="{escape(self._spec_url(req))}"></redoc><script src="{escape(self._redoc_js_url)}"{_sri_attrs(self._redoc_js_url)}></script></body></html>'''
+<body><redoc spec-url="{escape(self._spec_url(req))}"></redoc><script src="{escape(self._asset_url(req, self._redoc_js_url))}"{_sri_attrs(self._redoc_js_url)}></script></body></html>'''
                 return HTMLResponse(html)
 
     def _spec_url(self, req: Request) -> str:
         """Where the docs page loads the schema from, behind a proxy path too."""
         url = self._openapi_url or "/openapi.json"
-        root = str(req.scope.get("root_path") or "").rstrip("/")
-        return root + url if url.startswith("/") else url
+        return public_path(req.scope, url) if url.startswith("/") else url
+
+    def _asset_url(self, req: Request, url: str) -> str:
+        """A file the docs page loads. One that ``enable_docs_self_host()`` serves is in this app, so it
+        needs the proxy path or mount prefix; a URL you gave yourself stays as it is."""
+        return public_path(req.scope, url) if url in self._self_hosted_assets else url
 
     async def _authorize_docs(self, req: Request) -> Optional[Response]:
         """``None`` lets the request through; a ``Response`` (from ``docs_auth``) is sent instead."""
@@ -1152,6 +1159,7 @@ class Cheema:
         self._swagger_js_url = f"{pfx}/swagger-ui-bundle.js"
         self._swagger_css_url = f"{pfx}/swagger-ui.css"
         self._redoc_js_url = f"{pfx}/redoc.standalone.js"
+        self._self_hosted_assets = {self._swagger_js_url, self._swagger_css_url, self._redoc_js_url}
         self._openapi_cache = None
 
     def route(self, method:str, path:str, *, name:Optional[str]=None, operation_id: Optional[str] = None, response_model:Optional[Any]=None, status_code: Optional[int] = None, include_in_schema: bool = True, internal:bool=False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None, max_body_bytes: Optional[int] = None, max_file_size: Optional[int] = None, response_model_include: Optional[Any] = None, response_model_exclude: Optional[Any] = None, response_model_exclude_unset: bool = False, response_model_exclude_none: bool = False):
@@ -2773,41 +2781,52 @@ class Cheema:
                 return True
         return False
 
+    def _slash_redirect(self, req: Request, path: str) -> Response:
+        location = quote(public_path(req.scope, path), safe=_PATH_SAFE)
+        query = req.scope.get("query_string", b"")
+        if query:
+            location += "?" + query.decode("latin1")
+        return Response(status=self.redirect_status_code, headers=[(b"location", location.encode("latin1")), (b"content-length", b"0")], body=b"")
+
     async def _handle(self, req:Request, receive, send)->Response:
         method = req.method
         alt = _alternate_slash_path(req.path) if self.redirect_slashes else None
         # A GET route also answers HEAD, unless HEAD has its own route.
         if method == "HEAD" and self.router.match("HEAD", req.path) is None and (alt is None or self.router.match("HEAD", alt) is None):
             method = "GET"
+        reads, file_methods = True, []
         if self._static_mounts:
             # Files win over routes; the fallback page and "no such file" don't.
-            static_res = self._serve_static(req.path, req=req, misses=False)
-            if static_res is None and not self._has_own_route(method, req.path, alt):
-                static_res = self._serve_static(req.path, req=req)
-            if static_res is not None:
-                req.scope["cheema.route"] = req.path
-                return static_res
+            reads = req.method in ("GET", "HEAD")
+            static = self._serve_static(req.path, req, misses=False)
+            if static is None and reads and not self._has_own_route(method, req.path, alt):
+                static = self._serve_static(req.path, req)
+            if static is not None and not reads and self.method_not_allowed and isinstance(static[1], Response):
+                static, file_methods = None, ["GET", "HEAD"]
+            if static is not None:
+                mount, static_res = static
+                # The pattern, not the path: each path asked for would be a route of its own in metrics.
+                req.scope["cheema.route"] = mount.prefix + "/{path}"
+                if isinstance(static_res, Response):
+                    return static_res
+                return await self._refuse(req, static_res, "Forbidden" if static_res == 403 else "Not Found")
         if self.redirect_slashes and req.path != "/":
             if alt:
                 keys = self._route_keys()
                 has_exact = (method, req.path) in keys
                 has_alt = (method, alt) in keys
                 if has_alt and not has_exact:
-                    q = req.scope.get("query_string", b"")
-                    loc = alt + (("?" + q.decode("latin1")) if q else "")
-                    return Response(status=self.redirect_status_code, headers=[(b"location", loc.encode("latin1")), (b"content-length", b"0")], body=b"")
+                    return self._slash_redirect(req, alt)
         m=self.router.match(method, req.path)
         if m is None:
             if self.redirect_slashes:
                 if alt:
-                    target_exists = self.router.match(method, alt) is not None or self._serve_static(alt, req=req) is not None
+                    target_exists = self.router.match(method, alt) is not None or (reads and self._serve_static(alt, req) is not None)
                     if target_exists:
-                        q = req.scope.get("query_string", b"")
-                        loc = alt + (("?" + q.decode("latin1")) if q else "")
-                        return Response(status=self.redirect_status_code, headers=[(b"location", loc.encode("latin1")), (b"content-length", b"0")], body=b"")
+                        return self._slash_redirect(req, alt)
             req.scope["cheema.route"] = "__unmatched__"
             if self.method_not_allowed:
-                allowed = self.router.methods(req.path)
+                allowed = list(dict.fromkeys([*self.router.methods(req.path), *file_methods]))
                 if allowed:
                     if "GET" in allowed and "HEAD" not in allowed:
                         allowed.append("HEAD")
@@ -3109,7 +3128,8 @@ class Cheema:
             return Response(status=304, headers=[*kept, *per_request], body=b"")
         return resp
 
-    def _serve_static(self, path: str, req: Optional[Request] = None, *, misses: bool = True):
+    def _serve_static(self, path: str, req: Request, *, misses: bool = True) -> Optional[tuple[StaticMount, Response | int]]:
+        """The static mount that answers ``path``, with the file or the status to refuse with."""
         for mount in self._static_mounts:
             prefix, root = mount.prefix, mount.root
             if path == prefix or path.startswith(prefix + "/"):
@@ -3117,26 +3137,22 @@ class Cheema:
                 if "\x00" in rel:  # no file has such a name, and the file system raises on it
                     if not misses:
                         continue
-                    return self._error_response(404, "Not Found", path)
+                    return mount, 404
                 target = os.path.realpath(os.path.join(root, rel))
                 if not _within_root(target, root):
-                    return self._error_response(403, "Forbidden", path)
+                    return mount, 403
                 if not os.path.isfile(target):
                     if not misses:
                         continue
                     last_segment = rel.rsplit("/", 1)[-1]
-                    if mount.spa_fallback and "." not in last_segment:
-                        index_target = os.path.realpath(os.path.join(root, mount.index_file))
-                        if _within_root(index_target, root) and os.path.isfile(index_target):
-                            target = index_target
-                        else:
-                            return self._error_response(404, "Not Found", path)
-                    else:
-                        return self._error_response(404, "Not Found", path)
+                    if not mount.spa_fallback or "." in last_segment:
+                        return mount, 404
+                    target = os.path.realpath(os.path.join(root, mount.index_file))
+                    if not _within_root(target, root) or not os.path.isfile(target):
+                        return mount, 404
                 fr = FileResponse(target)
-                if req is not None:
-                    fr.prepare_for_request(req.headers, method=req.method)
-                return fr
+                fr.prepare_for_request(req.headers, method=req.method)
+                return mount, fr
         return None
 
     def _to_response(self, result:Any, req: Optional[Request]=None, status_code_override: Optional[int]=None, response_class_override: Optional[type]=None)->Response:
@@ -3220,6 +3236,8 @@ class Cheema:
         if self._security_refusal is not None:
             await self._send_refusal(scope, send)
             return
+        if scope.get("root_path"):
+            scope = self._without_root_path(scope)
         nested = "cheema.mcp_call" in scope
         principal = _principal.get()
         if not nested and "cheema.entered" not in scope:
@@ -3237,6 +3255,66 @@ class Cheema:
                 APP_ENCODERS.set(outer_encoders)
             if nested and principal is not None:  # with none, the audit log names the user of the tool call
                 _principal.set(principal)
+
+    def _without_root_path(self, scope):
+        """The scope with ``root_path`` taken off the front of ``path``, where ASGI servers and
+        Starlette-based apps put it. Everything in the app works on the path that is left."""
+        root = str(scope["root_path"])
+        if scope.get(PATH_ROOT) == root or "cheema.mcp_call" in scope:
+            return scope  # taken off already
+        path = scope.get("path", "")
+        bare = root.rstrip("/")
+        if root != bare and path.startswith(root + "/"):  # the server put "/api/" in front of "/items"
+            head = root
+        elif bare and (path == bare or path.startswith(bare + "/")):
+            head = bare
+        else:
+            return scope  # an older server, or a test, that leaves it out
+        rest = path[len(head):] or "/"
+        # A route that spells the root path out is matched as sent, and only so: a second address,
+        # "/api/api/x", would be one that the proxy's own rules for "/api/x" don't cover.
+        if bare and (self._spells_out(bare, path, scope) or self._spells_out(bare, rest, scope)):
+            return scope
+        out = dict(scope)
+        out["path"] = rest
+        out["root_path"] = out[PATH_ROOT] = out[SENT_ROOT] = bare
+        raw = scope.get("raw_path")
+        if raw is not None:
+            raw_head = quote(head, safe=_PATH_SAFE + "%").encode("ascii")
+            cut = raw.startswith(raw_head + b"/") or raw == raw_head
+            out["raw_path"] = (raw[len(raw_head):] or b"/") if cut else quote(rest, safe=_PATH_SAFE).encode("ascii")
+        return out
+
+    def _spells_out(self, root: str, path: str, scope: dict) -> bool:
+        """Whether something added to this app has ``root`` written in its own path and answers ``path``.
+
+        Apps did that when the root path wasn't taken off for them, and they must keep working.
+        """
+        def under(prefix: str) -> bool:
+            return prefix == root or prefix.startswith(root + "/")
+
+        known = self._root_routes.get(root)
+        if known is None or known[0] != len(self._routes):
+            router = Router()
+            for r in self._routes:
+                if under(r.path):
+                    router.add(r.method, r.path, r)
+            if len(self._root_routes) >= 16:
+                self._root_routes.clear()
+            known = self._root_routes[root] = (len(self._routes), router)
+        if known[1]._trees:
+            for candidate in (path, _alternate_slash_path(path) if self.redirect_slashes else None):
+                if candidate is not None and any(known[1].match(method, candidate) for method in known[1]._trees):
+                    return True
+        prefixes = [m.prefix for m in self._static_mounts] + [prefix for prefix, _ in self._subapps]
+        if any(under(p) and (path == p or path.startswith(p + "/")) for p in prefixes):
+            return True
+        if any(getattr(mw, "endpoint", None) == path for mw in self.middleware._asgi_mws):  # such as the metrics page
+            return True
+        host = _scope_host(scope) if self._host_mounts else ""
+        inner = [app for pattern, app in self._host_mounts if _host_matches(pattern, host)]
+        inner += [app for prefix, app in self._subapps if not prefix]
+        return any(app is not self and isinstance(app, Cheema) and app._spells_out(root, path, scope) for app in inner)
 
     async def _security_startup(self) -> None:
         self._security_checked = True
@@ -3302,13 +3380,21 @@ class Cheema:
         mounted = self._select_mounted_app(scope)
         if mounted is not None:
             app, child_scope, mount_key = mounted
+            # What logs and metrics show as the route: the mounted app's own one where it gives it.
+            prefix = mount_key[1] if mount_key[0] == "path" else ""
+            scope["cheema.route"] = prefix + "/{path}"
             gate = self._mount_auth.get(mount_key)
             if gate is not None:
                 allowed, result = await self._check_mount_auth(gate, scope, receive, send)
                 if not allowed:
                     return
                 child_scope["cheema.mount_auth"] = result
-            await app(child_scope, receive, send)
+            try:
+                await app(child_scope, receive, send)
+            finally:
+                route = child_scope.get("cheema.route") if isinstance(app, Cheema) else None
+                if route is not None:
+                    scope["cheema.route"] = route if route == "__unmatched__" else prefix + route
             return
         if scope_type=="websocket":
             await self._handle_websocket(scope, receive, send)
@@ -3498,6 +3584,8 @@ class Cheema:
         for pattern, app in self._host_mounts:
             if _host_matches(pattern, host):
                 child_scope = dict(scope)
+                if not isinstance(app, Cheema):
+                    _restore_root_path(child_scope)
                 handle = self._mount_lifespans.get(id(app))
                 if handle is not None and handle.state:
                     child_scope["state"] = dict(handle.state)
@@ -3508,10 +3596,14 @@ class Cheema:
                 child_scope = dict(scope)
                 root_path = scope.get("root_path", "")
                 if self._mount_full_path.get(("path", prefix)):
+                    _restore_root_path(child_scope)
                     child_scope["path"] = root_path + path
+                    child_scope["root_path"] = root_path + prefix
+                elif not prefix and not isinstance(app, Cheema):
+                    _restore_root_path(child_scope)
                 else:
                     child_scope["path"] = path[len(prefix):] or "/"
-                child_scope["root_path"] = root_path + prefix
+                    child_scope["root_path"] = child_scope[PATH_ROOT] = root_path + prefix
                 handle = self._mount_lifespans.get(id(app))
                 if handle is not None and handle.state:
                     child_scope["state"] = dict(handle.state)
@@ -3578,9 +3670,22 @@ def _is_body_candidate(spec: ParamSpec):
 def _scope_host(scope: dict) -> str:
     for k, v in scope.get("headers", []):
         if k.decode("latin1").lower() == "host":
-            host = v.decode("latin1").split(":", 1)[0].strip().lower()
-            return host
+            host = v.decode("latin1").strip().lower()
+            # An IPv6 address holds colons itself: "[::1]:8000".
+            return host.partition("]")[0] + "]" if host.startswith("[") else host.split(":", 1)[0].strip()
     return ""
+
+def _restore_root_path(scope: dict) -> None:
+    """Put the root path back in front of ``path``, for a mounted app that takes what the server sent."""
+    scope.pop(PATH_ROOT, None)
+    sent = scope.pop(SENT_ROOT, None)
+    if sent is None:
+        return
+    if scope.get("root_path") == sent:
+        scope["path"] = sent + scope.get("path", "")
+    if scope.get("raw_path") is not None:
+        scope["raw_path"] = quote(sent, safe=_PATH_SAFE + "%").encode("ascii") + scope["raw_path"]
+
 
 def _client_left(ws: WebSocket, exc: Exception) -> bool:
     """Whether a WebSocket handler stopped because the connection ended, which is no error."""

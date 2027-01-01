@@ -22,6 +22,20 @@ from urllib.parse import quote
 
 _DONE = object()
 
+# The ``root_path`` that a scope's ``path`` no longer starts with. Servers and Starlette-based apps
+# put it in front of ``path``; the outermost Cheema app takes it off, and a mount takes off its prefix.
+PATH_ROOT = "cheema.path_root"
+# The part of it that the server sent in front of ``path``.
+SENT_ROOT = "cheema.sent_root"
+
+
+def public_path(scope: dict, path: str) -> str:
+    """``path`` in this app as a browser asks for it: behind the proxy path and mount prefix."""
+    root = str(scope.get("root_path") or "").rstrip("/")
+    if root and scope.get(PATH_ROOT) != root and (path == root or path.startswith(root + "/")):
+        return path  # the app spells its root path out in its own routes
+    return root + path
+
 
 def is_starlette_app(app: Any) -> bool:
     """True if ``app`` is an instance of a Starlette subclass (FastAPI, NiceGUI, ...)."""
@@ -153,7 +167,7 @@ def login_required(
         user = session.get(key) if isinstance(session, dict) else None
         if not user:
             if login_url is not None and request.scope.get("type") == "http" and request.scope.get("method") in ("GET", "HEAD"):
-                here = (request.scope.get("root_path", "") or "") + (request.scope.get("path", "") or "/")
+                here = public_path(request.scope, request.scope.get("path", "") or "/")
                 query = request.scope.get("query_string", b"")
                 if query:
                     here += "?" + query.decode("latin1")
