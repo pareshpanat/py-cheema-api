@@ -129,3 +129,33 @@ def test_an_error_in_a_gate_or_an_exception_handler_is_shown_without_logging(cap
     monkeypatch.setattr(logging.getLogger("cheema"), "handlers", [logging.StreamHandler()])
     assert client.get("/bad").status_code == 500
     assert capsys.readouterr().err.count("LookupError: handler is broken") == 1
+
+
+def test_scopes_of_a_user_object_count():
+    from dataclasses import dataclass, field
+
+    from cheema import Security
+
+    @dataclass
+    class User:
+        scopes: set = field(default_factory=lambda: {"read"})
+
+    def me():
+        return User()
+
+    app = Cheema(dependencies=[Depends(me)])
+
+    @app.get("/read")
+    def read(user=Security(me, scopes=["read"])):
+        return "ok"
+
+    @app.get("/write")
+    def write(user=Security(me, scopes=["write"])):
+        return "ok"
+
+    client = TestClient(app)
+    assert client.get("/read").status_code == 200
+    assert client.get("/write").status_code == 403
+    for user, status in ((None, 403), (object(), 403), ({"scopes": ("read",)}, 200), ({"scope": "write"}, 403)):
+        app.dependency_overrides[me] = lambda user=user: user
+        assert client.get("/read").status_code == status

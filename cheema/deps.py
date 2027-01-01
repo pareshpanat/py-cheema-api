@@ -1034,13 +1034,15 @@ async def _make_pydantic(cls: Any, values: dict[str, Any], path_param_names: set
         raise HTTPError(422, "Validation Error", {"errors": errors})
 
 def _extract_scopes_from_claims(value: Any):
-    if not isinstance(value, dict):
-        return set()
-    raw = value.get("scope")
+    """What ``scope`` (text) or ``scopes`` (several) hold: keys of a token, or attributes of a user object."""
+    def get(name: str) -> Any:
+        return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+    raw = get("scope")
     if isinstance(raw, str):
         return {s for s in raw.split() if s}
-    raw2 = value.get("scopes")
-    if isinstance(raw2, list):
+    raw2 = get("scopes")
+    if isinstance(raw2, (list, tuple, set, frozenset)):
         return {str(s) for s in raw2}
     return set()
 
