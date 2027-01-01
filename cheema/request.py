@@ -588,6 +588,10 @@ class Request:
         more = True
         while more:
             event=await receive()
+            if event["type"]=="http.disconnect":
+                # A server repeats this for every later call without waiting, so
+                # reading on would spin and freeze every other request.
+                raise HTTPError(400, "Client disconnected before the body was complete")
             if event["type"]!="http.request":
                 continue
             chunk = event.get("body", b"")
@@ -704,7 +708,8 @@ class Request:
             event = await receive()
             if event.get("type") != "http.request":
                 if event.get("type") == "http.disconnect":
-                    return
+                    # Ending quietly would hand the handler half a file as if it were whole.
+                    raise HTTPError(400, "Client disconnected before the body was complete")
                 continue
             chunk = bytes(event.get("body", b""))
             if chunk:
