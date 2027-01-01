@@ -303,13 +303,15 @@ class CORSMiddleware:
             req_headers = (headers.get("access-control-request-headers") or [""])[-1]
             is_preflight = method == "OPTIONS" and bool(origin) and bool(req_method)
 
+            any_origin = self._allow_origin_value("") == "*"
+
             def cors_headers() -> list[tuple[bytes, bytes]]:
-                out: list[tuple[bytes, bytes]] = []
-                if not origin or not self._origin_allowed(origin):
+                # A cache may keep this reply and give it to a page of another origin, so it says
+                # that it depends on the origin, or allows any, whatever this request came with.
+                out: list[tuple[bytes, bytes]] = [] if any_origin else [(b"vary", b"Origin")]
+                if not any_origin and not (origin and self._origin_allowed(origin)):
                     return out
                 out.append((b"access-control-allow-origin", self._allow_origin_value(origin).encode("latin1")))
-                if "*" not in self.allow_origins or self.allow_credentials or self.allow_origin_regex is not None:
-                    out.append((b"vary", b"Origin"))
                 if self.allow_credentials:
                     out.append((b"access-control-allow-credentials", b"true"))
                 if self.expose_headers:
@@ -338,12 +340,14 @@ class CORSMiddleware:
             async def send_wrapper(msg):
                 if msg.get("type") == "http.response.start":
                     headers0 = list(msg.get("headers", []))
-                    extras = cors_headers()
-                    for k, v in extras:
-                        if k.lower() == b"vary":
+                    present = {k.lower(): v for k, v in headers0}
+                    for k, v in cors_headers():
+                        if k == b"vary":
                             _append_vary(headers0, v.decode("latin1"))
-                        else:
+                        elif k not in present or k == b"access-control-expose-headers":  # a list may be spread
                             headers0.append((k, v))
+                        elif origin and present[k] != origin.encode("latin1"):  # two values would make the browser refuse the reply
+                            _upsert_header(headers0, k, v)
                     msg = dict(msg)
                     msg["headers"] = headers0
                 await send(msg)
@@ -358,6 +362,17 @@ def _is_event_stream(start: Any) -> bool:
     return any(k.lower() == b"content-type" and v.lower().startswith(b"text/event-stream") for k, v in start.get("headers", []))
 
 
+_REFUSED_ENCODING = re.compile(r";\s*q=0(?:\.0*)?\s*(?:;|$)")
+
+
+def _accepted_encodings(values: list[str]) -> str:
+    """The ``Accept-Encoding`` lines as one lower-case list, without what they refuse with ``q=0``."""
+    accepted = ",".join(values).lower()
+    if "q=0" in accepted:
+        accepted = ",".join(x for x in accepted.split(",") if not _REFUSED_ENCODING.search(x))
+    return accepted
+
+
 class GZipMiddleware:
     def __init__(self, minimum_size: int = 500):
         self.minimum_size = int(minimum_size)
@@ -369,13 +384,12 @@ class GZipMiddleware:
                 return
 
             req_headers = _headers_to_map(scope.get("headers"))
-            accepted_encodings = ",".join(req_headers.get("accept-encoding") or []).lower()
+            accepted_encodings = _accepted_encodings(req_headers.get("accept-encoding") or [])
             if "gzip" not in accepted_encodings:
                 await app(scope, receive, send)
                 return
 
             start_msg: Optional[dict[str, Any]] = None
-            body_chunks: list[bytes] = []
             passthrough = False
 
             async def capture_send(msg):
@@ -397,15 +411,17 @@ class GZipMiddleware:
                         await send(start_msg)
                         await send(msg)
                         return
-                    body_chunks.append(bytes(msg.get("body", b"")))
+                    # The whole reply: send it now, since background tasks may still run before the app returns.
+                    passthrough = True
+                    await send_whole(send, start_msg, bytes(msg.get("body", b"")))
                     return
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if passthrough or start_msg is None:
-                return
+            if not passthrough and start_msg is not None:
+                await send_whole(send, start_msg, b"")
 
-            raw = b"".join(body_chunks)
+        async def send_whole(send, start_msg: dict[str, Any], raw: bytes):
             status = int(start_msg.get("status", 200))
             headers0 = list(start_msg.get("headers", []))
             header_map = {k.lower(): v for k, v in headers0}
@@ -465,14 +481,13 @@ class CompressionMiddleware:
                 return
 
             req_headers = _headers_to_map(scope.get("headers"))
-            accepted_encodings = ",".join(req_headers.get("accept-encoding") or [])
+            accepted_encodings = _accepted_encodings(req_headers.get("accept-encoding") or [])
             encoding = self._select_encoding(accepted_encodings)
             if encoding is None:
                 await app(scope, receive, send)
                 return
 
             start_msg: Optional[dict[str, Any]] = None
-            body_chunks: list[bytes] = []
             passthrough = False
 
             async def capture_send(msg):
@@ -494,15 +509,17 @@ class CompressionMiddleware:
                         await send(start_msg)
                         await send(msg)
                         return
-                    body_chunks.append(bytes(msg.get("body", b"")))
+                    # The whole reply: send it now, since background tasks may still run before the app returns.
+                    passthrough = True
+                    await send_whole(send, encoding, start_msg, bytes(msg.get("body", b"")))
                     return
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if passthrough or start_msg is None:
-                return
+            if not passthrough and start_msg is not None:
+                await send_whole(send, encoding, start_msg, b"")
 
-            raw = b"".join(body_chunks)
+        async def send_whole(send, encoding: str, start_msg: dict[str, Any], raw: bytes):
             status = int(start_msg.get("status", 200))
             headers0 = list(start_msg.get("headers", []))
             header_map = {k.lower(): v for k, v in headers0}
