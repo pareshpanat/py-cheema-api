@@ -79,6 +79,9 @@ class CLICommand:
             hints = typing.get_type_hints(self.fn)
         except Exception:
             hints = {}
+        def shown(default: Any) -> str:
+            return repr(default).replace("%", "%%")  # argparse fills in %(name)s in help texts
+
         for p in self._params():
             if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 raise TypeError(f"command {self.name!r}: *args and **kwargs can't become command-line arguments")
@@ -95,9 +98,9 @@ class CLICommand:
             elif annotation is bool or isinstance(p.default, bool) and convert in (str, _to_bool):
                 parser.add_argument(flag, dest=p.name, action=argparse.BooleanOptionalAction, default=p.default)
             elif many:
-                parser.add_argument(flag, dest=p.name, type=convert, action="append", default=None, metavar=p.name.upper(), help=f"repeatable (default: {p.default!r})")
+                parser.add_argument(flag, dest=p.name, type=convert, action="append", default=None, metavar=p.name.upper(), help=f"repeatable (default: {shown(p.default)})")
             else:
-                parser.add_argument(flag, dest=p.name, type=convert, default=p.default, metavar=p.name.upper(), help=f"default: {p.default!r}")
+                parser.add_argument(flag, dest=p.name, type=convert, default=p.default, metavar=p.name.upper(), help=f"default: {shown(p.default)}")
         return parser
 
     def bind(self, argv: Sequence[str], app: Any) -> dict[str, Any]:
