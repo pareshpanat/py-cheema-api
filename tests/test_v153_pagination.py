@@ -1,10 +1,10 @@
-"""parse_pagination() limits belong to the app, not to the client."""
+"""parse_pagination() limits belong to the app, and sorting never fails on what a client asks for."""
 import functools
 
 import pytest
 
 from cheema import Cheema, Depends, HTTPException, TestClient
-from cheema.integrations import PageParams, parse_pagination
+from cheema.integrations import PageParams, apply_sorting, parse_pagination
 
 
 def make_app():
@@ -54,3 +54,17 @@ def test_a_number_no_database_takes_is_a_422(query, source):
         res = client.get(f"/plain?{query}")
         assert res.status_code == 422 and res.json()["detail"]["errors"][0]["loc"] == ["query", source]
         assert client.get("/plain?offset=9223372036854775807").status_code == 200
+
+
+def test_sorting_with_missing_and_mixed_values():
+    rows = [{"id": 2, "v": "b"}, {"id": 1, "v": None}, {"id": 3, "v": "a"}, {"id": 4}]
+
+    def ids(**kw):
+        return [r["id"] for r in apply_sorting(rows, **kw)]
+
+    assert ids(sort="id") == [1, 2, 3, 4] and ids(sort="id", order="desc") == [4, 3, 2, 1]
+    assert ids(sort="v") == [3, 2, 1, 4]
+    assert ids(sort="v", order="desc") == [1, 4, 2, 3]
+    assert ids(sort="nosuch") == ids(sort="nosuch", order="desc") == [2, 1, 3, 4]
+    assert [r["v"] for r in apply_sorting([{"v": 2}, {"v": "1"}, {"v": None}], sort="v")] == ["1", 2, None]
+    assert len(apply_sorting([object(), object()], sort="__class__")) == 2

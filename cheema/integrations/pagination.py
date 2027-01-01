@@ -106,11 +106,20 @@ def apply_pagination(items: Iterable[Any], params: PageParams):
 
 
 def apply_sorting(items: Iterable[Any], *, sort: Optional[str], order: str = "asc"):
+    """Sort by a field. Items without a value for it come last (first with ``order="desc"``), so an
+    unknown field leaves the order as it was."""
     seq = list(items)
     if not sort:
         return seq
     reverse = str(order).lower() == "desc"
-    return sorted(seq, key=lambda item: _sort_key(item, sort), reverse=reverse)
+    try:
+        return sorted(seq, key=lambda item: _sort_key(item, sort), reverse=reverse)
+    except TypeError:  # a null, or values of different types
+        pass
+    try:
+        return sorted(seq, key=lambda item: _nulls_last(_sort_key(item, sort)), reverse=reverse)
+    except TypeError:
+        return sorted(seq, key=lambda item: _nulls_last(_sort_key(item, sort), text=True), reverse=reverse)
 
 
 def apply_filters(items: Iterable[Any], filters: dict[str, Any] | None):
@@ -127,6 +136,10 @@ def _sort_key(item: Any, field_name: str):
     if isinstance(item, dict):
         return item.get(field_name)
     return getattr(item, field_name, None)
+
+
+def _nulls_last(value: Any, *, text: bool = False) -> tuple[bool, Any]:
+    return (value is None, 0 if value is None else str(value) if text else value)
 
 
 def _matches_filters(item: Any, filters: dict[str, Any]):
