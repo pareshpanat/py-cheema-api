@@ -58,7 +58,7 @@ _NO_STORE = [(b"cache-control", b"no-store")]
 
 
 def _json(data: Any, status: int = 200) -> JSONResponse:
-    return JSONResponse(data, status=status, headers=list(_NO_STORE))
+    return JSONResponse(data, status=status, headers=list(_NO_STORE), encoders={})
 
 
 def _names(value: Any, *, allowed: Iterable[str], what: str) -> list[str]:

@@ -270,7 +270,7 @@ class OAuthSignIn:
         raw_body = Body(default=b"", media_type="application/octet-stream")
 
         async def oauth_metadata(req: Request):
-            return JSONResponse(self.metadata())
+            return JSONResponse(self.metadata(), encoders={})
 
         async def oauth_authorize(req: Request):
             return self._authorize_page(req)
@@ -374,7 +374,7 @@ class OAuthSignIn:
         }
         if name:
             body["client_name"] = name
-        return JSONResponse(body, status=201, headers=list(_NO_STORE))
+        return JSONResponse(body, status=201, headers=list(_NO_STORE), encoders={})
 
     def _client(self, client_id: Any) -> Optional[dict[str, Any]]:
         if not isinstance(client_id, str) or client_id.count(".") != 2 or not client_id.startswith("cm1.") or not client_id.isascii():
@@ -560,7 +560,7 @@ class OAuthSignIn:
                 raise _TokenError("unsupported_grant_type", "use authorization_code, or refresh_token when one was issued")
         except _TokenError as exc:
             return _oauth_error(exc.error, exc.description)
-        return JSONResponse(body, headers=list(_NO_STORE))
+        return JSONResponse(body, headers=list(_NO_STORE), encoders={})
 
     async def _exchange_code(self, form: dict[str, str], client_id: str) -> dict[str, Any]:
         code = _hash(form.get("code", ""))
@@ -668,7 +668,7 @@ def _b64json(value: dict[str, Any]) -> str:
 
 
 def _oauth_error(error: str, description: str) -> Response:
-    return JSONResponse({"error": error, "error_description": description}, status=400, headers=list(_NO_STORE))
+    return JSONResponse({"error": error, "error_description": description}, status=400, headers=list(_NO_STORE), encoders={})
 
 
 def _error_page(message: str) -> Response:

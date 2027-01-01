@@ -941,7 +941,7 @@ class MCPServer:
             return await server.handle(req, raw, dependencies=app_dependencies)
 
         async def mcp_other(req: Request):
-            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Method Not Allowed: the MCP endpoint takes POST"), status=405, headers=[(b"allow", b"POST")])
+            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Method Not Allowed: the MCP endpoint takes POST"), status=405, headers=[(b"allow", b"POST")], encoders={})
 
         # The endpoint checks its own auth= (production mode reports it when there is none);
         # GET and DELETE only answer 405.
@@ -961,7 +961,7 @@ class MCPServer:
             assert self.resource_url is not None
 
             async def protected_resource_metadata(req: Request):
-                return JSONResponse(server.protected_resource_metadata())
+                return JSONResponse(server.protected_resource_metadata(), encoders={})
 
             _mark_gate(protected_resource_metadata, "public")
 
@@ -995,7 +995,7 @@ class MCPServer:
         origin = headers.get("origin")
         if origin is not None and origin.rstrip("/").lower() not in self.allowed_origins:
             log_event("mcp.origin_refused", level=30, origin=origin)
-            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Origin not allowed"), status=403)
+            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Origin not allowed"), status=403, encoders={})
         principal: Any = None
         if self.auth is not None:
             try:
@@ -1022,24 +1022,24 @@ class MCPServer:
         try:
             message = json.loads(raw.decode("utf-8")) if raw else None
         except (ValueError, RecursionError):  # ValueError: not UTF-8, not JSON, or a number too long
-            return JSONResponse(p.error_body(None, p.PARSE_ERROR, "Parse error: the body isn't JSON"), status=400)
+            return JSONResponse(p.error_body(None, p.PARSE_ERROR, "Parse error: the body isn't JSON"), status=400, encoders={})
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: send one JSON-RPC 2.0 object"), status=400)
+            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: send one JSON-RPC 2.0 object"), status=400, encoders={})
         method = message.get("method")
         request_id = message.get("id")
         if isinstance(request_id, str) and not _encodes(request_id):
-            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: the id isn't valid Unicode text"), status=400)
+            return JSONResponse(p.error_body(None, p.INVALID_REQUEST, "Invalid request: the id isn't valid Unicode text"), status=400, encoders={})
         if method is None and ("result" in message or "error" in message) and self._accept_answer(req, principal, message):
             return Response(status=202)
         if not isinstance(method, str):
-            return JSONResponse(p.error_body(request_id, p.INVALID_REQUEST, "Invalid request: no method"), status=400)
+            return JSONResponse(p.error_body(request_id, p.INVALID_REQUEST, "Invalid request: no method"), status=400, encoders={})
         if "id" not in message:
             return Response(status=202)  # a notification, such as notifications/initialized
         params = message.get("params")
         if params is None:
             params = {}
         if not isinstance(params, dict):
-            return JSONResponse(p.error_body(request_id, p.INVALID_PARAMS, "params must be an object"), status=400)
+            return JSONResponse(p.error_body(request_id, p.INVALID_PARAMS, "params must be an object"), status=400, encoders={})
 
         version = p.requested_version(message)
         modern = version is not None
@@ -1530,7 +1530,7 @@ class MCPServer:
             parts.append(f'error="{challenge.error}"')
         header = "Bearer " + ", ".join(parts)
         body = p.error_body(None, p.INVALID_REQUEST, challenge.message)
-        return JSONResponse(body, status=challenge.status, headers=[(b"www-authenticate", header.encode("latin-1", "replace"))])
+        return JSONResponse(body, status=challenge.status, headers=[(b"www-authenticate", header.encode("latin-1", "replace"))], encoders={})
 
     # -- tool calls ------------------------------------------------------------------------
     async def call_tool(self, params: dict[str, Any], req: Request, *, principal: Any = None, remote_tools: Optional[dict[str, MCPTool]] = None, state: Optional[CallState] = None) -> dict[str, Any]:
@@ -1797,9 +1797,9 @@ def _encodes(text: str) -> bool:
 
 def _reply(body: dict[str, Any], status: int = 200) -> Response:
     """A JSON-RPC message as the reply, with ``?`` for text that UTF-8 can't hold."""
-    reply = JSONResponse(body, status=status)
+    reply = JSONResponse(body, status=status, encoders={})
     if b"\\ud" in reply.body:  # an escaped half (some clients refuse it), or just a backslash in a text
-        return JSONResponse(_clean(body), status=status)
+        return JSONResponse(_clean(body), status=status, encoders={})
     return reply
 
 

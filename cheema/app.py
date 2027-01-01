@@ -2407,7 +2407,7 @@ class Cheema:
                     results["checks"][check_name] = {"ok": passed}
                     ok = ok and passed
             results["status"] = "ok" if ok else "unavailable"
-            return JSONResponse(results, status=200 if ok else 503, headers=[(b"cache-control", b"no-store")])
+            return JSONResponse(results, status=200 if ok else 503, headers=[(b"cache-control", b"no-store")], encoders={})
 
         # A readiness probe answers load balancers, so it is open; it shows only up or down.
         _mark_gate(_ready, "public")

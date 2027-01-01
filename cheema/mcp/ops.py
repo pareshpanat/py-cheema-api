@@ -260,13 +260,13 @@ def add_commands(server: Any, names: Iterable[str]) -> None:
                 except SystemExit as exc:  # sys.exit() ends a command, not the server
                     value = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
                     if value and not isinstance(exc.code, int):
-                        return JSONResponse({"command": command.name, "exit_code": 1, "error": str(exc.code)}, status=500)
+                        return JSONResponse({"command": command.name, "exit_code": 1, "error": str(exc.code)}, status=500, encoders={})
                     value = int(value)
                 if isinstance(value, bool) or not isinstance(value, int):
                     out: dict[str, Any] = {"command": command.name, "result": _jsonable(value)}
                 else:
                     out = {"command": command.name, "exit_code": value}
-                return JSONResponse(out, status=200 if out.get("exit_code", 0) == 0 else 500)
+                return JSONResponse(out, status=200 if out.get("exit_code", 0) == 0 else 500, encoders={})
 
             return handler
 
