@@ -289,8 +289,11 @@ log_line = redact_secrets(model_reply)                        # keys and tokens 
   early. Put `UNTRUSTED_NOTICE` in the system prompt.
 - `check_sql(sql, tables=...)` allows one `SELECT` or `WITH ... SELECT` and refuses comments, a
   second statement, writes (including data-changing CTEs, `SELECT INTO` and `FOR UPDATE`) and
-  functions that read files, reach the network or sleep. With `tables`, every table after `FROM`
-  or `JOIN` must be listed.
+  functions that read files, reach the network or sleep. With `tables`, every table the query
+  reads must be listed, whether it is named after `FROM`, `JOIN`, `APPLY` or `IN`, quoted,
+  bracketed or in parentheses. It also refuses dollar quoting and text that SQL dialects read
+  differently; `strict=False` leaves those checks out. It is a check, not a full SQL parser, so
+  give the query's database user read-only rights to those tables alone.
 - `safe_argv(text, allowed_programs=...)` refuses shell syntax and programs you didn't list, and
   options unless `allow_options=True`, since an option like `--upload-pack=...` can run another
   program.

@@ -149,7 +149,7 @@ async def catalog():
 
 What is **not** cached:
 
-- requests with an `Authorization` or `Cookie` header, since their answers are usually per user (set `skip_authorized=False` with a `key` or `vary` that names the user if you want per-user entries)
+- requests with an `Authorization`, `Cookie` or API key header (`x-api-key`, or one given to `api_key_auth()`), since their answers are usually per user (set `skip_authorized=False` with a `key` or `vary` that names the user if you want per-user entries; a `vary` that names the API key header is enough by itself)
 - responses other than 200 (change with `statuses=`)
 - responses with `Set-Cookie`, `Cache-Control: no-store` or `private`, or `Vary: *`
 - streaming responses and responses with background tasks
