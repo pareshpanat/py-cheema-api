@@ -113,9 +113,9 @@ async def private(_: str = Depends(api_key)):
 ```python
 from cheema import CORSMiddleware, GZipMiddleware, TrustedHostMiddleware
 
-app.use(TrustedHostMiddleware(["localhost", "127.0.0.1"]))
-app.use(CORSMiddleware(allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]))
-app.use(GZipMiddleware(minimum_size=500))
+app.use_asgi(TrustedHostMiddleware(["localhost", "127.0.0.1"]))
+app.use_asgi(CORSMiddleware(allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]))
+app.use_asgi(GZipMiddleware(minimum_size=500))
 ```
 
 You can tune runtime limits in `Cheema(...)`:

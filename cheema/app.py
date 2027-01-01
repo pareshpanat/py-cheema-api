@@ -509,6 +509,26 @@ def _sri_attrs(url: str) -> str:
     return f' integrity="{digest}" crossorigin="anonymous"' if digest else ""
 
 
+def _wraps_an_app(mw: Any) -> bool:
+    """True for an ASGI middleware, ``mw(app)``, which can't take ``(request, call_next)``."""
+    if isinstance(mw, type):
+        return False
+    try:
+        sig = inspect.signature(mw)
+    except (TypeError, ValueError):
+        return False
+    try:
+        sig.bind(None, None)
+        return False
+    except TypeError:
+        pass
+    try:
+        sig.bind(None)
+    except TypeError:
+        return False
+    return True
+
+
 class Cheema:
     def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: bool = False, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
         self.router=Router()
@@ -1236,6 +1256,13 @@ class Cheema:
         return deco
 
     def use(self, mw):
+        """Add ``mw``, a ``middleware(request, call_next)``.
+
+        An ASGI middleware, ``mw(app)``, such as ``GZipMiddleware()`` is added as
+        :meth:`use_asgi` would.
+        """
+        if _wraps_an_app(mw):
+            return self.use_asgi(mw)
         self.middleware.add(mw)
         self._rebuild_execution_chains()
         return mw
