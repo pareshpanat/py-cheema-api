@@ -88,8 +88,13 @@ def ops_tools(actuator: Any, include: Iterable[str]) -> list[Any]:
     return tools
 
 
-def _scheduler_list(app: Any, name: Optional[str]) -> dict[str, Any]:
+def _scheduler_list(app: Any, name: Optional[str], only: Optional[str] = None) -> dict[str, Any]:
+    """The schedulers, or the one called ``name``. ``only`` is the one the tools are limited to."""
     schedulers = dict(getattr(app, "_schedulers", {}))
+    if only is not None:
+        name = name or only
+        if name != only or name not in schedulers:
+            raise HTTPError(404, f"no scheduler named {name!r}; these tools are for {only!r}")
     if name is None:
         return schedulers
     if name not in schedulers:
@@ -105,7 +110,7 @@ def add_jobs(server: Any, *, scheduler: Optional[str], allow_run: bool) -> None:
 
     async def list_scheduled_jobs():
         """Every scheduled job: its trigger, whether it is paused or running, next and last run, last status and error."""
-        found = _scheduler_list(app, scheduler)
+        found = _scheduler_list(app, None, only=scheduler)
         return {name: s.info() for name, s in found.items()}
 
     async def get_job_queues():
@@ -121,8 +126,9 @@ def add_jobs(server: Any, *, scheduler: Optional[str], allow_run: bool) -> None:
 
         async def run_scheduled_job(job: str, scheduler_name: Optional[str] = None):
             """Run one scheduled job now, outside its schedule, and wait for it to finish. A job
-            already running isn't started twice unless it allows overlap. Returns its status."""
-            found = _scheduler_list(app, scheduler_name or scheduler)
+            already running isn't started twice unless it allows overlap. Returns its status,
+            which is "running" for a job that goes on after this call stops waiting."""
+            found = _scheduler_list(app, scheduler_name or None, only=scheduler)
             owners = [(n, s) for n, s in found.items() if job in s.jobs]
             if not owners:
                 raise HTTPError(404, f"no scheduled job named {job!r}")
