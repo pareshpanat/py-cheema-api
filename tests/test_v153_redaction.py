@@ -40,7 +40,9 @@ def test_redacted_json_logs_hide_secrets_in_exceptions(fmt, buf):
     assert "RuntimeError" in text and "upstream refused key" in text
 
 
-def test_json_logs_without_redaction_keep_the_exception_text(buf):
+def test_json_logs_without_redaction_keep_the_exception_text(buf, monkeypatch):
+    for handler in logging.getLogger().handlers:  # pytest's own: another test may have left a filter on them
+        monkeypatch.setattr(handler, "filters", [])
     configure_logging("json", stream=buf)
     try:
         raise RuntimeError(KEY)
