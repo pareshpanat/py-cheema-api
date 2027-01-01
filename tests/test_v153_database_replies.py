@@ -6,6 +6,8 @@ import pytest
 from cheema import (
     Cheema,
     CSVResponse,
+    DBAPIDatabase,
+    MySQLDatabase,
     NDJSONResponse,
     SQLiteDatabase,
     TestClient,
@@ -266,3 +268,91 @@ def test_a_table_read_through_the_raw_connection_can_be_returned(tmp_path, place
             assert client.get("/frame").json() == [{"id": 1, "name": "ann"}]
             assert client.get("/csv").text == "id,name\r\n1,ann\r\n"
             assert client.get("/cursor").json() == [{"id": 1, "name": "ann"}]
+
+
+class ClosingCursor:
+    """A cursor that a rollback closes, as ODBC drivers do it."""
+
+    description = [("x",)]
+
+    def __init__(self, conn):
+        self.conn, self.turn, self.left = conn, conn.turn, list(range(1, 1501))
+
+    def execute(self, *args):
+        return self
+
+    def fetchmany(self, size):
+        if self.turn != self.conn.turn:
+            raise RuntimeError("Invalid cursor state")
+        rows, self.left = self.left[:size], self.left[size:]
+        return [(x,) for x in rows]
+
+    def close(self):
+        pass
+
+
+class ClosingConnection:
+    turn = 0
+
+    def cursor(self):
+        return ClosingCursor(self)
+
+    def rollback(self):
+        self.turn += 1
+
+    def commit(self):
+        pass
+
+    close = commit
+
+
+@pytest.mark.parametrize("reply", ["a cursor", "a cursor in a generator"])
+def test_a_cursor_of_the_raw_connection_stays_open_for_the_reply(reply):
+    db = DBAPIDatabase(ClosingConnection, pool_size=1, acquire_timeout=0.3)
+    app = Cheema()
+    app.add_database(db)
+
+    @app.get("/rows")
+    async def rows(conn=use_database()):
+        cur = conn.raw.cursor()
+        if reply == "a cursor":
+            return CSVResponse(cur)
+
+        def read():
+            while batch := cur.fetchmany(500):
+                yield from batch
+
+        return CSVResponse(read(), columns=["x"])
+
+    with TestClient(app) as client:
+        for _ in range(2):
+            assert len(client.get("/rows").text.splitlines()) == 1501
+        assert len(db._idle) == 1
+
+
+@pytest.mark.parametrize("reply", ["a cursor", "a cursor in a generator"])
+def test_an_unbuffered_mysql_cursor_can_be_a_reply(reply):
+    # PyMySQL's own cursor has all rows at once, but an SSCursor fetches them as it is read.
+    class Result:
+        unbuffered_active = True
+
+    class Connection(ClosingConnection):
+        _result = Result()
+
+        def rollback(self):
+            self._result.unbuffered_active = False
+            self.turn += 1
+
+    db = MySQLDatabase(host="nowhere", pool_size=1, acquire_timeout=0.3)
+    db._connect_raw = Connection
+    app = Cheema()
+    app.add_database(db)
+
+    @app.get("/rows")
+    async def rows(conn=use_database()):
+        cur = conn.raw.cursor()
+        return NDJSONResponse(cur if reply == "a cursor" else iter(lambda: cur.fetchmany(1) or None, None))
+
+    with TestClient(app) as client:
+        assert len(client.get("/rows").text.splitlines()) == 1500
+        assert db.stats.in_use == 0

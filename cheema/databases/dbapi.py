@@ -545,6 +545,9 @@ class MySQLDatabase(DBAPIDatabase):
         autocommit = getattr(link.raw, "get_autocommit", None)
         return self.begin_statement if callable(autocommit) and autocommit() else None
 
+    def _unread(self, link: Link) -> bool:
+        return bool(getattr(getattr(link.raw, "_result", None), "unbuffered_active", False))  # an SSCursor
+
     def _detach(self, link: Link, cur: Any) -> Link:
         rows = _Fetched(cur)
         cur.close()

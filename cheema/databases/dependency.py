@@ -37,6 +37,12 @@ def _is_read_later(source: Any) -> bool:
     return kind in ("cursor", "duckdb") or (kind == "pyarrow" and hasattr(source, "read_next_batch"))
 
 
+def _reads_a_cursor(source: Any) -> bool:
+    """Whether the generator ``source`` has a database cursor at hand, in a variable of its own or of the handler."""
+    frame = getattr(source, "ag_frame", None) or getattr(source, "gi_frame", None)
+    return frame is not None and any(table_kind(value) == "cursor" for value in frame.f_locals.values())
+
+
 def _reply_reads(req: Request, conn: Any) -> bool:
     """Whether the reply reads from ``conn`` itself: an ``iterate()`` that hasn't ended, or ``conn.raw``."""
     if not isinstance(conn, PooledConnection) or "cheema.handler_result" not in req.scope or req.scope.get("cheema.handler_error") is not None:
@@ -52,12 +58,13 @@ def _reply_reads(req: Request, conn: Any) -> bool:
         return streamed
     if not conn._link.raw_read:
         return False
-    db, tables = conn._db, [s for s in _sources(result) if _is_read_later(s)]
-    if db._detaches:  # it can be read next to what others do
+    db, sources = conn._db, _sources(result)
+    tables = [s for s in sources if _is_read_later(s)]
+    if db._detaches and not db._unread(conn._link):  # it can be read next to what others do
         db._readers.update(tables)
         return False
-    # A generator may read a cursor of conn.raw. That can't be seen, so it is assumed where keeping one is free.
-    return bool(tables) or (streamed and db._lends)
+    # Whether a generator reads conn.raw can't always be seen, so it is assumed where keeping one is free.
+    return bool(tables) or (streamed and (db._lends or db._unread(conn._link) or any(_reads_a_cursor(s) for s in sources)))
 
 
 async def _keep_for_reply(req: Request, conn: Any) -> None:
