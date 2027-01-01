@@ -26,10 +26,9 @@ _logger = logging.getLogger("cheema.security")
 # Key set downloads run in their own two threads, so a slow identity provider can't use up the
 # threads other requests need. Each request waiting for one holds one of the app's request slots,
 # and anyone can send a made-up ``kid``: so only a few wait, across all key sets, and the rest go
-# on with the keys there are. While there are none at all nobody can sign in, so more may wait.
+# on with the keys there are. All wait for the first key set, unless the last try for it failed.
 _JWKS_MAX_WAITERS = 8
 _JWKS_MAX_WAIT_SECONDS = 5.0
-_JWKS_MAX_FIRST_WAITERS = 100
 _JWKS_MAX_FIRST_WAIT_SECONDS = 10.0
 # Keys that expired are used while the provider can't be reached, for this long.
 _JWKS_MAX_STALE_SECONDS = 86_400.0
@@ -38,7 +37,6 @@ _jwks_refresh_lock = threading.Lock()  # never held while downloading
 _jwks_pending: dict[tuple[int, str], Future] = {}
 _jwks_pool: Optional[tuple[int, ThreadPoolExecutor]] = None  # (process id, pool): threads don't survive a fork
 _jwks_waiting = 0
-_jwks_first_waiting = 0
 
 try:
     import jwt as _pyjwt
@@ -394,12 +392,12 @@ def _plan_keys(secret: Optional[str], public_key: Optional[str], jwks_url: Optio
 class _KeysStale(Exception):
     """The key set must be downloaded before the token can be checked, or checked well.
 
-    ``none`` says that there are no keys at all, ``usable`` that the old ones will do if the
+    ``first`` says that it will be the first one, ``usable`` that the old keys will do if the
     download takes too long or fails.
     """
 
-    def __init__(self, *, none: bool = False, usable: bool = False):
-        self.none = none
+    def __init__(self, *, first: bool = False, usable: bool = False):
+        self.first = first
         self.usable = usable
 
 def _jwks_executor() -> ThreadPoolExecutor:
@@ -457,7 +455,7 @@ class JWKSCache:
         """The keys for a request, which must not download them itself: raises ``_KeysStale`` to wait."""
         found = self._cached(url)
         if found is None:
-            raise _KeysStale(none=True)
+            raise _KeysStale(first=url not in self._failing())
         data, age = found
         if age >= self.ttl_seconds:
             pending = self._pending_refresh(url)
@@ -597,26 +595,24 @@ def _decode_jwt_with_pyjwt(token: str, *, algorithms: Optional[list[str]], secre
 async def _verify_off_loop(fetches_keys: bool, token: str, **kwargs: Any):
     # Downloading a key set blocks; run it in a worker thread so one slow identity provider
     # doesn't stall every other request on the event loop.
-    global _jwks_waiting, _jwks_first_waiting
+    global _jwks_waiting
     if not fetches_keys:
         return _decode_jwt_with_pyjwt(token, **kwargs)
     try:
         return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, **kwargs)
     except _KeysStale as exc:
         stale = exc
-    waits = _jwks_first_waiting < _JWKS_MAX_FIRST_WAITERS if stale.none else _jwks_waiting < _JWKS_MAX_WAITERS
+    waits = stale.first or _jwks_waiting < _JWKS_MAX_WAITERS
     if waits:
-        _jwks_first_waiting += stale.none
-        _jwks_waiting += not stale.none
+        _jwks_waiting += not stale.first
         try:
             future = kwargs["jwks_cache"]._pending_refresh(kwargs["jwks_url"])
             if future is not None:
                 # wait() leaves the download running if this request gives up.
-                seconds = _JWKS_MAX_FIRST_WAIT_SECONDS if stale.none else _JWKS_MAX_WAIT_SECONDS
+                seconds = _JWKS_MAX_FIRST_WAIT_SECONDS if stale.first else _JWKS_MAX_WAIT_SECONDS
                 await asyncio.wait([asyncio.wrap_future(future)], timeout=seconds)
         finally:
-            _jwks_first_waiting -= stale.none
-            _jwks_waiting -= not stale.none
+            _jwks_waiting -= not stale.first
     if waits or stale.usable:
         try:
             return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, waited=True, **kwargs)

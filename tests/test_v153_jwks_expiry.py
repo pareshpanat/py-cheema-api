@@ -146,14 +146,32 @@ def test_the_first_download_is_shared_and_everyone_waits_for_it():
         provider = Provider()
         provider.release = threading.Event()
         cache, ask = setup(provider)
-        calls = [asyncio.ensure_future(ask(token())) for _ in range(60)]
+        calls = [asyncio.ensure_future(ask(token())) for _ in range(150)]
         await asyncio.sleep(0.2)
         started = time.monotonic()
         await asyncio.to_thread(lambda: None)  # the shared threads are free
         assert time.monotonic() - started < 0.5
         provider.release.set()
-        assert await asyncio.gather(*calls) == ["a"] * 60
-        assert provider.calls == 1 and security._jwks_first_waiting == 0 == security._jwks_waiting
+        assert await asyncio.gather(*calls) == ["a"] * 150
+        assert provider.calls == 1 and security._jwks_waiting == 0
+
+    asyncio.run(main())
+
+
+def test_few_wait_for_a_provider_that_failed_before():
+    async def main():
+        provider = Provider()
+        provider.down = True
+        cache, ask = setup(provider)
+        assert await ask(token()) == 401
+        provider.release = threading.Event()
+        older(cache, 1)
+        calls = [asyncio.ensure_future(ask(MADE_UP)) for _ in range(40)]
+        await asyncio.sleep(0.3)
+        assert sum(call.done() for call in calls) == 32
+        provider.release.set()
+        assert set(await asyncio.gather(*calls)) == {401}
+        assert provider.calls == 2 and security._jwks_waiting == 0
 
     asyncio.run(main())
 
