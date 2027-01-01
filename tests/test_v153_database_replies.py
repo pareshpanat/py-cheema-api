@@ -231,3 +231,38 @@ def test_a_backend_of_the_apps_own_may_hand_out_connections_of_another(tmp_path)
     with TestClient(_app(db, REPLIES["ndjson"], "SELECT 1 AS x")) as client:
         assert [client.get("/rows").text for _ in range(3)] == ['{"x":1}\n'] * 3
         assert db.inner.info()["in_use"] == 0
+
+
+@pytest.mark.parametrize("place", ["file", "memory"])
+def test_a_table_read_through_the_raw_connection_can_be_returned(tmp_path, place):
+    # ``pandas.read_sql(sql, conn.raw)``: like a DataFrame this has all its rows, and no hash.
+    class Frame:
+        columns = ["id", "name"]
+        __hash__ = None
+
+        def __init__(self, cur):
+            self.rows = cur.fetchall()
+
+        def itertuples(self, index=True, name="Pandas"):
+            return iter([tuple(row) for row in self.rows])
+
+    app = Cheema()
+    app.add_database(_sqlite(tmp_path, place))
+
+    @app.get("/frame")
+    async def frame(conn=use_database()):
+        return Frame(conn.raw.execute("SELECT 1, 'ann'"))
+
+    @app.get("/csv")
+    async def as_csv(conn=use_database()):
+        return CSVResponse(Frame(conn.raw.execute("SELECT 1, 'ann'")))
+
+    @app.get("/cursor")
+    async def cursor(conn=use_database()):
+        return conn.raw.execute("SELECT 1 AS id, 'ann' AS name")
+
+    with TestClient(app) as client:
+        for _ in range(2):
+            assert client.get("/frame").json() == [{"id": 1, "name": "ann"}]
+            assert client.get("/csv").text == "id,name\r\n1,ann\r\n"
+            assert client.get("/cursor").json() == [{"id": 1, "name": "ann"}]

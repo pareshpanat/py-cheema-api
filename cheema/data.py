@@ -147,6 +147,8 @@ async def _iter_table(data: Any, kind: str, batch_size: int) -> AsyncIterator[An
         rows = await _maybe_await(data.fetchmany(batch_size))
         if not rows:
             break
+        if type(rows[0]).__module__ == "sqlite3":  # sqlite3.Row, which SQLiteDatabase uses
+            rows = [tuple(row) for row in rows]
         for row in rows:
             yield row
 

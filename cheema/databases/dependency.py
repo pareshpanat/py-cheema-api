@@ -5,7 +5,7 @@ import asyncio
 import inspect
 from typing import Any
 
-from ..data import is_table
+from ..data import table_kind
 from ..deps import Depends
 from ..request import Request
 from ..response import Response
@@ -31,6 +31,12 @@ def _sources(result: Any) -> list[Any]:
     return [result, getattr(result, "content", None), getattr(getattr(result, "_rows", None), "source", None)]
 
 
+def _is_read_later(source: Any) -> bool:
+    """Whether ``source`` fetches its rows as they are sent. A DataFrame or an Arrow table holds them all."""
+    kind = table_kind(source)
+    return kind in ("cursor", "duckdb") or (kind == "pyarrow" and hasattr(source, "read_next_batch"))
+
+
 def _reply_reads(req: Request, conn: Any) -> bool:
     """Whether the reply reads from ``conn`` itself: an ``iterate()`` that hasn't ended, or ``conn.raw``."""
     if not isinstance(conn, PooledConnection) or "cheema.handler_result" not in req.scope or req.scope.get("cheema.handler_error") is not None:
@@ -46,7 +52,7 @@ def _reply_reads(req: Request, conn: Any) -> bool:
         return streamed
     if not conn._link.raw_read:
         return False
-    db, tables = conn._db, [s for s in _sources(result) if is_table(s)]
+    db, tables = conn._db, [s for s in _sources(result) if _is_read_later(s)]
     if db._detaches:  # it can be read next to what others do
         db._readers.update(tables)
         return False
@@ -60,7 +66,7 @@ async def _keep_for_reply(req: Request, conn: Any) -> None:
     await db._lend(conn._link)
     conn._kept = True
     reads = [ref() for ref in conn._reads]
-    if any(is_table(s) or any(s is rows for rows in reads) for s in _sources(req.scope["cheema.handler_result"]) if s is not None):
+    if any(_is_read_later(s) or any(s is rows for rows in reads) for s in _sources(req.scope["cheema.handler_result"]) if s is not None):
         # The reply is these rows and nothing else, so the app may stop it once the client has left.
         req.scope["cheema.reply_holds_connection"] = True
     released = False
