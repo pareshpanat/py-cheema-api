@@ -24,7 +24,9 @@ from .response import (
     Encoder,
     Headers,
     StreamingResponse,
+    content_disposition,
     dumps_json,
+    header_pairs,
     negotiate_content_type,
     to_jsonable,
 )
@@ -399,10 +401,9 @@ class JSONArrayResponse(StreamingResponse):
 
 
 def _with_filename(headers: Optional[Headers], filename: Optional[str]) -> list:
-    hdrs = list(headers or [])
+    hdrs = header_pairs(headers)
     if filename:
-        safe = filename.replace('"', "").replace("\r", "").replace("\n", "")
-        hdrs.append((b"content-disposition", f'attachment; filename="{safe}"'.encode("latin1", "ignore")))
+        hdrs.append((b"content-disposition", content_disposition(filename)))
     return hdrs
 
 

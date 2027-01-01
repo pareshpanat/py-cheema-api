@@ -4,7 +4,16 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any, Optional
 
-from .response import Background, Encoder, Headers, Response, dumps_json
+from .response import (
+    APP_ENCODERS,
+    Background,
+    Encoder,
+    Headers,
+    Response,
+    dumps_json,
+    typed_headers,
+    utf8,
+)
 
 PROBLEM_CONTENT_TYPE = b"application/problem+json"
 _STANDARD_MEMBERS = frozenset({"type", "title", "status", "detail", "instance"})
@@ -79,17 +88,15 @@ class ProblemDetailsResponse(Response):
     ):
         payload = build_problem(status, title=title, detail=detail, type=type, instance=instance, extensions=extensions)
         self.problem = payload
-        hdrs = list(headers or [])
-        hdrs.append((b"content-type", PROBLEM_CONTENT_TYPE))
-        super().__init__(status=int(status), headers=hdrs, body=dumps_json(payload, encoders=encoders).encode("utf-8"), background=background)
+        encoders = APP_ENCODERS.get() if encoders is None else encoders
+        super().__init__(status=int(status), headers=typed_headers(headers, PROBLEM_CONTENT_TYPE), body=utf8(dumps_json(payload, encoders=encoders)), background=background)
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any], *, headers: Optional[Headers] = None, encoders: Optional[dict[Any, Encoder]] = None) -> "ProblemDetailsResponse":
         obj = cls.__new__(cls)
         obj.problem = dict(payload)
-        hdrs = list(headers or [])
-        hdrs.append((b"content-type", PROBLEM_CONTENT_TYPE))
-        Response.__init__(obj, status=int(payload.get("status", 500)), headers=hdrs, body=dumps_json(payload, encoders=encoders).encode("utf-8"))
+        encoders = APP_ENCODERS.get() if encoders is None else encoders
+        Response.__init__(obj, status=int(payload.get("status", 500)), headers=typed_headers(headers, PROBLEM_CONTENT_TYPE), body=utf8(dumps_json(payload, encoders=encoders)))
         return obj
 
 
@@ -101,5 +108,5 @@ def raw_error_body(scope: dict, status: int, message: str) -> tuple[bytes, bytes
     """Content type and body for an error sent straight from ASGI middleware."""
     if scope_wants_problem_details(scope):
         payload = problem_from_error(status, message, instance=scope.get("path"))
-        return PROBLEM_CONTENT_TYPE, dumps_json(payload).encode("utf-8")
-    return b"application/json; charset=utf-8", dumps_json({"error": message}).encode("utf-8")
+        return PROBLEM_CONTENT_TYPE, utf8(dumps_json(payload))
+    return b"application/json; charset=utf-8", utf8(dumps_json({"error": message}))

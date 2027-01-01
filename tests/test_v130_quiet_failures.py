@@ -38,7 +38,7 @@ def test_sse_values_cannot_add_fields():
     events = [SSEEvent(data="a\u2028b", id="1\ndata: evil", event="x\r\ny"), {"data": "one\ntwo\n"}]
     app.get("/e")(lambda: EventSourceResponse(events))
     text = TestClient(app).get("/e").content.decode("utf-8")
-    assert text == "id: 1 data: evil\nevent: x y\ndata: a\u2028b\n\ndata: one\ndata: two\n\n"
+    assert text == "id: 1 data: evil\nevent: x y\ndata: a\u2028b\n\ndata: one\ndata: two\ndata: \n\n"
 
 
 def test_204_has_no_body_and_bytes_are_sent_as_bytes():

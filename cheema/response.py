@@ -11,20 +11,22 @@ import threading
 import weakref
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from email.utils import format_datetime, formatdate
 from enum import Enum
 from http.cookies import SimpleCookie
 from time import time as time_module
-from typing import Any, Callable, Iterable, Optional, Tuple, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Tuple, Union
+from urllib.parse import quote
 from uuid import UUID
 
 from .models import _ValidatedModel
 from .pydantic_compat import dump_pydantic_model, is_pydantic_model_instance
 from .utils import call_callable
 
-Headers = Iterable[Tuple[bytes, bytes]]
+# What ``headers=`` takes: ``{"x-total": "3"}`` or a list of pairs, as text or bytes.
+Headers = Union[Mapping[Any, Any], Iterable[Tuple[Any, Any]]]
 Body = Union[bytes, bytearray, memoryview]
 Encoder = Callable[[Any], Any]
 Background = Callable[[], Any]
@@ -115,6 +117,63 @@ def dumps_json(data: Any, *, encoders: Optional[dict[type, Encoder]] = None):
         return _encode_json(to_jsonable(data, encoders=encoders))
     return _encode_json(_json_ready(data))
 
+def utf8(text: str) -> bytes:
+    """The bytes of a reply. JSON input can hold half of a surrogate pair (``"\\ud800"``), which
+    UTF-8 has no bytes for; it goes out as that same escape, so JSON keeps its value."""
+    return text.encode("utf-8", "backslashreplace")
+
+def _app_encoders(encoders: Optional[dict[type, Encoder]]) -> Optional[dict[type, Encoder]]:
+    """The encoders given, or else those of the app that is answering."""
+    return APP_ENCODERS.get() if encoders is None else encoders
+
+_BAD_NAME = re.compile(rb"[\x00-\x20\x7f()<>@,;:\[\]={}\\\"]")
+_BAD_VALUE = re.compile(rb"[\r\n\x00]")
+
+def _header_name(name: Any) -> bytes:
+    raw = name.lower().encode("latin-1") if isinstance(name, str) else bytes(name)
+    if not raw or _BAD_NAME.search(raw):
+        raise ValueError(f"{name!r} is not a header name")
+    return raw
+
+def _header_value(value: Any) -> bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+    elif value is None:
+        raise TypeError("a header value can't be None")
+    else:  # a number too: ``bytes(3)`` would be three NUL bytes
+        raw = str(value).encode("latin-1")
+    if _BAD_VALUE.search(raw):  # no server sends these: the reply would be lost
+        raise ValueError(f"a header value can't hold a line break or NUL: {value!r}")
+    return raw
+
+def header_pairs(headers: Optional[Headers]) -> list[tuple[bytes, bytes]]:
+    """``headers=`` as the list of byte pairs a server takes. Pairs of bytes are kept as they are."""
+    if not headers:
+        return []
+    pairs: Any = headers.items() if headers.__class__ is not list and isinstance(headers, Mapping) else headers
+    return [
+        (name, value) if name.__class__ is bytes and value.__class__ is bytes else (_header_name(name), _header_value(value))
+        for name, value in pairs
+    ]
+
+def typed_headers(headers: Optional[Headers], content_type: bytes) -> list[tuple[bytes, bytes]]:
+    """``headers=`` with this ``Content-Type``, unless the caller gave one."""
+    if not headers:
+        return [(b"content-type", content_type)]
+    pairs = header_pairs(headers)
+    if not any(name.lower() == b"content-type" for name, _ in pairs):
+        pairs.append((b"content-type", content_type))
+    return pairs
+
+def content_disposition(filename: str) -> bytes:
+    """The ``Content-Disposition`` value that makes a browser save the reply under ``filename``."""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(filename))
+    quoted = name.replace("\\", "\\\\").replace('"', '\\"')
+    value = f'attachment; filename="{quoted}"'.encode("latin-1", "ignore")
+    if not name.isascii():  # the form above can't hold every letter; browsers prefer this one
+        value += b"; filename*=UTF-8''" + quote(name.encode("utf-8", "replace"), safe="").encode("ascii")
+    return value
+
 class MutableHeaders(list):
     """A list of ``(name, value)`` byte pairs that can also be used like a dict of strings.
 
@@ -129,7 +188,10 @@ class MutableHeaders(list):
 
     @staticmethod
     def _value(value: Any) -> bytes:
-        return value.encode("latin-1") if isinstance(value, str) else bytes(value)
+        return _header_value(value)
+
+    def append(self, pair: Any) -> None:
+        super().append(header_pairs([pair])[0])
 
     def __getitem__(self, key):
         if isinstance(key, (str, bytes)):
@@ -180,6 +242,8 @@ def build_set_cookie(key: str, value: str = "", *, max_age: Optional[int] = None
         morsel["max-age"] = int(max_age)
     if expires is not None:
         if isinstance(expires, datetime):
+            # Without a time zone it is UTC, as the header is.
+            expires = expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires.astimezone(timezone.utc)
             morsel["expires"] = format_datetime(expires, usegmt=True)
         elif isinstance(expires, (int, float)):
             morsel["expires"] = formatdate(time_module() + float(expires), usegmt=True)
@@ -197,7 +261,7 @@ def build_set_cookie(key: str, value: str = "", *, max_age: Optional[int] = None
         if samesite.lower() not in ("strict", "lax", "none"):
             raise ValueError("samesite must be 'strict', 'lax' or 'none'")
         morsel["samesite"] = samesite.capitalize()
-    return morsel.OutputString().encode("latin-1")
+    return _header_value(morsel.OutputString())
 
 
 class Response:
@@ -208,13 +272,14 @@ class Response:
 
     def __init__(self, status: int = 200, headers: Optional[Headers] = None, body: Body = b"", background: Optional[Background] = None):
         self.status = status
-        self.headers = headers
+        # A copy, so that a cookie set on this reply doesn't end up in a list shared by others.
+        self.headers = headers if headers is None or isinstance(headers, MutableHeaders) else header_pairs(headers)
         self.body = body
         self.background = background
 
     @property
     def status_code(self) -> int:
-        """Alias of ``status``, matching FastAPI and Starlette."""
+        """Alias of ``status``, the name Starlette-based apps use."""
         return self.status
 
     @status_code.setter
@@ -223,7 +288,7 @@ class Response:
 
     def _header_list(self) -> list:
         if not isinstance(self.headers, list):
-            self.headers = list(self.headers or [])
+            self.headers = header_pairs(self.headers)
         return self.headers
 
     def set_cookie(self, key: str, value: str = "", *, max_age: Optional[int] = None, expires: Any = None, path: Optional[str] = "/", domain: Optional[str] = None, secure: bool = False, httponly: bool = False, samesite: Optional[str] = "lax") -> None:
@@ -249,30 +314,30 @@ class Response:
 
 class TextResponse(Response):
     def __init__(self, text: str, status: int=200, headers: Optional[Headers]=None, background: Optional[Background]=None):
-        hdrs=list(headers or [])
-        hdrs.append((b"content-type", b"text/plain; charset=utf-8"))
-        super().__init__(status=status, headers=hdrs, body=text.encode("utf-8"), background=background)
+        super().__init__(status=status, body=utf8(text), background=background)
+        self.headers = typed_headers(headers, b"text/plain; charset=utf-8")
 
 class HTMLResponse(Response):
     def __init__(self, html: str, status: int=200, headers: Optional[Headers]=None, background: Optional[Background]=None):
-        hdrs=list(headers or [])
-        hdrs.append((b"content-type", b"text/html; charset=utf-8"))
-        super().__init__(status=status, headers=hdrs, body=html.encode("utf-8"), background=background)
+        super().__init__(status=status, body=utf8(html), background=background)
+        self.headers = typed_headers(headers, b"text/html; charset=utf-8")
 
 class JSONResponse(Response):
     def __init__(self, data: Any, status: int=200, headers: Optional[Headers]=None, dumps=None, encoders: Optional[dict[type, Encoder]] = None, background: Optional[Background]=None):
-        dumps_fn = dumps or (lambda v: dumps_json(v, encoders=encoders))
-        payload=dumps_fn(data).encode("utf-8")
-        hdrs=list(headers or [])
-        hdrs.append((b"content-type", b"application/json; charset=utf-8"))
-        super().__init__(status=status, headers=hdrs, body=payload, background=background)
+        payload = utf8(dumps(data) if dumps else dumps_json(data, encoders=_app_encoders(encoders)))
+        super().__init__(status=status, body=payload, background=background)
+        self.headers = typed_headers(headers, b"application/json; charset=utf-8")
+
+# Every printable ASCII character: a URL that works as it is stays as it is, ``%20`` included.
+_URL_SAFE = "".join(map(chr, range(0x21, 0x7F)))
 
 class RedirectResponse(Response):
     def __init__(self, url: str, status: int = 307, headers: Optional[Headers] = None, background: Optional[Background] = None):
-        hdrs = list(headers or [])
-        hdrs.append((b"location", url.encode("latin1")))
+        hdrs = header_pairs(headers)
+        hdrs.append((b"location", quote(str(url), safe=_URL_SAFE, errors="surrogatepass").encode("ascii")))
         hdrs.append((b"content-length", b"0"))
-        super().__init__(status=status, headers=hdrs, body=b"", background=background)
+        super().__init__(status=status, body=b"", background=background)
+        self.headers = hdrs
 
 def build_cache_control(
     *,
@@ -311,13 +376,13 @@ def with_cache_headers(
     etag: Optional[str] = None,
     last_modified: Optional[str] = None,
 ) -> list[tuple[bytes, bytes]]:
-    out = list(headers or [])
+    out = header_pairs(headers)
     if cache_control:
-        out.append((b"cache-control", cache_control.encode("latin1")))
+        out.append((b"cache-control", _header_value(cache_control)))
     if etag:
-        out.append((b"etag", etag.encode("latin1")))
+        out.append((b"etag", _header_value(etag)))
     if last_modified:
-        out.append((b"last-modified", last_modified.encode("latin1")))
+        out.append((b"last-modified", _header_value(last_modified)))
     return out
 
 def negotiate_content_type(accept_header: str, available: list[str], default: Optional[str] = None) -> Optional[str]:
@@ -325,38 +390,38 @@ def negotiate_content_type(accept_header: str, available: list[str], default: Op
         return None
     if not accept_header.strip():
         return default or available[0]
-    ranges = [x.strip() for x in accept_header.split(",") if x.strip()]
-    parsed: list[tuple[str, float]] = []
-    for item in ranges:
-        media = item
-        q = 1.0
-        if ";" in item:
-            media, *params = [x.strip() for x in item.split(";")]
-            for param in params:
-                if param.startswith("q="):
-                    try:
-                        q = float(param[2:])
-                    except ValueError:
-                        q = 0.0
-        parsed.append((media.lower(), q))
-    parsed.sort(key=lambda x: x[1], reverse=True)
-    lowers = [x.lower() for x in available]
-    bases = [x.split(";", 1)[0].strip().lower() for x in available]
-    for media, q in parsed:
-        if q <= 0:
+    ranges: list[tuple[str, float]] = []
+    for item in accept_header.split(","):
+        media, *params = [x.strip().lower() for x in item.split(";")]
+        if not media:
             continue
-        if media == "*/*":
-            return default or available[0]
-        if media in lowers:
-            return available[lowers.index(media)]
-        if media in bases:
-            return available[bases.index(media)]
-        if media.endswith("/*"):
-            prefix = media.split("/", 1)[0] + "/"
-            for actual, base in zip(available, bases):
-                if base.startswith(prefix):
-                    return actual
-    return default
+        q = 1.0
+        for param in params:
+            name, _, value = param.partition("=")
+            if name.strip() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        ranges.append((media, q if q > 0 else 0.0))
+    best: Optional[tuple[float, int, int]] = None
+    chosen = default
+    for position, actual in enumerate(available):
+        base = actual.split(";", 1)[0].strip().lower()
+        # The most specific range that matches says how much this type is wanted, 0 being not at all.
+        for wanted in ({actual.lower(), base}, {base.split("/", 1)[0] + "/*"}, {"*/*"}):
+            matched = [(q, -i) for i, (media, q) in enumerate(ranges) if media in wanted]
+            if matched:
+                break
+        if not matched or not max(matched)[0]:
+            continue
+        preferred = actual == default if "*/*" in wanted else any(actual.lower() == media for media, _ in ranges)
+        rank = (*max(matched), 1 if preferred else -position)
+        if best is None or rank > best:
+            best = rank
+            # ``*/*`` leaves the choice to the server.
+            chosen = default if "*/*" in wanted and default and default not in available else actual
+    return chosen
 
 class NegotiatedResponse(Response):
     def __init__(self, accept_header: str, variants: dict[str, Any], *, status: int = 200, headers: Optional[Headers] = None, default_media_type: Optional[str] = None, background: Optional[Background] = None):
@@ -367,13 +432,20 @@ class NegotiatedResponse(Response):
         value = variants[chosen]
         if isinstance(value, bytes):
             body = value
-        elif isinstance(value, str):
-            body = value.encode("utf-8")
         else:
-            body = dumps_json(value).encode("utf-8")
-        hdrs = list(headers or [])
+            body = utf8(value if isinstance(value, str) else dumps_json(value, encoders=APP_ENCODERS.get()))
+        # The type that was negotiated is the one sent, whatever ``headers`` says.
+        hdrs = [pair for pair in header_pairs(headers) if pair[0].lower() != b"content-type"]
         hdrs.append((b"content-type", chosen.encode("latin1")))
-        super().__init__(status=status, headers=hdrs, body=body, background=background)
+        super().__init__(status=status, body=body, background=background)
+        self.headers = hdrs
+
+def _chunk(chunk: Any) -> bytes:
+    if isinstance(chunk, str):
+        return utf8(chunk)
+    if isinstance(chunk, int):  # ``bytes(3)`` would be three NUL bytes
+        return str(chunk).encode("ascii")
+    return bytes(chunk)
 
 class StreamingResponse(Response):
     #: Stop the content when the client leaves. ``None`` does what the app says
@@ -382,9 +454,8 @@ class StreamingResponse(Response):
     _last_event: float = 0.0  # when an event stream's content last gave an event, on the loop's clock
 
     def __init__(self, content, status: int = 200, headers: Optional[Headers] = None, media_type: str = "application/octet-stream", background: Optional[Background]=None):
-        hdrs = list(headers or [])
-        hdrs.append((b"content-type", media_type.encode("latin1")))
-        super().__init__(status=status, headers=hdrs, body=b"", background=background)
+        super().__init__(status=status, body=b"", background=background)
+        self.headers = typed_headers(headers, media_type.encode("latin1"))
         self.content = content
 
     async def send(self, send):
@@ -399,13 +470,11 @@ class StreamingResponse(Response):
         # never waits would hold up every other request: give them a turn after each chunk.
         if hasattr(content, "__aiter__"):
             async for chunk in content:
-                b = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-                await send({"type":"http.response.body","body":b,"more_body":True})
+                await send({"type":"http.response.body","body":_chunk(chunk),"more_body":True})
                 await asyncio.sleep(0)
         else:
             for chunk in content:
-                b = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-                await send({"type":"http.response.body","body":b,"more_body":True})
+                await send({"type":"http.response.body","body":_chunk(chunk),"more_body":True})
                 await asyncio.sleep(0)
         await send({"type":"http.response.body","body":b"","more_body":False})
 
@@ -515,15 +584,13 @@ class SSEEvent:
     comment: Optional[str] = None
 
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_LAST_BREAK = re.compile(r"(?:\r\n|\r|\n)\Z")
 
 def _sse_lines(text: str) -> list[str]:
     """Split only where the SSE format ends a line (not at U+2028 and the like)."""
-    lines = _LINE_BREAK.split(text)
-    if len(lines) > 1 and lines[-1] == "":
-        lines.pop()
-    return lines
+    return _LINE_BREAK.split(text)
 
-def encode_sse_event(event: Any) -> bytes:
+def encode_sse_event(event: Any, *, encoders: Optional[dict[type, Encoder]] = None) -> bytes:
     if isinstance(event, bytes):
         if event.endswith(b"\n\n"):
             return event
@@ -545,7 +612,7 @@ def encode_sse_event(event: Any) -> bytes:
 
     lines: list[str] = []
     if payload.comment is not None:
-        for line in _sse_lines(str(payload.comment)):
+        for line in _sse_lines(_LAST_BREAK.sub("", str(payload.comment))):
             lines.append(f": {line}")
     if payload.id is not None:
         lines.append(f"id: {_LINE_BREAK.sub(' ', str(payload.id))}")
@@ -555,22 +622,26 @@ def encode_sse_event(event: Any) -> bytes:
         lines.append(f"retry: {int(payload.retry)}")
     data = payload.data
     if isinstance(data, (dict, list, int, float, bool)) or data is None or is_pydantic_model_instance(data) or (is_dataclass(data) and not isinstance(data, type)):
-        text = dumps_json(data)
+        text = dumps_json(data, encoders=_app_encoders(encoders))
     else:
         text = str(data)
+    # Text that ends in a line break gives an empty last line: that is how the client gets the break.
     for line in _sse_lines(text):
         lines.append(f"data: {line}")
-    return ("\n".join(lines) + "\n\n").encode("utf-8")
+    return utf8("\n".join(lines) + "\n\n")
 
 class EventSourceResponse(StreamingResponse):
+    _encoders: Optional[dict[type, Encoder]] = None
+
     def __init__(self, events, *, status: int = 200, headers: Optional[Headers] = None, ping_interval: Optional[float] = 15.0, ping_message: str = "ping", background: Optional[Background] = None):
-        hdrs = list(headers or [])
+        hdrs = header_pairs(headers)
         hdrs.append((b"cache-control", b"no-cache"))
         hdrs.append((b"connection", b"keep-alive"))
         hdrs.append((b"x-accel-buffering", b"no"))
         super().__init__(events, status=status, headers=hdrs, media_type="text/event-stream; charset=utf-8", background=background)
         self.ping_interval = ping_interval
         self.ping_message = ping_message
+        self._encoders = APP_ENCODERS.get()  # read here: the events may be sent from another context
 
     async def _stream(self, send):
         headers = list(self.headers or [])
@@ -578,11 +649,11 @@ class EventSourceResponse(StreamingResponse):
         content = self.content
         if not hasattr(content, "__aiter__"):
             for item in content:
-                await send({"type":"http.response.body","body":encode_sse_event(item),"more_body":True})
+                await send({"type":"http.response.body","body":encode_sse_event(item, encoders=self._encoders),"more_body":True})
                 await asyncio.sleep(0)
         elif not self.ping_interval or self.ping_interval <= 0:
             async for item in content:
-                await send({"type":"http.response.body","body":encode_sse_event(item),"more_body":True})
+                await send({"type":"http.response.body","body":encode_sse_event(item, encoders=self._encoders),"more_body":True})
                 await asyncio.sleep(0)
         else:
             await self._stream_with_pings(content, send, float(self.ping_interval))
@@ -613,7 +684,7 @@ class EventSourceResponse(StreamingResponse):
         pinging = asyncio.ensure_future(ping())
         try:
             async for item in content:
-                await put(encode_sse_event(item))
+                await put(encode_sse_event(item, encoders=self._encoders))
                 self._last_event = clock()
                 await asyncio.sleep(0)
         finally:
