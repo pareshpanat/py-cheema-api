@@ -139,7 +139,13 @@ from .response_filter import (
     field_aliases,
     wraps_model,
 )
-from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
+from .routing import (
+    Match,
+    Router,
+    _is_valid_converter_value,
+    _segment_params,
+    _segment_parts,
+)
 from .security import api_key_headers
 from .utils import call_callable, is_async_callable, run_sync
 
@@ -2803,14 +2809,28 @@ class Cheema:
             location += "?" + query.decode("latin1")
         return Response(status=self.redirect_status_code, headers=[(b"location", location.encode("latin1")), (b"content-length", b"0")], body=b"")
 
+    def _agent_match(self, scope) -> Optional[Match]:
+        """The route an agent's tool call was made for. Its path isn't matched again: an argument
+        such as ``export`` must not turn ``/users/{id}`` into ``/users/export``."""
+        call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
+        pinned = call.get("route") if call else None
+        if pinned is None:
+            return None
+        app, path, match = pinned
+        # Only for the request as it was sent, not one a handler makes from a copy of the scope.
+        if app is not self or scope.get("method") != match.handler.method or scope.get("path") not in (path, scope.get("root_path", "") + path):
+            return None
+        return match
+
     async def _handle(self, req:Request, receive, send)->Response:
         method = req.method
-        alt = _alternate_slash_path(req.path) if self.redirect_slashes else None
+        agent_match = self._agent_match(req.scope)
+        alt = _alternate_slash_path(req.path) if self.redirect_slashes and agent_match is None else None
         # A GET route also answers HEAD, unless HEAD has its own route.
         if method == "HEAD" and self.router.match("HEAD", req.path) is None and (alt is None or self.router.match("HEAD", alt) is None):
             method = "GET"
         reads, file_methods = True, []
-        if self._static_mounts:
+        if self._static_mounts and agent_match is None:
             # Files win over routes; the fallback page and "no such file" don't.
             reads = req.method in ("GET", "HEAD")
             static = self._serve_static(req.path, req, misses=False)
@@ -2832,7 +2852,7 @@ class Cheema:
                 has_alt = (method, alt) in keys
                 if has_alt and not has_exact:
                     return self._slash_redirect(req, alt)
-        m=self.router.match(method, req.path)
+        m=agent_match or self.router.match(method, req.path)
         if m is None:
             if self.redirect_slashes:
                 if alt:
@@ -3393,7 +3413,7 @@ class Cheema:
                     return
             return
         mounted = self._select_mounted_app(scope)
-        if mounted is not None:
+        if mounted is not None and self._agent_match(scope) is None:
             app, child_scope, mount_key = mounted
             # What logs and metrics show as the route: the mounted app's own one where it gives it.
             prefix = mount_key[1] if mount_key[0] == "path" else ""

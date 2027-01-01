@@ -18,19 +18,27 @@ import inspect
 import json
 import re
 import secrets
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, urlencode, urlsplit
 
-from ..deps import Body, Depends
+from ..deps import (
+    Body,
+    Depends,
+    ParamSpec,
+    prepare_annotations,
+    resolve_dependencies,
+    run_cleanups,
+)
 from ..errors import HTTPError
 from ..gates import ask_gate, gate_call
-from ..logs import log_event
+from ..logs import error_logger, log_event
 from ..production import _mark_gate, _route_calls
-from ..request import Request
+from ..request import Request, State
 from ..response import JSONResponse, Response, StreamingResponse
-from ..routing import _segment_parts
+from ..routing import Match, _is_valid_converter_value, _segment_params, _segment_parts
 from . import protocol as p
 from .components import (
     ROWS_CUT_HEADER,
@@ -44,6 +52,7 @@ from .components import (
 from .interact import (
     SCOPE_KEY,
     CallState,
+    InputNeeded,
     mcp_elicit,
     mcp_progress,
     open_state,
@@ -62,6 +71,9 @@ _LIST_TTL_MS = 300_000
 _ELICIT_SESSION = "cheema-elicit-"
 _KEEPALIVE_SECONDS = 15.0
 _MAX_WAITING = 100
+_MAX_URI = 8192  # resources/read refuses a longer one before looking for it
+_PATH_SAFE = "/:@!$&'()*+,;=~"  # what a URL path may hold as it is
+_PARAM_SCHEMAS: dict[str, dict[str, Any]] = {"int": {"type": "integer"}, "float": {"type": "number"}, "uuid": {"type": "string", "format": "uuid"}}
 
 
 @dataclass(frozen=True)
@@ -104,6 +116,7 @@ class MCPTool:
     remote_name: Optional[str] = None
     upstream: Optional[dict[str, Any]] = None
     reports: bool = False  # takes Depends(mcp_progress), so it is expected to run long
+    route: Any = None  # the app's route a call runs, whatever other route its path would fit
 
     def definition(self) -> dict[str, Any]:
         if self.upstream is not None:
@@ -759,6 +772,7 @@ class MCPServer:
         tool.method = "POST"
         tool.path = hidden
         tool.route_name = hidden
+        tool.route = None  # the one above is a sketch; the app's own is found by its path
         tool.read_only = read_only
         tool.destructive = destructive
         return tool
@@ -782,7 +796,7 @@ class MCPServer:
             if set(variables) != set(route.path_param_names):
                 raise ValueError(f"resource {uri!r} must use exactly the path parameters of route {route.name!r}: {', '.join(sorted(route.path_param_names)) or 'none'}")
             description = options.description or route.description or inspect.getdoc(route.handler) or route.summary
-            found.append(MCPResource(uri=uri, name=options.name or route.name, title=options.title or route.summary, description=description, mime_type=options.mime_type, method="GET", path=route.path, variables=variables, via_query=False))
+            found.append(MCPResource(uri=uri, name=options.name or route.name, title=options.title or route.summary, description=description, mime_type=options.mime_type, method="GET", path=route.path, variables=variables, via_query=False, route=route))
         seen: set[str] = set()
         for res in found:
             if res.uri in seen:
@@ -831,6 +845,11 @@ class MCPServer:
                 query_params.append(pname)
                 if param.get("required"):
                     required.append(pname)
+        for pname, converter in (pair for seg in route.path.split("/") for pair in _segment_params(seg)):
+            if pname and pname not in path_params:  # the handler reads it from request.path_params
+                properties.setdefault(pname, dict(_PARAM_SCHEMAS.get(converter, {"type": "string"})))
+                path_params.append(pname)
+                required.append(pname)
         body_key: Optional[str] = None
         request_body = operation.get("requestBody")
         if request_body:
@@ -877,6 +896,7 @@ class MCPServer:
             body_key=body_key,
             scopes=tuple(route_scopes),
             reports=any(call is mcp_progress for call in _route_calls(route)),
+            route=route,
         )
 
     # -- the endpoint ----------------------------------------------------------------------
@@ -1333,6 +1353,7 @@ class MCPServer:
             path_params=() if resource.via_query else resource.variables,
             query_params=resource.variables if resource.via_query else (),
             body_key=None,
+            route=resource.route,
         )
         state = CallState()
         try:
@@ -1487,21 +1508,39 @@ class MCPServer:
             details=details,
         )
 
-    def _build_path(self, tool: MCPTool, arguments: dict[str, Any]) -> str:
-        out = []
+    def _build_path(self, tool: MCPTool, arguments: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
+        """The path as a server gives it to the app, the same percent-encoded, and the route's path values."""
+        path, sent = [], []
+        values: dict[str, str] = {}
         for seg in tool.path.split("/"):
-            built = ""
+            plain = quoted = ""
             for part in _segment_parts(seg):
                 if isinstance(part, str):
-                    built += part
-                else:
-                    pname, converter = part
-                    built += quote(_plain(arguments[pname]), safe="/" if converter == "path" else "")
-            out.append(built)
-        return "/".join(out)
+                    plain += part
+                    quoted += quote(part, safe=_PATH_SAFE)
+                    continue
+                pname, converter = part
+                value = _plain(arguments[pname])
+                if converter == "path":
+                    value = "/".join(piece for piece in value.split("/") if piece)  # as the router reads it
+                elif "/" in value:
+                    # A server decodes %2F before the app matches the path, so no request can have this value either.
+                    raise _BadValue(f"{pname} can't hold a '/'")
+                if not value or not _is_valid_converter_value(converter, value):
+                    raise _BadValue(f"{pname} can't be empty" if not value else f"{pname} must be a valid {converter}")
+                values[pname] = value
+                plain += value
+                try:
+                    quoted += quote(value, safe="/" if converter == "path" else "")
+                except UnicodeEncodeError:
+                    raise _BadValue(f"{pname} holds text that isn't valid Unicode") from None
+            path.append(plain)
+            sent.append(quoted)
+        return "/".join(path), "/".join(sent), values
 
-    async def _send(self, tool: MCPTool, arguments: dict[str, Any], req: Request, state: CallState) -> tuple[int, dict[str, str], bytes, bool]:
-        path = self._build_path(tool, arguments)
+    async def _send(self, tool: MCPTool, arguments: dict[str, Any], req: Request, state: CallState) -> tuple[int, dict[str, str], bytes, int]:
+        """Run the tool's route: the reply's status, headers, body (cut at ``max_result``) and full size."""
+        path, raw_path, path_values = self._build_path(tool, arguments)
         query: list[tuple[str, str]] = []
         for qname in tool.query_params:
             value = arguments.get(qname)
@@ -1518,7 +1557,14 @@ class MCPServer:
             body = json.dumps(payload).encode("utf-8")
             headers.append((b"content-type", b"application/json"))
             headers.append((b"content-length", str(len(body)).encode("ascii")))
+        try:
+            query_string = urlencode(query).encode("ascii")
+        except UnicodeEncodeError:
+            raise _BadValue("an argument holds text that isn't valid Unicode") from None
         outer = req.scope
+        root = outer.get("root_path", "")
+        # Some servers keep the root path in front of the path; the call then looks like its own request.
+        prefix = root if root and outer.get("path") == root + self.path else ""
         passed = {b"authorization", b"host", *(h.encode("latin-1") for h in self.forward_headers)}
         for key, value in outer.get("headers", []):
             if key.lower() in passed:
@@ -1529,19 +1575,24 @@ class MCPServer:
             "http_version": outer.get("http_version", "1.1"),
             "method": tool.method,
             "scheme": outer.get("scheme", "http"),
-            "path": path,
-            "raw_path": path.encode("utf-8"),
-            "query_string": urlencode(query).encode("ascii"),
-            "root_path": outer.get("root_path", ""),
+            "path": prefix + path,
+            "raw_path": (quote(prefix, safe=_PATH_SAFE) + raw_path).encode("ascii"),
+            "query_string": query_string,
+            "root_path": root,
             "headers": headers,
             "client": outer.get("client"),
             "server": outer.get("server"),
             "extensions": {},
-            # a tool that reports progress gets the endpoint's timeout, not the app's shorter one
-            SCOPE_KEY: {"tool": tool.name, "state": state, "timeout": self.timeout if tool.reports else None},
+            # A function offered only here, or a route that reports progress, gets the endpoint's
+            # timeout. Any other route keeps the app's own limit, as over plain HTTP.
+            SCOPE_KEY: {"tool": tool.name, "state": state, "timeout": self.timeout if tool.route is None or tool.reports else None},
         }
+        if tool.route is not None:
+            scope[SCOPE_KEY]["route"] = (self.app, path, Match(handler=tool.route, params=path_values))
         if "state" in outer:
-            scope["state"] = copy.copy(outer["state"])
+            scope["state"] = _copied_state(outer["state"])
+        if "cheema.mount_auth" in outer:  # who the gate of the mount this app is behind let in
+            scope["cheema.mount_auth"] = outer["cheema.mount_auth"]
         done = asyncio.Event()
         sent_body = False
 
@@ -1634,6 +1685,15 @@ async def _until_disconnect(receive: Callable[[], Any]) -> None:
         await asyncio.sleep(0.1)
 
 
+def _copied_state(state: Any) -> Any:
+    """``request.state`` for a call of its own, so what the call sets there stays with it."""
+    if isinstance(state, State):
+        copied = State()
+        copied.__dict__["_store"] = dict(state.__dict__["_store"])
+        return copied
+    return copy.copy(state)
+
+
 def _arguments_digest(params: dict[str, Any]) -> str:
     text = json.dumps(params.get("arguments") or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -1695,6 +1755,17 @@ def fixed_token_auth(token: str, *, subject: str = "fixed-token", scopes: Iterab
 
 class _InvalidParams(Exception):
     pass
+
+
+class _BadValue(Exception):
+    """An argument that no request to the route could carry."""
+
+
+def _names(value: Iterable[str]) -> tuple[str, ...]:
+    """An option that takes several names, where a plain string is one of them."""
+    if isinstance(value, str):
+        return (value,) if value else ()
+    return tuple(value)
 
 
 def _path_matches(route_path: str, pattern: str) -> bool:
