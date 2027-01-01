@@ -298,6 +298,9 @@ def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:
     return check
 
 
+async def _disconnected() -> dict[str, Any]:
+    return {"type": "http.disconnect"}
+
 def _stream_item(annotation: Any) -> Any:
     """``Item`` from ``AsyncIterator[Item]`` and the like, else ``None``."""
     if get_origin(annotation) in (abc.Iterator, abc.Iterable, abc.Generator, abc.AsyncIterator, abc.AsyncIterable, abc.AsyncGenerator):
@@ -3090,7 +3093,10 @@ class Cheema:
             # HTTP/2 and later can send a body without saying how long it is.
             if length is None and not str(req.scope.get("http_version", "1.1")).startswith("1") and req.method not in ("GET", "HEAD"):
                 return (None, pings) if pings else None
-            await req.body(receive)  # nothing to read: keeps a later read from waiting on us
+            try:
+                await req.body(receive)  # nothing to read: keeps a later read from waiting on us
+            except HTTPError:  # the client has left already
+                receive = _disconnected
         req.scope["cheema.wait_for_disconnect"] = True  # for the test client, as a server behaves
         return receive, quiet
 

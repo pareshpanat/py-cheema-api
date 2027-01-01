@@ -150,6 +150,22 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v1.5.1
+
+A fix for a serious bug in 1.5.0. Upgrade if you use `EventSourceResponse`.
+
+**Fixed**
+
+- A quiet event stream whose client had left stayed open for good, holding one of the
+  `max_concurrency` slots. With default settings, 200 of them stopped the server from answering.
+  Such a stream is now stopped once no event has come for `ping_interval` (15 seconds by default),
+  as 1.4.0 did, while a quiet stream with its client still there stays open.
+- A client that left before a watched stream started no longer logs an error or skips the reply's
+  background task.
+
+There are no breaking changes. On 1.5.0 and unable to upgrade yet?
+`Cheema(stop_streams_on_disconnect=True)` covers event streams requested without a body.
+
 ### v1.5.0
 
 Faster requests, classes that can be named before they are defined, an option to stop streams, and bug

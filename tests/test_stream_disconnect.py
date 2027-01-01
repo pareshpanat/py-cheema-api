@@ -319,6 +319,35 @@ def test_a_quiet_event_stream_nobody_can_watch_ends_whole(stops):
     assert b"data: first" in body and closed == [True]
 
 
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_client_gone_before_the_stream_starts_is_not_an_error(stops):
+    closed: list = []
+    app = _quiet_app(closed, stop_streams_on_disconnect=stops)
+    ran: list = []
+
+    @app.get("/b")
+    async def with_background():
+        async def gen():
+            await asyncio.sleep(3600)
+            yield "never"
+
+        return EventSourceResponse(gen(), ping_interval=0.05, background=BackgroundTask(ran.append, True))
+
+    async def main(path):
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        scope = {"type": "http", "method": "GET", "path": path, "query_string": b"", "headers": []}
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    asyncio.run(main("/s"))
+    asyncio.run(main("/b"))
+    assert ran == [True]
+
+
 def test_one_reply_can_keep_a_quiet_stream_after_the_client_left():
     app = Cheema()
     done: list = []
