@@ -66,7 +66,7 @@ def check_address(ip: Union[str, ipaddress.IPv4Address, ipaddress.IPv6Address]) 
             addr = addr.sixtofour
         elif addr.teredo is not None:
             addr = addr.teredo[1]
-    if not addr.is_global or addr.is_multicast or addr.is_reserved or addr.is_loopback or addr.is_link_local or addr.is_private:
+    if getattr(addr, "is_site_local", False) or not addr.is_global or addr.is_multicast or addr.is_reserved or addr.is_loopback or addr.is_link_local or addr.is_private:
         raise OutboundBlocked(f"the address {addr} is private, local or reserved")
 
 

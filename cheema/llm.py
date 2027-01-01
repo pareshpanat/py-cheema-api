@@ -57,9 +57,13 @@ class LLMOutputError(ValueError):
 
 # -- text going in ------------------------------------------------------------------------------
 # Characters that hide text from people but not from models: Unicode tag characters,
-# bidirectional overrides and zero-width characters, plus control characters.
-_HIDDEN = re.compile("[\U000e0000-\U000e007f\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060-\u2064\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_TAG_LOOKALIKE = re.compile(r"<(/?)(\s*)untrusted", re.I)
+# bidirectional overrides, variation selectors (except the two that emoji use), soft hyphens and
+# zero-width characters, plus control characters.
+_HIDDEN = re.compile(
+    "[\U000e0000-\U000e007f\U000e0100-\U000e01ef\ufe00-\ufe0d\u061c\u180b-\u180e\u202a-\u202e\u2066-\u206f\u200b-\u200f"
+    "\u2060-\u2064\ufeff\ufff9-\ufffb\u00ad\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
+_TAG_LOOKALIKE = re.compile(r"<(\s*(?:/\s*)?)untrusted", re.I)
 _SOURCE = re.compile(r"[^a-z0-9_.:-]+")
 
 
@@ -74,7 +78,7 @@ def untrusted(text: str, *, source: str = "user", max_chars: Optional[int] = Non
     body = _HIDDEN.sub("", str(text))
     if max_chars is not None and len(body) > max_chars:
         body = body[: max(0, int(max_chars))] + " [cut]"
-    body = _TAG_LOOKALIKE.sub(lambda m: f"<{m.group(1)}{m.group(2)}un-trusted", body)
+    body = _TAG_LOOKALIKE.sub(lambda m: f"<{m.group(1)}un-trusted", body)
     tag_id = secrets.token_hex(6)
     label = _SOURCE.sub("-", str(source).lower()).strip("-") or "user"
     return f'<untrusted source="{label}" id="{tag_id}">\n{body}\n</untrusted id="{tag_id}">'
@@ -700,7 +704,7 @@ def check_url(url: str, *, allowed_hosts: Optional[Iterable[str]] = None, scheme
         raise LLMOutputError("the address has spaces or hidden characters")
     try:
         parts = urlsplit(text)
-        host = (parts.hostname or "").rstrip(".").lower()
+        host = _plain_host(parts.hostname or "")
         _ = parts.port
     except ValueError:
         raise LLMOutputError("the address can't be read") from None
@@ -710,22 +714,36 @@ def check_url(url: str, *, allowed_hosts: Optional[Iterable[str]] = None, scheme
         raise LLMOutputError("the address has no host")
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise LLMOutputError("user names and passwords aren't allowed in the address")
+    if ":" not in host and not all(c.isalnum() or c in "-._" or (unicodedata.category(c)[0] == "M" and c not in "\u034f\ufe0e\ufe0f") for c in host):
+        # Browsers read a backslash as a slash and skip invisible marks, which makes it another host.
+        raise LLMOutputError("the host has characters that no host name has")
     if host == "localhost" or host.endswith(_LOCAL_SUFFIXES) or "." not in host.strip("[]") and ":" not in host:
         raise LLMOutputError(f"the host {host!r} is a local name")
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         ip = None
-        if re.fullmatch(r"[0-9.]+|0x[0-9a-f.x]+", host):
+        # A last part that is a number makes the whole name an IP address (127.1, 127.0x1).
+        if ":" in host or re.fullmatch(r"[0-9.]+|0x[0-9a-f.x]+|(?:.*\.)?(?:[0-9]+|0x[0-9a-f]*)", host):
             raise LLMOutputError(f"the host {host!r} is an unusual way of writing an IP address") from None
     if ip is not None:
-        mapped = getattr(ip, "ipv4_mapped", None) or ip
-        if not mapped.is_global or mapped.is_multicast:
-            raise LLMOutputError(f"the address {host} is private, local or reserved")
+        from .outbound import OutboundBlocked, check_address
+
+        try:
+            check_address(ip)
+        except OutboundBlocked:
+            raise LLMOutputError(f"the address {host} is private, local or reserved") from None
     if allowed_hosts is not None:
-        if not any(_host_allowed(host, str(pattern).lower()) for pattern in allowed_hosts):
+        if not any(_host_allowed(host, _plain_host(str(pattern))) for pattern in allowed_hosts):
             raise LLMOutputError(f"the host {host!r} isn't one the app may reach")
     return text
+
+
+def _plain_host(host: str) -> str:
+    """A host name as browsers read it: full-width letters, digits and dots made plain."""
+    if not host.isascii():
+        host = unicodedata.normalize("NFKC", host).replace("\u3002", ".")
+    return host.rstrip(".").lower()
 
 
 def _host_allowed(host: str, pattern: str) -> bool:
@@ -740,34 +758,80 @@ def safe_html(text: str) -> str:
     return html.escape(str(text), quote=True)
 
 
+# A name that means a secret, written alone or at the end of a longer one (DB_PASSWORD,
+# client_secret), with or without quotes. It starts after anything but a letter; what comes
+# before isn't part of the pattern, which keeps it fast on long text.
+_SECRET_NAME = (
+    r"(?<![a-z])(?:password|passwd|secret(?:[_-]?key)?|api[_-]?key|access[_-]?(?:key|token))(?:\\?[\"'])?\s{0,20}[:=]\s{0,20}"
+)
+# Each pattern with a text that must be there for it to match, which is quick to look for. Group 1,
+# where there is one, is kept in front of the replacement.
 _SECRET_PATTERNS = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}\b"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{20,}=*"),
-    re.compile(r"(?i)\b((?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*)[\"']?[^\s\"']{6,}"),
+    ("PRIVATE KEY-----", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
+    # A key that was cut off: the lines of it that are there.
+    ("PRIVATE KEY-----", re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s{1,4}(?:Proc-Type|DEK-Info): [^\r\n]*)*"
+        r"(?:\s|\\[nr])*[A-Za-z0-9+/=]+(?:(?:\s|\\[nr])+[A-Za-z0-9+/=]{16,})*"
+    )),
+    ("A", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("gh", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b")),
+    ("github_pat_", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}\b")),
+    ("glpat-", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("npm_", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("hf_", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    ("xox", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
+    ("sk-", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b")),
+    ("k_", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+    ("whsec_", re.compile(r"\bwhsec_[A-Za-z0-9+/]{16,}=*")),
+    ("AIza", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("ya29.", re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}")),
+    # A JWT, also after other text and a "-". One try for each run of these characters: a try
+    # at every "-eyJ" would take far too long on a long run of them.
+    ("eyJ", re.compile(r"((?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,200}?-)?)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("", re.compile(r"(?i)\b(bearer\s)\s*[A-Za-z0-9._~+/-]{20,}=*")),
+    ("", re.compile(r"(?i)\b(authorization[\"']?\s{0,20}[:=]\s{0,20}[\"']?basic\s)\s*[A-Za-z0-9+/_-]{6,}=*")),
+    ("://", re.compile(r"(://[^\s:/@]{0,100}:)[^\s/@]{1,500}(?=@)")),
+    ("", re.compile(rf"(?i)({_SECRET_NAME}\")(?:\\.|[^\"\\\n]){{1,1000}}(?=\")")),
+    ("", re.compile(rf"(?i)({_SECRET_NAME}')(?:\\.|[^'\\\n]){{1,1000}}(?=')")),
+    ("", re.compile(rf"(?i)({_SECRET_NAME}(?:\\?[\"'])?)[^\s\"']{{6,}}")),
 ]
 
 
-_CARD = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
+_CARD = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,}(?![\d-])")
+_DIGITS = re.compile(r"\d+")
+_DOUBLED = {str(d): d * 2 - 9 if d > 4 else d * 2 for d in range(10)}
 
 
 def _luhn_ok(digits: str) -> bool:
-    total = 0
-    for i, ch in enumerate(reversed(digits)):
-        d = int(ch)
-        if i % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
+    return (sum(map(int, digits[-1::-2])) + sum(map(_DOUBLED.__getitem__, digits[-2::-2]))) % 10 == 0
+
+
+def _hide_cards(run: str, replacement: str) -> str:
+    """``run`` (digits, with single spaces or dashes) without the card numbers in it."""
+    groups = list(_DIGITS.finditer(run))
+    digits = "".join(g.group() for g in groups)
+    if len(digits) <= 19 and _luhn_ok(digits):
+        return replacement
+    # A card number with more digits around it, such as an expiry date: try whole groups.
+    out: list[str] = []
+    done = start = 0
+    while start < len(groups):
+        text, best = "", 0
+        for end in range(start, len(groups)):
+            text += groups[end].group()
+            if len(text) > 19:
+                break
+            if len(text) >= 13 and _luhn_ok(text):
+                best = end + 1
+            if len(groups[end].group()) < 3:  # only the last group of a card number is that short
+                break
+        if best:
+            out += [run[done : groups[start].start()], replacement]
+            done = groups[best - 1].end()
+            start = best
+        else:
+            start += 1
+    return "".join(out) + run[done:]
 
 
 def redact_secrets(text: str, *, replacement: str = "[redacted]") -> str:
@@ -778,25 +842,47 @@ def redact_secrets(text: str, *, replacement: str = "[redacted]") -> str:
     check. It knows common formats only, so it narrows a leak; it can't rule one out.
     """
     out = str(text)
-    for pattern in _SECRET_PATTERNS:
+    for marker, pattern in _SECRET_PATTERNS:
+        if marker not in out:
+            continue
         if pattern.groups:
-            out = pattern.sub(lambda m: m.group(1) + (" " if m.group(1).lower() == "bearer" else "") + replacement, out)  # keep the label
+            out = pattern.sub(lambda m: m.group(1) + replacement, out)  # keep the label
         else:
-            out = pattern.sub(replacement, out)
-
-    def card(m: re.Match) -> str:
-        digits = re.sub(r"[ -]", "", m.group(0))
-        return replacement if 13 <= len(digits) <= 19 and _luhn_ok(digits) else m.group(0)
-
-    return _CARD.sub(card, out)
+            out = pattern.sub(lambda m: replacement, out)
+    return _CARD.sub(lambda m: _hide_cards(m.group(0), replacement), out)
 
 
 def redact_value(value: Any, *, replacement: str = "[redacted]") -> Any:
-    """``redact_secrets`` applied to every string inside ``value`` (dicts, lists and tuples included)."""
+    """``redact_secrets`` applied to every string inside ``value`` (dicts, lists and tuples included).
+
+    It never raises. A value that holds itself has ``replacement`` at the place where it starts again.
+    """
+    try:
+        return _redact_value(value, replacement, {})
+    except Exception:  # nested too deeply, or a string that can't be read
+        return replacement
+
+
+def _redact_value(value: Any, replacement: str, done: dict[int, Any]) -> Any:
     if isinstance(value, str):
         return redact_secrets(value, replacement=replacement)
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    if id(value) in done:
+        return done[id(value)]
+    done[id(value)] = replacement
+    result: Any
     if isinstance(value, dict):
-        return {k: redact_value(v, replacement=replacement) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value)(redact_value(v, replacement=replacement) for v in value)
-    return value
+        result = {k: _redact_value(v, replacement, done) for k, v in value.items()}
+    else:
+        items = [_redact_value(v, replacement, done) for v in value]
+        plain: Any = items if isinstance(value, list) else tuple(items)
+        if type(value) in (list, tuple):
+            result = plain
+        else:
+            try:  # a namedtuple takes its items one by one
+                result = type(value)(*items) if hasattr(value, "_fields") else type(value)(items)  # type: ignore[call-arg]
+            except Exception:
+                result = plain
+    done[id(value)] = result
+    return result
