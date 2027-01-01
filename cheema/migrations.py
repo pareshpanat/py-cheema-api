@@ -40,7 +40,7 @@ _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _DOWN = re.compile(r"(?im)^\s*--\s*cheema:down\s*$")
 _NO_TX = re.compile(r"(?im)^\s*--\s*cheema:no-transaction\s*$")
 _DOLLAR = re.compile(r"\$(?:[^\W\d]\w*)?\$")
-_TRIGGER = re.compile(r"(?i)^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b.*\bBEGIN\b", re.S)
+_TRIGGER = re.compile(r"(?i)^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b.*(?<!\.)\bBEGIN\b(?!\s*=)", re.S)  # not a column named "begin"
 # A fixed key so every app process using pg_advisory_lock agrees on the lock.
 _LOCK_NAME = "cheema_migrations"
 _PG_LOCK_KEY = 7253810441
