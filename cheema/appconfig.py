@@ -20,7 +20,16 @@ import sys
 import types
 import typing
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, MutableMapping, Optional, Union
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Union,
+)
 
 __all__ = ["Config", "ConfigError", "active_profiles", "load_config", "load_dotenv", "parse_dotenv", "bind_settings", "use_settings"]
 
@@ -41,16 +50,34 @@ class ConfigError(ValueError):
         super().__init__("; ".join(self.errors) if len(self.errors) <= 1 else "invalid configuration:\n  - " + "\n  - ".join(self.errors))
 
 
+def _fill_placeholders(text: str, fill: Callable[[str, Optional[str]], str]) -> str:
+    """Replace each ``${name}`` and ``${name:-default}``; a default may hold placeholders itself."""
+    out: list[str] = []
+    pos = 0
+    while (match := _PLACEHOLDER.search(text, pos)) is not None:
+        default, end = match.group(2), match.end()
+        if default is not None and "${" in default:
+            depth = 1
+            for brace in re.finditer(r"\$\{|\}", text[match.start(2):]):
+                depth += 1 if brace.group() == "${" else -1
+                if depth == 0:
+                    default = text[match.start(2):match.start(2) + brace.start()]
+                    end = match.start(2) + brace.end()
+                    break
+        out += (text[pos:match.start()], fill(match.group(1).strip(), default))
+        pos = end
+    return "".join(out) + text[pos:]
+
+
 # -- .env files ------------------------------------------------------------------------------------
 def _expand(value: str, env: Mapping[str, str]) -> str:
-    def sub(match: re.Match) -> str:
-        name, default = match.group(1).strip(), match.group(2)
+    def fill(name: str, default: Optional[str]) -> str:
         found = env.get(name)
         if found is None or (found == "" and default is not None):
-            return default if default is not None else ""
+            return _expand(default, env) if default is not None else ""
         return found
 
-    return _PLACEHOLDER.sub(sub, value)
+    return _fill_placeholders(value, fill)
 
 
 def parse_dotenv(text: str, *, environ: Optional[Mapping[str, str]] = None) -> dict[str, str]:
@@ -61,7 +88,7 @@ def parse_dotenv(text: str, *, environ: Optional[Mapping[str, str]] = None) -> d
     """
     base = dict(environ if environ is not None else os.environ)
     out: dict[str, str] = {}
-    lines = text.replace("\r\n", "\n").split("\n")
+    lines = text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n")  # some editors write a byte order mark
     i = 0
     while i < len(lines):
         raw = lines[i]
@@ -75,6 +102,8 @@ def parse_dotenv(text: str, *, environ: Optional[Mapping[str, str]] = None) -> d
         key = key.strip()
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]*", key):
             raise ConfigError(f".env line {i}: expected KEY=value")
+        if re.match(r"\s+#", value):  # ``KEY=  # not set yet``
+            value = ""
         value = value.lstrip()
         scope = {**base, **out}
         if value.startswith("'"):
@@ -182,9 +211,10 @@ def _set_path(data: dict[str, Any], path: list[str], value: Any) -> None:
     node[path[-1]] = value
 
 
-def _match_keys(data: dict[str, Any], parts: list[str]) -> list[str]:
+def _match_keys(data: dict[str, Any], parts: list[str], *, hyphens: bool = False) -> list[str]:
     """Spell each part of an environment key the way the files already spell it, so
-    ``APP__DB__POOLSIZE`` overrides ``[db] poolSize`` instead of adding ``poolsize``."""
+    ``APP__DB__POOLSIZE`` overrides ``[db] poolSize`` instead of adding ``poolsize``. With
+    ``hyphens``, ``POOL_SIZE`` also finds ``pool-size``, which no variable can be named after."""
     out: list[str] = []
     node: Any = data
     for part in parts:
@@ -194,6 +224,9 @@ def _match_keys(data: dict[str, Any], parts: list[str]) -> list[str]:
                 if isinstance(existing, str) and existing.lower() == part:
                     found = existing
                     break
+            else:
+                if hyphens:
+                    found = next((k for k in node if isinstance(k, str) and "-" in k and k.lower().replace("-", "_") == part), part)
         out.append(found)
         node = node.get(found) if isinstance(node, dict) else None
     return out
@@ -290,15 +323,14 @@ def _resolve_placeholders(data: dict[str, Any], environ: Mapping[str, str]) -> N
         if depth > 10:
             raise ConfigError(f"{where}: placeholders nest too deeply")
 
-        def sub(match: re.Match) -> str:
-            name, default = match.group(1).strip(), match.group(2)
+        def fill(name: str, default: Optional[str]) -> str:
             found = lookup(name)
             from_env = found is _MISSING or found is None
             if from_env:
                 found = environ.get(name, _MISSING)
             if found is _MISSING or found == "":
                 if default is not None:
-                    return default
+                    return resolve(default, where, depth + 1) if "${" in default else default
                 if found == "":
                     return ""
                 raise ConfigError(f"{where}: ${{{name}}} isn't set")
@@ -308,7 +340,7 @@ def _resolve_placeholders(data: dict[str, Any], environ: Mapping[str, str]) -> N
             # an environment variable's value is used as is; only config values refer onward
             return resolve(text, where, depth + 1) if "${" in text and not from_env else text
 
-        return _PLACEHOLDER.sub(sub, value)
+        return _fill_placeholders(value, fill)
 
     errors: list[str] = []
 
@@ -375,8 +407,7 @@ def load_config(
         import tomllib
 
         try:
-            with path.open("rb") as fh:
-                loaded = tomllib.load(fh)
+            loaded = tomllib.loads(path.read_bytes().decode("utf-8").removeprefix("\ufeff"))
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"{path}: {exc}") from None
         _deep_merge(data, loaded, sources, path.name)
@@ -389,12 +420,13 @@ def load_config(
             parts = [p.lower() for p in key[len(env_prefix):].split("__") if p]
             if not parts:
                 continue
-            parts = _match_keys(data, parts)
-            _set_path(data, parts, env[key])
-            dotted = ".".join(parts)
-            for stale in [k for k in sources if k == dotted or k.startswith(dotted + ".")]:
-                del sources[stale]
-            sources[dotted] = f"env:{key}"
+            # A key the files spell with hyphens is set under both spellings: code may read either.
+            for spelled in (_match_keys(data, parts, hyphens=True), _match_keys(data, parts)):
+                _set_path(data, spelled, env[key])
+                dotted = ".".join(spelled)
+                for stale in [k for k in sources if k == dotted or k.startswith(dotted + ".")]:
+                    del sources[stale]
+                sources[dotted] = f"env:{key}"
     _resolve_placeholders(data, env)
     return Config(data, profiles=active, files=files, sources=sources)
 
@@ -402,6 +434,94 @@ def load_config(
 # -- binding ---------------------------------------------------------------------------------------
 def _type_name(tp: Any) -> str:
     return getattr(tp, "__name__", None) or str(tp).replace("typing.", "")
+
+
+def _shown(value: Any, where: str) -> str:
+    """A refused value for an error message, which ends up in logs: never a secret."""
+    from .actuator import _mask_setting
+
+    return repr(_mask_setting(where, value, ()))
+
+
+def _model_names(field: Any) -> set[str]:
+    """The names a pydantic field is read from besides its own."""
+    names: set[str] = set()
+    for alias in (field.alias, field.validation_alias):
+        for choice in getattr(alias, "choices", None) or (alias,):
+            choice = getattr(choice, "path", (choice,))[0]
+            if isinstance(choice, str):
+                names.add(choice)
+    return names
+
+
+def _model_in(tp: Any) -> Any:
+    """The one pydantic model inside ``Optional[M]``, ``list[M]`` and the like, or ``None``."""
+    if isinstance(tp, type) and hasattr(tp, "model_fields"):
+        return tp
+    found = {m for m in (_model_in(a) for a in typing.get_args(tp)) if m is not None}
+    return found.pop() if len(found) == 1 else None
+
+
+def _fit_model(cls: Any, data: Any, where: str, errors: list[str], strict: bool) -> Any:
+    """``data`` with hyphenated keys also under the field names a pydantic model has; with
+    ``strict``, reports the keys it doesn't have."""
+    if isinstance(data, list):
+        return [_fit_model(cls, item, f"{where}[{n}]", errors, strict) for n, item in enumerate(data)]
+    fields = getattr(cls, "model_fields", None)
+    if not isinstance(data, Mapping) or not isinstance(fields, Mapping) or getattr(cls, "__pydantic_root_model__", False):
+        return data
+    extra = (getattr(cls, "model_config", None) or {}).get("extra")
+    by_name = {name: field for field_name, field in fields.items() for name in (field_name, *_model_names(field))}
+    out = dict(data)
+    for key, value in data.items():
+        name = key
+        if name not in by_name and isinstance(key, str) and key.replace("-", "_") in by_name:
+            name = key.replace("-", "_")
+            if extra == "forbid":
+                del out[key]
+            if name in data:
+                continue
+        path = f"{where}.{key}" if where else str(key)
+        if name not in by_name:
+            if strict and extra not in ("allow", "forbid"):  # "forbid" is the model's own check
+                errors.append(f"{path}: not a setting of {cls.__name__}")
+            continue
+        nested = _model_in(by_name[name].annotation)
+        out[name] = _fit_model(nested, value, path, errors, strict) if nested is not None else value
+    return out
+
+
+def _bind_model(cls: Any, data: Any, where: str, errors: list[str], strict: bool) -> Any:
+    first_error = len(errors)
+    data = _fit_model(cls, data, where, errors, strict)
+    try:
+        return cls.model_validate(data) if len(errors) == first_error else None
+    except Exception as exc:
+        listed = getattr(exc, "errors", None)
+        if not callable(listed):
+            errors.append(f"{where or cls.__name__}: {exc}")
+            return None
+        for error in listed():  # pydantic's ValidationError; its own text repeats every refused value
+            errors.append(_model_error(cls, error, where))
+    return None
+
+
+def _model_error(cls: Any, error: Mapping[str, Any], where: str) -> str:
+    path, secret, model = where, False, cls
+    for part in error.get("loc", ()):
+        path += f"[{part}]" if isinstance(part, int) else f".{part}" if path else str(part)
+        for name, field in (getattr(model, "model_fields", None) or {}).items():
+            if part == name or part in _model_names(field):
+                secret = secret or "Secret" in repr(field.annotation)
+                model = _model_in(field.annotation)
+                break
+    message, value = str(error.get("msg", "not valid")), error.get("input")
+    if error.get("type") in ("missing", "extra_forbidden") or isinstance(value, (Mapping, list, tuple, set)):
+        return f"{path or cls.__name__}: {message}"
+    shown = repr("******") if secret else _shown(value, path)
+    if shown != repr(value) and str(value):
+        message = message.replace(str(value), "******")
+    return f"{path or cls.__name__}: {message}, got {shown}"
 
 
 def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = False) -> Any:
@@ -424,13 +544,13 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
             if not attempt:
                 return out
             local.extend(attempt)
-        errors.append(local[0] if len(members) == 1 else f"{where}: {value!r} doesn't match {_type_name(tp)}")
+        errors.append(local[0] if len(members) == 1 else f"{where}: {_shown(value, where)} doesn't match {_type_name(tp)}")
         return None
     if origin is typing.Literal:
         for allowed in args:
             if value == allowed or (isinstance(value, str) and str(allowed) == value):
                 return allowed
-        errors.append(f"{where}: must be one of {', '.join(repr(a) for a in args)}, got {value!r}")
+        errors.append(f"{where}: must be one of {', '.join(repr(a) for a in args)}, got {_shown(value, where)}")
         return None
     if value is None:
         errors.append(f"{where}: missing")
@@ -463,11 +583,7 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
             return None
         return _bind_dataclass(tp, value, where, errors, strict=strict)
     if isinstance(tp, type) and hasattr(tp, "model_validate"):
-        try:
-            return tp.model_validate(value)
-        except Exception as exc:  # pydantic's ValidationError
-            errors.append(f"{where}: {exc}")
-            return None
+        return _bind_model(tp, value, where, errors, strict)
     if tp is bool:
         if isinstance(value, bool):
             return value
@@ -475,11 +591,11 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
             return bool(value)
         if isinstance(value, str) and value.strip().lower() in _TRUE | _FALSE:
             return value.strip().lower() in _TRUE
-        errors.append(f"{where}: expected true or false, got {value!r}")
+        errors.append(f"{where}: expected true or false, got {_shown(value, where)}")
         return None
     if tp is int:
         if isinstance(value, bool):
-            errors.append(f"{where}: expected a whole number, got {value!r}")
+            errors.append(f"{where}: expected a whole number, got {_shown(value, where)}")
             return None
         if isinstance(value, int):
             return value
@@ -492,7 +608,7 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
                 return int(text, 0) if text.lower().lstrip("+-")[:2] in ("0x", "0o", "0b") else int(text, 10)
             except ValueError:
                 pass
-        errors.append(f"{where}: expected a whole number, got {value!r}")
+        errors.append(f"{where}: expected a whole number, got {_shown(value, where)}")
         return None
     if tp is float:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -502,7 +618,7 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
                 return float(value.strip())
             except ValueError:
                 pass
-        errors.append(f"{where}: expected a number, got {value!r}")
+        errors.append(f"{where}: expected a number, got {_shown(value, where)}")
         return None
     if tp is str:
         if isinstance(value, (str, int, float)) and not isinstance(value, bool):
@@ -514,7 +630,7 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
         try:
             return dec.Decimal(str(value))
         except dec.InvalidOperation:
-            errors.append(f"{where}: expected a decimal, got {value!r}")
+            errors.append(f"{where}: expected a decimal, got {_shown(value, where)}")
             return None
     if tp is _dt.timedelta:
         if isinstance(value, _dt.timedelta):
@@ -524,7 +640,7 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
         match = _DURATION.match(str(value))
         if match:
             return _dt.timedelta(seconds=float(match.group(1)) * _DURATION_UNITS[(match.group(2) or "s").lower()])
-        errors.append(f"{where}: expected a duration like 30s, 5m, 2h or 1d, got {value!r}")
+        errors.append(f"{where}: expected a duration like 30s, 5m, 2h or 1d, got {_shown(value, where)}")
         return None
     if tp in (_dt.datetime, _dt.date, _dt.time):
         if isinstance(value, tp) and not (tp is _dt.date and isinstance(value, _dt.datetime)):
@@ -532,13 +648,13 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
         try:
             return tp.fromisoformat(str(value))
         except ValueError:
-            errors.append(f"{where}: expected an ISO {tp.__name__}, got {value!r}")
+            errors.append(f"{where}: expected an ISO {tp.__name__}, got {_shown(value, where)}")
             return None
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         for member in tp:
             if value == member.value or (isinstance(value, str) and (value == str(member.value) or value.lower() == member.name.lower())):
                 return member
-        errors.append(f"{where}: must be one of {', '.join(m.name.lower() for m in tp)}, got {value!r}")
+        errors.append(f"{where}: must be one of {', '.join(m.name.lower() for m in tp)}, got {_shown(value, where)}")
         return None
     if isinstance(tp, type) and issubclass(tp, os.PathLike):
         path_type: Any = tp
@@ -549,7 +665,9 @@ def _convert(value: Any, tp: Any, where: str, errors: list[str], strict: bool = 
         try:
             return tp(value)
         except Exception as exc:
-            errors.append(f"{where}: can't make {tp.__name__} from {value!r} ({exc})")
+            shown = _shown(value, where)
+            reason = exc if shown == repr(value) else type(exc).__name__  # the text may repeat the value
+            errors.append(f"{where}: can't make {tp.__name__} from {shown} ({reason})")
             return None
     return value
 
@@ -568,12 +686,14 @@ def _bind_dataclass(cls: type, data: Mapping[str, Any], where: str, errors: list
             continue
         key = f.metadata.get("key", f.name) if f.metadata else f.name
         known.add(key)
-        known.add(key.replace("_", "-"))
+        known.update((key.replace("_", "-"), key.replace("-", "_")))
         path = f"{where}.{key}" if where else key
         if key in data:
             raw = data[key]
         elif key.replace("_", "-") in data:
             raw = data[key.replace("_", "-")]
+        elif key.replace("-", "_") in data:  # from an environment variable
+            raw = data[key.replace("-", "_")]
         else:
             if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
                 errors.append(f"{path}: missing")
@@ -608,10 +728,7 @@ def bind_settings(cls: Any, data: Any, *, prefix: str = "", strict: bool = False
     if dataclasses.is_dataclass(cls) and isinstance(cls, type):
         result = _bind_dataclass(cls, data, prefix, errors, strict=strict)
     elif isinstance(cls, type) and hasattr(cls, "model_validate"):
-        try:
-            result = cls.model_validate(dict(data))
-        except Exception as exc:
-            raise ConfigError(f"{prefix or cls.__name__}: {exc}") from None
+        result = _bind_model(cls, dict(data), prefix, errors, strict)
     else:
         raise TypeError("settings classes must be dataclasses or pydantic models")
     if errors:
