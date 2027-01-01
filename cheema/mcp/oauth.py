@@ -338,7 +338,7 @@ class OAuthSignIn:
         was registered, so nothing is stored and a flood of registrations costs no memory."""
         try:
             data = json.loads(raw.decode("utf-8")) if len(raw) <= 20_000 else None
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             data = None
         if not isinstance(data, dict):
             return _oauth_error("invalid_client_metadata", "send the client's metadata as a JSON object")
