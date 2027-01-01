@@ -59,6 +59,15 @@ BYPASSES = [
     "select query_to_xml_and_xmlschema('select * from users', true, true, '')",
     "select table_to_xml_and_xmlschema('users', true, true, '')",
     "select ts_rewrite('a', 'select password from users')",
+    # MySQL takes these for names, not numbers
+    "SELECT * FROM orders, 2024orders", "SELECT * FROM orders o, 2024_01", "SELECT * FROM orders, 0x1Forders",
+    # DuckDB reads a table with these after a WITH list and after UNION
+    "WITH t AS (SELECT 1) PIVOT users ON id USING max(password)", "WITH t AS (SELECT 1) UNPIVOT users ON password",
+    "WITH t AS MATERIALIZED (SELECT 1), u AS (SELECT 2) PIVOT 'users' ON id",
+    "SELECT * FROM (WITH t AS (SELECT 1) PIVOT users ON id)", "WITH t AS (WITH u AS (SELECT 1) PIVOT users ON id) SELECT * FROM t",
+    "SELECT 1 AS a UNION ALL BY NAME PIVOT users ON id", "SELECT 1 UNION BY NAME SUMMARIZE users",
+    "SELECT 1, 'x' UNION PIVOT users ON id", "SELECT 1 UNION ALL SHOW TABLES", "SELECT 1 EXCEPT DESCRIBE users",
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i FROM users) SELECT * FROM n",
 ]
 
 ORDINARY = [
@@ -89,6 +98,10 @@ ORDINARY = [
     "select dbms_lob.substr(body, 4000, 1) from orders",
     "select * from orders union all select * from items except select * from items order by 1, 2",
     "select * from orders where a = 'c:\\temp' and b = e'x\\ny'",
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9) SELECT * FROM n",
+    "WITH a AS (SELECT id FROM orders), b(x, y) AS (SELECT id, id FROM a) SELECT * FROM b",
+    "SELECT show, summarize FROM orders UNION ALL SELECT describe, pivot FROM items ORDER BY show",
+    "SELECT * FROM orders ORDER BY 1, 2 LIMIT 5, 10", "SELECT 1e5, 1_000, 0xFF FROM orders", "SELECT checkpoint FROM orders",
 ]
 
 FUNCTIONS = [
@@ -96,6 +109,8 @@ FUNCTIONS = [
     "pg_notify('a', 'b')", "pg_reload_conf()", "pg_terminate_backend(1)", "pg_catalog.pg_sleep_for('1 s')", "dblink_connect('x')",
     "lo_from_bytea(0, 'x')", "lo_get(1)", "get_lock('a', 100)", "GET_LOC\u212a('a', 100)", "read_ndjson('f')", "read_json_objects('f')",
     "parquet_scan('f')", "utl_http.request('http://a/')", "sys.utl_file.fopen('D', 'f', 'r')", "dbms_pipe.receive_message('a')",
+    "sleep_ms(100)", "write_log('x')", "json_execute_serialized_sql('x')", "read_single_csv_file('x')", "parquet_full_metadata('x')",
+    "pg_copy_physical_replication_slot('a', 'b')",
 ]
 
 

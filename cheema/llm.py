@@ -117,15 +117,17 @@ _SQL_STRICT_FUNCTIONS = _SQL_DANGEROUS_FUNCTIONS | {
     # DuckDB and SQLite
     "read_ndjson", "read_ndjson_auto", "read_ndjson_objects", "read_json_objects", "read_json_objects_auto",
     "read_xlsx", "read_avro", "read_duckdb", "read_files", "sniff_csv", "parquet_scan", "parquet_metadata", "parquet_schema",
-    "parquet_file_metadata", "parquet_kv_metadata", "iceberg_scan", "delta_scan", "st_read", "fsdir",
+    "parquet_file_metadata", "parquet_kv_metadata", "parquet_full_metadata", "parquet_bloom_probe", "parquet_page_index",
+    "iceberg_scan", "delta_scan", "st_read", "fsdir", "json_execute_serialized_sql", "sleep_ms", "write_log",
+    "checkpoint", "force_checkpoint", "enable_logging", "enable_profiling", "truncate_duckdb_logs",
     # Oracle
     "httpuritype", "dburitype", "xdburitype", "bfilename",
 }
 _SQL_STRICT_PREFIXES = (
     "pg_sleep", "pg_ls_", "pg_read_", "pg_file_", "pg_advisory_", "pg_try_advisory_", "pg_logical_", "pg_replication_",
-    "pg_create_", "pg_drop_", "pg_wal_replay_", "pg_stat_reset", "dblink_", "query_to_xml", "table_to_xml",
+    "pg_create_", "pg_copy_", "pg_drop_", "pg_wal_replay_", "pg_stat_reset", "dblink_", "query_to_xml", "table_to_xml",
     "schema_to_xml", "database_to_xml", "cursor_to_xml", "postgres_query", "postgres_execute", "postgres_scan",
-    "postgres_attach", "mysql_query", "mysql_execute", "sqlite_scan", "sqlite_query", "sqlite_attach",
+    "postgres_attach", "read_single_", "mysql_query", "mysql_execute", "sqlite_scan", "sqlite_query", "sqlite_attach",
 )
 # Oracle packages, refused whichever of their functions is called.
 _SQL_STRICT_PACKAGES = {
@@ -184,6 +186,10 @@ def check_sql(sql: str, *, tables: Optional[Iterable[str]] = None, max_length: i
         ctes = {words[i - 1] for i, w in enumerate(words) if w == "as" and i > 0 and i + 1 < len(words) and words[i + 1] == "("}
         if words[0] == "with" and len(words) > 1:
             ctes.add(words[1])
+        for i, word in enumerate(words):
+            if word == "as" and words[i - 1] == ")" and words[i + 1 : i + 2] == ["("]:  # WITH name(a, b) AS (
+                start = max((at for at in range(i - 1) if words[at] == "("), default=0)
+                ctes.add(words[start - 1])
         for name in _sql_tables(_without_plain_from(words) if strict else words):
             if name not in allowed and name not in ctes:
                 raise LLMOutputError(f"the table {name} isn't one the query may read")
@@ -316,8 +322,8 @@ def _sql_tokens(text: str, backslashes: str, brackets: str) -> tuple[list[tuple[
                 if rest in _SQL_KEYWORDS or (rest[0] in "xebdfl" and rest[1:] in _SQL_KEYWORDS):
                     raise LLMOutputError(f"{number.group()}{tail.group()} can be read in two ways: put a space after the number")
                 i = tail.end()
-            out.append(("number", number.group()))
-            written.append(number.group())
+            out.append(("number", text[number.start() : i]))
+            written.append(out[-1][1])
             continue
         if not char.isprintable() or not char.isascii():
             # A database may take it for part of a name (a no-break space), or for a space.
@@ -384,6 +390,7 @@ class _Level:
 _SQL_FROM_FUNCTIONS = {"extract", "trim", "substring", "overlay"}
 _SQL_IS_DISTINCT = [("word", "is"), ("word", "distinct")]
 _SQL_AFTER_UNION = [("mark", "("), *(("word", w) for w in ("all", "distinct", "select", "values", "table", "from", "by", "with"))]
+_SQL_UNION_KINDS = [("word", w) for w in ("all", "distinct", "by", "name")]
 _SQL_OPEN = (("mark", "("), ("mark", "["), ("mark", "{"))
 _SQL_CLOSE = (("mark", ")"), ("mark", "]"), ("mark", "}"))
 # DuckDB reads a table with these where a SELECT could stand, as in (SUMMARIZE users).
@@ -516,6 +523,8 @@ def _check_sql_reads(tokens: list[tuple[str, str]], written: list[str], allowed:
             level.cte = "done"
         elif level.cte == "done" and mark == ",":
             level.cte = "name"
+        elif level.cte == "done" and word in _SQL_TABLE_STATEMENTS and allowed is not None:
+            raise LLMOutputError(f"{word.upper()} isn't allowed in the query")
         elif level.wants_table and word == "lateral" and token(i + 1) == ("mark", "("):
             pass
         elif level.wants_table and mark == "(":
@@ -543,8 +552,9 @@ def _check_sql_reads(tokens: list[tuple[str, str]], written: list[str], allowed:
             elif mark == ",":
                 following = token(i + 1)
                 # A number or a parameter names no table: LIMIT 5, 10.
+                # But MySQL reads 2024orders and 2024_01 as names.
                 level.wants_table = level.in_from and not (
-                    following[0] == "number" or following in (("mark", "?"), ("mark", ":"), ("mark", "@"), ("mark", "%"))
+                    following[1].isdigit() or following in (("mark", "?"), ("mark", ":"), ("mark", "@"), ("mark", "%"))
                     or (following[0] == "param" and level.limited)
                 )
             elif word == "with" and (i == 0 or token(i - 1) == ("mark", "(")):
@@ -569,6 +579,11 @@ def _check_sql_reads(tokens: list[tuple[str, str]], written: list[str], allowed:
                 # Not a reserved word everywhere, so it may be an alias: what follows tells.
                 if token(i + 1) in _SQL_AFTER_UNION:
                     level.in_from = False
+                at = i + 1
+                while token(at) in _SQL_UNION_KINDS:
+                    at += 1
+                if allowed is not None and token(at)[0] == "word" and token(at)[1] in _SQL_TABLE_STATEMENTS:
+                    raise LLMOutputError(f"{token(at)[1].upper()} isn't allowed in the query")
             elif word == "by" and token(i - 1) in (("word", "group"), ("word", "order")):
                 if token(i - 2) != ("word", "for"):  # MySQL: USE INDEX FOR ORDER BY (...), other_table
                     level.in_from = False
