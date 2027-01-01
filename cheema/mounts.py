@@ -15,6 +15,7 @@ Two things other ASGI apps expect from the app they are mounted in:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 from typing import Any, Callable, Optional, Union
 from urllib.parse import quote
@@ -135,7 +136,7 @@ def login_required(
     The gate lets a request through when ``request.session[key]`` is set (it needs
     ``SessionMiddleware``) and returns that value, which the mounted app finds in
     ``scope["cheema.mount_auth"]``. ``check`` is an optional extra test on that value,
-    such as a role; when it fails the answer is 403.
+    such as a role (sync or async); when it fails the answer is 403.
 
     Signed-out page requests (``GET`` and ``HEAD``) are sent to ``login_url`` when you
     give one, with the page they asked for in ``?next=``; everything else gets a 401.
@@ -159,7 +160,17 @@ def login_required(
                 sep = "&" if "?" in login_url else "?"
                 return RedirectResponse(f"{login_url}{sep}{next_param}={quote(here, safe='/')}", status=303)
             raise HTTPError(401, "Unauthorized")
-        if check is not None and not check(user):
+        if check is None:
+            return user
+        passed = check(user)
+        if inspect.isawaitable(passed):
+            return wait(user, passed)
+        if not passed:
+            raise HTTPError(403, "Forbidden")
+        return user
+
+    async def wait(user: Any, passed: Any) -> Any:
+        if not await passed:
             raise HTTPError(403, "Forbidden")
         return user
 

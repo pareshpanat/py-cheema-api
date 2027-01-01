@@ -867,8 +867,8 @@ class Cheema:
         self._security_checked = False
         self._security_refusal: Optional[InsecureSettingsError] = None
         self._actuators: list[Any] = []
-        # Set when a parent app mounts this one with auth=, which gates every route here.
-        self._gated_by_parent = False
+        # Where parent apps mount this one: (parent, key in its _mount_auth).
+        self._mounted_at: list[tuple[Cheema, tuple[str, str]]] = []
         # Hide tokens, keys, passwords and card numbers in logs and HTTPError replies (opt-in).
         self._redact_secrets = bool(redact_secrets)
         self.log_format = log_format
@@ -1511,19 +1511,27 @@ class Cheema:
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
         check_gate(auth, "mount(auth=)")
-        self._subapps.append((prefix.rstrip("/"), app))
         key = ("path", prefix.rstrip("/"))
-        self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
-        if auth is not None:
-            self._mount_auth[key] = auth
-            if isinstance(app, Cheema):
-                app._gated_by_parent = True
-        else:
-            self._mount_auth.pop(key, None)
+        # The first app mounted at a prefix is the one that answers, so its kind stays.
+        if full_path is not None or key not in self._mount_full_path:
+            self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
+        self._gate_mount(key, app, auth, answers=all(used != key[1] for used, _ in self._subapps))
+        self._subapps.append((key[1], app))
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
         if name:
             self._mount_names[name] = (prefix.rstrip("/"), app)
+
+    def _gate_mount(self, key: tuple[str, str], app: Any, auth: Optional[Callable[..., Any]], *, answers: bool) -> None:
+        if auth is not None:  # a later mount without one leaves the gate of the app that answers
+            self._mount_auth[key] = auth
+        if answers and isinstance(app, Cheema):
+            app._mounted_at.append((self, key))
+
+    @property
+    def _gated_by_parent(self) -> bool:
+        """Whether every mount of this app has ``auth=``, which then gates every route here."""
+        return bool(self._mounted_at) and all(key in parent._mount_auth for parent, key in self._mounted_at)
 
     @staticmethod
     def _forwards_lifespan(app: Any, lifespan: Optional[bool]) -> bool:
@@ -1627,13 +1635,9 @@ class Cheema:
         ``auth`` works as it does for ``mount()``.
         """
         check_gate(auth, "mount_host(auth=)")
-        self._host_mounts.append((host_pattern.lower(), app))
-        if auth is not None:
-            self._mount_auth[("host", host_pattern.lower())] = auth
-            if isinstance(app, Cheema):
-                app._gated_by_parent = True
-        else:
-            self._mount_auth.pop(("host", host_pattern.lower()), None)
+        key = ("host", host_pattern.lower())
+        self._gate_mount(key, app, auth, answers=all(used != key[1] for used, _ in self._host_mounts))
+        self._host_mounts.append((key[1], app))
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
 
