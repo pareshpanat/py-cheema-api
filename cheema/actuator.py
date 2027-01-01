@@ -10,6 +10,7 @@ long startup took.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gc
 import inspect
 import json
@@ -29,8 +30,8 @@ from .deps import Body
 from .errors import HTTPError
 from .gates import ask_gate, check_gate
 from .request import Request
-from .response import JSONResponse, Response
-from .utils import call_callable
+from .response import JSONResponse, Response, _server_stop_event
+from .utils import call_callable, is_async_callable
 
 ENDPOINTS = ("health", "info", "metrics", "prometheus", "loggers", "env", "threaddump", "mappings", "startup", "scheduledtasks", "circuitbreakers", "features", "auditevents", "migrations", "status", "admin")
 NEVER_PUBLIC = frozenset({"loggers", "env", "threaddump", "features", "auditevents", "migrations", "admin"})
@@ -327,6 +328,91 @@ def _label(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
 
 
+# What a plain check raises when it can't run in another thread: it needs the event loop, or
+# it uses an object, such as a SQLite connection, that belongs to the thread that made it.
+_NEEDS_LOOP_THREAD = ("no running event loop", "no current event loop", "in that same thread")
+
+
+def _in_own_thread(fn: Callable[[], Any]) -> asyncio.Future:
+    """Call ``fn`` in a new thread. The pool that plain handlers run in may be busy with slow
+    requests, and a probe that waited for it would call a loaded app down."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    context = contextvars.copy_context()
+
+    def settle(value: Any, error: Optional[BaseException]) -> None:
+        if error is None:
+            future.set_result(value)
+        elif isinstance(error, Exception) and not isinstance(error, StopIteration):
+            future.set_exception(error)
+        else:  # sys.exit() in a check, or what a future can't hold
+            future.set_exception(RuntimeError(type(error).__name__))
+
+    def work() -> None:
+        value = error = None
+        try:
+            value = context.run(fn)
+        except BaseException as exc:
+            error = exc
+        try:
+            loop.call_soon_threadsafe(settle, value, error)
+        except RuntimeError:  # the server has stopped meanwhile
+            pass
+
+    future.add_done_callback(lambda f: f.cancelled() or f.exception())  # nobody may be waiting any more
+    threading.Thread(target=work, name="cheema-health-check", daemon=True).start()
+    return future
+
+
+class _HealthChecks:
+    """Runs named health checks side by side, each within a time limit.
+
+    A plain function runs in a thread, so one that blocks can't hold up other requests. While one
+    is still running, later calls wait for it instead of starting another.
+    """
+
+    def __init__(self) -> None:
+        self._running: dict[str, asyncio.Future] = {}
+        self._on_loop: set[str] = set()
+
+    async def _call(self, name: str, fn: Callable[[], Any]) -> Any:
+        if name in self._on_loop or is_async_callable(fn):
+            value = fn()
+        else:
+            task = self._running.get(name)
+            started = task is None or task.done() or task.get_loop() is not asyncio.get_running_loop()
+            if started:
+                task = self._running[name] = _in_own_thread(fn)
+            assert task is not None
+            await asyncio.wait([task])
+            try:
+                value = task.result()
+            except Exception as exc:
+                if not any(text in str(exc) for text in _NEEDS_LOOP_THREAD):
+                    raise
+                self._on_loop.add(name)
+                value = fn()
+            if inspect.isawaitable(value):  # such as ``lambda: client.ping()``: as good as async
+                self._on_loop.add(name)
+                if not started:
+                    value = fn()
+        return await value if inspect.isawaitable(value) else value
+
+    async def run(self, checks: dict[str, Callable[[], Any]], timeout: Optional[float]) -> dict[str, tuple[bool, Any]]:
+        """``{name: (up, what the check returned or raised)}``, in the order of ``checks``."""
+
+        async def one(name: str, fn: Callable[[], Any]) -> tuple[bool, Any]:
+            try:
+                value = await asyncio.wait_for(self._call(name, fn), timeout)
+            except Exception as exc:
+                return False, exc
+            if isinstance(value, dict):
+                return not (value.get("status") == "DOWN" or value.get("ok") is False), value
+            return value is not False, value
+
+        return dict(zip(checks, await asyncio.gather(*(one(name, fn) for name, fn in checks.items()))))
+
+
 class Actuator:
     """The endpoints ``app.add_actuator()`` installs. ``actuator.port`` is the bound admin port, if any."""
 
@@ -373,6 +459,7 @@ class Actuator:
         self.info = info
         self.health_checks = dict(health_checks or {})
         self.health_timeout = float(health_timeout)
+        self._checks = _HealthChecks()
         self.disk_space_path = disk_space_path
         self.disk_space_threshold = int(disk_space_threshold)
         self.env_mask = [env_mask] if isinstance(env_mask, str) else list(env_mask or ())
@@ -381,6 +468,7 @@ class Actuator:
         self.name = name
         self.port: Optional[int] = None
         self._server: Optional[Any] = None
+        self._stop_watch: Optional[asyncio.Task] = None
         self._target: Any = app
         if float(admin_refresh) < 1.0:
             raise ValueError("admin_refresh must be at least 1 second")
@@ -397,18 +485,28 @@ class Actuator:
         """``None`` lets the request through; a ``Response`` (from ``auth``) is sent instead."""
         if endpoint in self.public or self.auth is None:
             return None
-        result = await ask_gate(self.auth, req)
+        result = await self._ask(req)
         if result is False:
             raise HTTPError(401, "Unauthorized actuator access")
         if isinstance(result, Response):
             return result
         return None
 
+    async def _ask(self, req: Request) -> Any:
+        # On the admin port the request belongs to a small app of its own; a gate that reads
+        # ``req.app.state`` or ``req.app.databases`` means the app these endpoints are about.
+        served_by = req.scope.get("app")
+        req.scope["app"] = self.app
+        try:
+            return await ask_gate(self.auth, req)
+        finally:
+            req.scope["app"] = served_by
+
     async def _authorized(self, req: Request) -> bool:
         if self.auth is None:
             return False
         try:
-            result = await ask_gate(self.auth, req)
+            result = await self._ask(req)
         except Exception:  # public health must answer, whatever the gate does
             return False
         return result is not False and not isinstance(result, Response)
@@ -430,19 +528,12 @@ class Actuator:
 
     async def _run_checks(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for check_name, fn in self.health_checks.items():
-            try:
-                value = fn()
-                if inspect.isawaitable(value):
-                    value = await asyncio.wait_for(value, self.health_timeout)
-            except Exception as exc:
-                out[check_name] = {"status": "DOWN", "details": {"error": type(exc).__name__}}
-                continue
-            if isinstance(value, dict):
-                status = "DOWN" if value.get("status") == "DOWN" or value.get("ok") is False else "UP"
-                out[check_name] = {"status": status, "details": value}
-            else:
-                out[check_name] = {"status": "DOWN" if value is False else "UP"}
+        for check_name, (up, value) in (await self._checks.run(self.health_checks, self.health_timeout)).items():
+            out[check_name] = {"status": "UP" if up else "DOWN"}
+            if isinstance(value, Exception) and not up:
+                out[check_name]["details"] = {"error": type(value).__name__}
+            elif isinstance(value, dict):
+                out[check_name]["details"] = value
         return out
 
     async def _databases(self) -> dict[str, dict[str, Any]]:
@@ -917,8 +1008,19 @@ class Actuator:
             return
         sockets: list[Any] = list(self._server.sockets or [])
         self.port = sockets[0].getsockname()[1] if sockets else self.requested_port
+        self._stop_watch = asyncio.ensure_future(self._refuse_when_stopping(_server_stop_event()))
+
+    async def _refuse_when_stopping(self, stopping: Optional[asyncio.Event]) -> None:
+        # The server tells the app about a shutdown only once open requests are done, and until
+        # then this port still answers the readiness probe.
+        if stopping is not None:
+            await stopping.wait()
+            self.app.set_availability(readiness="REFUSING_TRAFFIC")
 
     async def stop_server(self) -> None:
+        watch, self._stop_watch = self._stop_watch, None
+        if watch is not None:
+            watch.cancel()
         server, self._server = self._server, None
         if server is not None:
             server.close()

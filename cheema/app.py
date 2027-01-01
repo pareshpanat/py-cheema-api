@@ -2042,8 +2042,10 @@ class Cheema:
         for ``admin_health_ttl`` seconds). Only ``health`` is on by default. Endpoints outside ``public`` need
         ``auth``, called with the ``Request`` like the status route's gate; ``loggers``,
         ``env``, ``threaddump``, ``features`` and ``admin`` are never public. Health details are shown per
-        ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``port`` serves
-        the endpoints on their own port (bound to ``host``) instead of the app's.
+        ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``health_checks`` run
+        side by side, each within ``health_timeout`` seconds, and plain functions in a thread of
+        their own. ``port`` serves the endpoints on their own port (bound to ``host``) instead of
+        the app's: ``auth`` still sees this app as ``req.app``, but no session.
         Returns the ``Actuator``. See ``docs/actuator.md``.
         """
         from .actuator import Actuator
@@ -2380,22 +2382,22 @@ class Cheema:
             raise first
 
     def add_readiness_route(self, path: str = "/ready", *, name: str = "readiness", include_in_schema: bool = False, timeout: float = 2.0, extra_checks: Optional[dict[str, Callable[[], Any]]] = None):
-        """A route that answers 200 when every database (and each extra check) is up, and 503 when one is not."""
+        """A route that answers 200 when every database (and each extra check) is up, and 503 when one is not.
+
+        A check is down when it returns ``False``, or a dict with ``"ok": False`` or ``"status": "DOWN"``,
+        raises, or takes longer than ``timeout`` seconds. Plain functions run in a thread of their own.
+        """
+        from .actuator import _HealthChecks
+
         checks = dict(extra_checks or {})
+        runner = _HealthChecks()
 
         async def _ready():
             results: dict[str, Any] = {"databases": await self.check_databases(timeout=timeout)}
             ok = all(r["ok"] for r in results["databases"].values())
             if checks:
                 results["checks"] = {}
-                for check_name, fn in checks.items():
-                    try:
-                        value = fn()
-                        if inspect.isawaitable(value):
-                            value = await asyncio.wait_for(value, timeout)
-                        passed = value is not False
-                    except Exception:
-                        passed = False
+                for check_name, (passed, _value) in (await runner.run(checks, timeout)).items():
                     results["checks"][check_name] = {"ok": passed}
                     ok = ok and passed
             results["status"] = "ok" if ok else "unavailable"
