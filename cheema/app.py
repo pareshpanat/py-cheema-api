@@ -2579,6 +2579,10 @@ class Cheema:
             if route.max_file_size is not None:
                 size = int(route.max_file_size)
                 req.multipart_limits = {**(req.multipart_limits or {}), "max_file_size": size, "max_part_size": size}
+                # A file that size has to fit in the body, with the multipart lines around it,
+                # unless the route names its own body limit.
+                if route.max_body_bytes is None and (self._request_header(req, b"content-type") or "").lower().startswith("multipart/form-data"):
+                    max_body_bytes = max(max_body_bytes, size + 64 * 1024)
 
         async def guarded_receive():
             nonlocal total
