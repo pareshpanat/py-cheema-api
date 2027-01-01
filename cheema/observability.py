@@ -212,14 +212,41 @@ class MetricsMiddleware:
         return wrapped
 
 
+_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT", "QUERY"})
+
+
+def _declares_method(app: Any, method: str) -> bool:
+    if any(route.method == method for route in getattr(app, "_routes", ())):
+        return True
+    mounted = (*getattr(app, "_subapps", ()), *getattr(app, "_host_mounts", ()))
+    return any(_declares_method(sub, method) for _, sub in mounted)
+
+
+def _method_label(scope: dict, method: str, route: str) -> str:
+    """The method, or ``OTHER`` for one a client made up: each new label is kept until a restart."""
+    if method in _METHODS or (route != "__unmatched__" and _declares_method(scope.get("app"), method)):
+        return method
+    return "OTHER"
+
+
+def _prom_label(value: Any) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def _prom_line(name: str, labels: dict[str, str], value: Any):
     if labels:
-        pairs = ",".join(f'{k}="{v}"' for k, v in labels.items())
+        pairs = ",".join(f'{k}="{_prom_label(v)}"' for k, v in labels.items())
         return f"{name}{{{pairs}}} {value}"
     return f"{name} {value}"
 
 
 class PrometheusMiddleware:
+    """Counts requests and their duration, and serves them at ``endpoint`` in Prometheus text format.
+
+    With several worker processes, give them one ``multiprocess_dir``: each then reports the total
+    of all workers, without the ``process`` label. Methods that no route declares count as ``OTHER``.
+    """
+
     def __init__(
         self,
         *,
@@ -253,11 +280,12 @@ class PrometheusMiddleware:
     def _decode_totals(data: dict[str, Any]):
         out: dict[tuple[str, str, str], int] = {}
         for key, value in data.items():
-            parts = str(key).split("|", 2)
-            if len(parts) != 3:
+            method, _, rest = str(key).partition("|")
+            route, sep, last = rest.rpartition("|")  # a route may hold "|" itself
+            if not sep:
                 continue
             try:
-                out[(parts[0], parts[1], parts[2])] = int(value)
+                out[(method, route, last)] = int(value)
             except Exception:
                 continue
         return out
@@ -304,11 +332,12 @@ class PrometheusMiddleware:
     def _decode_duration_buckets(data: dict[str, Any]):
         out: dict[tuple[str, str, float], int] = {}
         for key, value in data.items():
-            parts = str(key).split("|", 2)
-            if len(parts) != 3:
+            method, _, rest = str(key).partition("|")
+            route, sep, last = rest.rpartition("|")  # a route may hold "|" itself
+            if not sep:
                 continue
             try:
-                out[(parts[0], parts[1], float(parts[2]))] = int(value)
+                out[(method, route, float(last))] = int(value)
             except Exception:
                 continue
         return out
@@ -432,7 +461,7 @@ class PrometheusMiddleware:
             lines.append(_prom_line("cheema_request_duration_seconds_bucket", labels_inf, count))
             lines.append(_prom_line("cheema_request_duration_seconds_count", labels_count, count))
             lines.append(_prom_line("cheema_request_duration_seconds_sum", labels_count, duration_sum.get((method, route), 0.0)))
-        return ("\n".join(lines) + "\n").encode("utf-8")
+        return ("\n".join(lines) + "\n").encode("utf-8", "replace")
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -461,9 +490,11 @@ class PrometheusMiddleware:
                     status_code = int(msg.get("status", 200))
                 await send(msg)
 
-            await app(scope, receive, send_wrapper)
-            route = scope.get("cheema.route", "__unmatched__")
-            self._record(method, route, status_code, time.perf_counter() - started)
+            try:
+                await app(scope, receive, send_wrapper)
+            finally:
+                route = scope.get("cheema.route", "__unmatched__")
+                self._record(_method_label(scope, method, route), route, status_code, time.perf_counter() - started)
 
         return wrapped
 
