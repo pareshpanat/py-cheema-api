@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import sys
 import time
+import types
 import warnings
 from collections import abc
 from contextlib import contextmanager, nullcontext
@@ -25,6 +27,7 @@ from typing import (
     Mapping,
     Optional,
     TypedDict,
+    Union,
     get_args,
     get_origin,
 )
@@ -79,7 +82,14 @@ from .logs import (
     log_event,
 )
 from .middleware import MiddlewareStack
-from .models import _REPLY, Model, compile_model_validator, compile_type_validator
+from .models import (
+    _REPLY,
+    FieldInfo,
+    Model,
+    compile_model_validator,
+    compile_type_validator,
+    validate_value,
+)
 from .mounts import MountedLifespan, is_starlette_app
 from .openapi import build_openapi
 from .problem import ProblemDetailsResponse, problem_from_error
@@ -289,6 +299,42 @@ def _filter_response(shape: Callable[[Any], Any], result: Any, response_class: O
 
 def _finite_or_none(value: float) -> Optional[float]:
     return value if math.isfinite(value) else None
+
+
+def _named_type(tp: Any) -> Any:
+    """``Item`` for ``type X = Item``. An alias of ``Annotated[...]`` stays as it is."""
+    found = tp
+    while type(found).__name__ == "TypeAliasType":
+        found = found.__value__
+    return tp if get_origin(found) is Annotated else found
+
+
+def _body_validator(ann: Any) -> Callable[..., Any]:
+    """Checks a body parameter: ``Annotated[Item, "doc"]`` and ``type X = Item`` as ``Item`` itself is."""
+    info = None
+    while True:
+        if type(ann).__name__ == "TypeAliasType":
+            ann = ann.__value__
+        elif get_origin(ann) is Annotated:
+            ann, *meta = get_args(ann)
+            info = info or next((m for m in meta if isinstance(m, FieldInfo)), None)
+        else:
+            break
+    if any(type(a).__name__ == "TypeAliasType" for a in get_args(ann)) and get_origin(ann) in (Union, types.UnionType):  # ``Alias | None``
+        ann = Union[tuple(_named_type(a) for a in get_args(ann))]
+    if info is None:
+        return compile_model_validator(ann) if (isinstance(ann, type) and issubclass(ann, Model)) else compile_type_validator(ann)
+
+    def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
+        return validate_value("body", data, ann, info, loc=list(loc_prefix))
+
+    return validate
+
+
+def _default_value(candidate: ParamSpec) -> Any:
+    """What a body parameter that wasn't sent gets: its default, and a copy of a list or dict."""
+    default = candidate.param.default if candidate.param is not None else candidate.default
+    return copy.deepcopy(default) if isinstance(default, (list, dict, set)) else default
 
 
 def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:
@@ -1012,7 +1058,7 @@ class Cheema:
                 compiled_body = []
                 for candidate in body_candidates:
                     ann = candidate.annotation
-                    validator = compile_model_validator(ann) if (isinstance(ann, type) and issubclass(ann, Model)) else compile_type_validator(ann)
+                    validator = _body_validator(ann)
                     if candidate.name in complex_body:
                         base = strip_type(ann)
                         if base is dict or get_origin(base) is dict:
@@ -1034,6 +1080,7 @@ class Cheema:
                         body_model = request_body_type
 
                 body_param_names = {x[0] for x in compiled_body}
+                body_specs = {p.name: p for p in body_candidates}
                 # Before 1.3.0 these were read from the query string; a request that still sends one there gets that.
                 query_compatible = {p.name for p in body_candidates if p.name in complex_body and not _is_body_candidate(p)}
                 async def _vb(req:Request, receive):
@@ -1055,6 +1102,8 @@ class Cheema:
                         declared = {entry[6] for entry in in_body if entry[6]}  # several parameters may name one type
                         await check_content_type(req, receive, declared.pop() if len(declared) == 1 else None)
                     raw = await req.parse_payload(receive, media_type=primary_media)
+                    if raw is None and not any(entry[4] for entry in in_body) and not await req.body(receive):
+                        return {**out, **{entry[0]: _default_value(body_specs[entry[0]]) for entry in in_body}}
                     multi = len(in_body) > 1
                     errors: list = []
                     for name, alias, ann, validator, required, embed, _media_type in in_body:
@@ -1067,7 +1116,7 @@ class Cheema:
                                 if required:
                                     errors.append({"loc": ["body", key], "msg": "Field required", "type": "value_error.missing"})
                                 else:
-                                    out[name] = None
+                                    out[name] = _default_value(body_specs[name])
                                 continue
                             value = raw.get(key)
                             loc_prefix = ("body", key)

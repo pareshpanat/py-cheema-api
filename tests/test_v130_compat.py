@@ -24,14 +24,14 @@ class Item(Model):
     name: str
 
 
-def test_optional_embedded_value_that_is_not_sent_is_none():
+def test_optional_embedded_value_that_is_not_sent_is_its_default():
     app = Cheema()
 
     @app.post("/x")
     def x(a: int = Body(embed=True), b: str = Body(default="z")):
         return [a, b]
 
-    assert TestClient(app).request("POST", "/x", content=b'{"a":1}', headers=JSON).json() == [1, None]
+    assert TestClient(app).request("POST", "/x", content=b'{"a":1}', headers=JSON).json() == [1, "z"]
 
 
 def test_routes_that_registered_before_still_register():
