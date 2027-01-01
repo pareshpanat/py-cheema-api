@@ -25,6 +25,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from ..deps import Body, Depends
 from ..errors import HTTPError
+from ..gates import ask_gate, gate_call
 from ..logs import log_event
 from ..production import _mark_gate, _route_calls
 from ..request import Request
@@ -198,7 +199,7 @@ class MCPServer:
             raise ValueError("max_result must be at least 1024 bytes")
         if timeout <= 0:
             raise ValueError("timeout must be greater than 0")
-        if auth is not None and not callable(auth):
+        if auth is not None and not callable(gate_call(auth)):
             raise TypeError("auth must be a callable that takes the Request, such as jwt_auth(...)")
         if auth is not None and not resource_url:
             raise ValueError("auth needs resource_url, the public URL of this MCP endpoint (https://api.example.com/mcp)")
@@ -1377,14 +1378,12 @@ class MCPServer:
         assert self.auth is not None
         has_token = bool(req.headers.get("authorization"))
         try:
-            principal = self.auth(req)
-            if inspect.isawaitable(principal):
-                principal = await principal
+            principal = await ask_gate(self.auth, req, on_loop=True)
         except HTTPError as exc:
             if exc.status == 403:
                 raise _AuthChallenge(403, self.scopes, "insufficient_scope", exc.message or "Forbidden") from None
             raise _AuthChallenge(401, self.scopes, "invalid_token" if has_token else None, "Unauthorized") from None
-        if principal is None or principal is False:
+        if principal is None or principal is False or isinstance(principal, Response):
             raise _AuthChallenge(401, self.scopes, "invalid_token" if has_token else None, "Unauthorized")
         if isinstance(principal, dict) and not getattr(self.auth, _FIXED_TOKEN, False) and self.audience is not False:
             expected = str(self.audience or self.resource_url).rstrip("/")

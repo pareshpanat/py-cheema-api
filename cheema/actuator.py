@@ -27,6 +27,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .deps import Body
 from .errors import HTTPError
+from .gates import ask_gate, check_gate
 from .request import Request
 from .response import JSONResponse, Response
 from .utils import call_callable
@@ -324,6 +325,7 @@ class Actuator:
         never = sorted(self.public & NEVER_PUBLIC)
         if never:
             raise ValueError(f"actuator endpoints {', '.join(never)} can't be public")
+        check_gate(auth, "add_actuator(auth=)")
         self.auth = auth
         protected = [ep for ep in self.include if ep not in self.public]
         if protected and auth is None:
@@ -358,7 +360,7 @@ class Actuator:
         """``None`` lets the request through; a ``Response`` (from ``auth``) is sent instead."""
         if endpoint in self.public or self.auth is None:
             return None
-        result = await call_callable(self.auth, req)
+        result = await ask_gate(self.auth, req)
         if result is False:
             raise HTTPError(401, "Unauthorized actuator access")
         if isinstance(result, Response):
@@ -369,8 +371,8 @@ class Actuator:
         if self.auth is None:
             return False
         try:
-            result = await call_callable(self.auth, req)
-        except HTTPError:
+            result = await ask_gate(self.auth, req)
+        except Exception:  # public health must answer, whatever the gate does
             return False
         return result is not False and not isinstance(result, Response)
 

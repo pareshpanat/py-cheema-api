@@ -69,6 +69,7 @@ from .deps import (
 from .errors import HTTPError, NoMatchFound, error_headers
 from .events.bus import Event, EventBus
 from .extensions import setup_extension
+from .gates import ask_gate, check_gate
 from .logs import (
     LoggingMiddleware,
     configure_logging,
@@ -605,6 +606,7 @@ class Cheema:
         self._swagger_js_url = swagger_js_url
         self._swagger_css_url = swagger_css_url
         self._redoc_js_url = redoc_js_url
+        check_gate(docs_auth, "docs_auth=")
         self._docs_auth = docs_auth
         self._operation_id_strategy = operation_id_strategy
         self._operation_id_generator = operation_id_generator
@@ -736,13 +738,17 @@ class Cheema:
         if self._openapi_url:
             @self.get(self._openapi_url, internal=True, include_in_schema=False)
             async def _openapi(req: Request):
-                await self._authorize_docs(req)
+                refused = await self._authorize_docs(req)
+                if refused is not None:
+                    return refused
                 return self.openapi()
 
         if self._docs_url:
             @self.get(self._docs_url, internal=True, include_in_schema=False)
             async def _docs(req: Request):
-                await self._authorize_docs(req)
+                refused = await self._authorize_docs(req)
+                if refused is not None:
+                    return refused
                 spec_url = json.dumps(self._spec_url(req)).replace("<", "\\u003c")
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{escape(self._title)} - Docs</title>
 <link rel="stylesheet" href="{escape(self._swagger_css_url)}"{_sri_attrs(self._swagger_css_url)}/></head>
@@ -755,7 +761,9 @@ class Cheema:
         if self._redoc_url:
             @self.get(self._redoc_url, internal=True, include_in_schema=False)
             async def _redoc(req: Request):
-                await self._authorize_docs(req)
+                refused = await self._authorize_docs(req)
+                if refused is not None:
+                    return refused
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{escape(self._title)} - ReDoc</title></head>
 <body><redoc spec-url="{escape(self._spec_url(req))}"></redoc><script src="{escape(self._redoc_js_url)}"{_sri_attrs(self._redoc_js_url)}></script></body></html>'''
                 return HTMLResponse(html)
@@ -766,16 +774,17 @@ class Cheema:
         root = str(req.scope.get("root_path") or "").rstrip("/")
         return root + url if url.startswith("/") else url
 
-    async def _authorize_docs(self, req: Request):
+    async def _authorize_docs(self, req: Request) -> Optional[Response]:
+        """``None`` lets the request through; a ``Response`` (from ``docs_auth``) is sent instead."""
         if self._docs_auth is None:
-            return
-        result = self._docs_auth(req)
-        if inspect.isawaitable(result):
-            result = await result
+            return None
+        result = await ask_gate(self._docs_auth, req, on_loop=True)
         if result is False:
             raise HTTPError(401, "Unauthorized docs access")
+        return result if isinstance(result, Response) else None
 
     def set_docs_auth(self, fn: Optional[Callable[..., Any]]):
+        check_gate(fn, "docs_auth=")
         self._docs_auth = fn
         return fn
 
@@ -1322,6 +1331,7 @@ class Cheema:
         """
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
+        check_gate(auth, "mount(auth=)")
         self._subapps.append((prefix.rstrip("/"), app))
         key = ("path", prefix.rstrip("/"))
         self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
@@ -1437,6 +1447,7 @@ class Cheema:
 
         ``auth`` works as it does for ``mount()``.
         """
+        check_gate(auth, "mount_host(auth=)")
         self._host_mounts.append((host_pattern.lower(), app))
         if auth is not None:
             self._mount_auth[("host", host_pattern.lower())] = auth
@@ -1653,13 +1664,15 @@ class Cheema:
         self._state_resources = [r for r in self._state_resources if r.name != name]
 
     def add_status_route(self, path: str = "/admin/status", *, name: str = "status", include_in_schema: bool = False, auth: Optional[Callable[..., Any]] = None, extra: Optional[Callable[[], Any]] = None):
+        check_gate(auth, "add_status_route(auth=)")
+
         async def _status(req: Request):
             if auth is not None:
-                result = auth(req)
-                if inspect.isawaitable(result):
-                    result = await result
+                result = await ask_gate(auth, req, on_loop=True)
                 if result is False:
                     raise HTTPError(401, "Unauthorized status access")
+                if isinstance(result, Response):
+                    return result
             return await self._status_payload(extra)
 
         if auth is not None:
@@ -3158,7 +3171,7 @@ class Cheema:
             return True, None
         req = Request(scope, multipart_limits=self._multipart_limits)
         try:
-            result = await call_callable(gate, req)
+            result = await ask_gate(gate, req)
         except HTTPError as exc:
             result = exc
         if result is not False and not isinstance(result, (HTTPError, Response)):
