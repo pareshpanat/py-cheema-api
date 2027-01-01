@@ -217,10 +217,24 @@ def _bind_validator(fn: Any, model_cls: type[Model]) -> Any:
     if isinstance(fn, staticmethod):
         fn = fn.__func__
     try:
-        signature(fn).bind(model_cls, None)
+        takes = signature(fn)
+        takes.bind(model_cls, None)
     except (TypeError, ValueError):  # it takes the value only, or is a builtin that doesn't say
         return fn
-    return lambda value: fn(model_cls, value)
+    try:
+        takes.bind(None)
+    except TypeError:
+        return lambda value: fn(model_cls, value)
+    if next(iter(takes.parameters)) in ("cls", "self"):
+        return lambda value: fn(model_cls, value)
+
+    def either(value: Any) -> Any:  # such as ``def positive(value, allow_zero=False)``
+        try:
+            return fn(model_cls, value)
+        except TypeError:
+            return fn(value)
+
+    return either
 
 
 def _marked_functions(model_cls: type[Model], mark: str) -> list[tuple[Any, dict[str, Any]]]:

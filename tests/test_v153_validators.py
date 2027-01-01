@@ -207,3 +207,24 @@ def test_a_dataclass_that_sets_or_checks_its_own_fields():
     assert refused.status_code == 422
     assert refused.json()["detail"]["errors"] == [{"loc": ["body"], "msg": "negative", "type": "value_error"}]
     assert client.post("/", json={"qty": 99}).status_code == 500
+
+
+def test_a_validator_with_the_value_first_and_an_option_after_it():
+    def positive(value, allow_zero=False):
+        if value < 0 or (value == 0 and not allow_zero):
+            raise ValueError("must be positive")
+        return value
+
+    class Item(Model):
+        qty: int
+        check = field_validator("qty")(positive)
+
+        @field_validator("qty")
+        def double(cls, value=None):
+            return value * 2
+
+    check = compile_model_validator(Item)
+    assert check({"qty": 2})["qty"] == 4
+    with pytest.raises(HTTPError) as refused:
+        check({"qty": 0})
+    assert refused.value.detail["errors"][0]["msg"] == "must be positive"

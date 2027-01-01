@@ -320,3 +320,13 @@ def test_exclude_none_reaches_objects_at_every_depth():
     assert client(None, lambda: [value], response_model_exclude_none=True).get("/").json() == [
         {"inner": {"id": 1, "password": "p"}, "many": [{"id": 2, "password": "q"}]}
     ]
+
+
+def test_a_csv_keeps_a_column_that_is_empty_in_the_first_row():
+    def handler():
+        yield {"a": 1, "b": None, "secret": 1}
+        yield {"a": 2, "b": "x", "secret": 2}
+
+    app = Cheema()
+    app.get("/", response_class=CSVResponse, response_model_exclude_none=True, response_model_exclude={"secret"})(handler)
+    assert TestClient(app).get("/").text == "a,b\r\n1,\r\n2,x\r\n"

@@ -531,6 +531,10 @@ def _trim_result(returned: Any, reply: Any, trim: _ReplyTrim, response_class: Op
     if response_class is not None and not events and not streams_rows:
         return reply
 
+    if response_class is not None and issubclass(response_class, CSVResponse):
+        # The first row names the columns: one that is empty there would be lost for every row.
+        trim = replace(trim, unset=False, none=False)
+
     def one(row: Any) -> Any:
         if isinstance(row, SSEEvent):  # a dataclass too, so this comes first
             return replace(row, data=one(row.data))
