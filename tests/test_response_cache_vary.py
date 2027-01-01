@@ -1,12 +1,15 @@
 """ResponseCacheMiddleware keeps a reply that varies on a request header apart."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from cheema import (
     Cheema,
     CORSMiddleware,
     JSONResponse,
+    MemoryCache,
     Request,
     ResponseCacheMiddleware,
     TestClient,
@@ -35,6 +38,24 @@ def test_a_reply_that_varies_on_a_header_is_not_given_to_another_value(key_func)
     client, calls = _app([(b"vary", b"X-User")], key_func=key_func)
     assert _ask(client, "ann", "bob", None, "ann", "bob", None) == ["ann", "bob", None, "ann", "bob", None]
     assert len(calls) == 3  # each value still cached
+
+
+@pytest.mark.parametrize("separator", ["|", "\x00"])
+@pytest.mark.parametrize("key_func", [None, lambda scope: dict(scope["headers"]).get(b"accept-encoding", b"").decode()])
+def test_no_request_can_name_another_values_copy(separator, key_func):
+    client, _ = _app([(b"vary", b"X-User")], key_func=key_func)
+    client.get("/me", headers={"x-user": "ann", "accept-encoding": "gzip"})
+    forged = "gzip" + separator + "vary=[('x-user', ['ann'])]"
+    assert client.get("/me", headers={"accept-encoding": forged}).json()["user"] is None
+
+
+def test_invalidating_an_address_drops_every_copy_of_it():
+    cache = MemoryCache()
+    client, calls = _app([(b"vary", b"X-User")], cache=cache)
+    _ask(client, "ann", "bob")
+    asyncio.run(cache.invalidate(prefix="GET:/me"))
+    assert _ask(client, "ann", "bob") == ["ann", "bob"]
+    assert len(calls) == 4
 
 
 def test_vary_given_on_two_lines_is_read_whole():

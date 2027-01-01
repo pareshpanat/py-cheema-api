@@ -604,6 +604,10 @@ class ResponseCacheMiddleware:
         self.cache = cache if cache is not None else MemoryCache(max_entries=max_entries)
 
     def _key(self, scope: dict):
+        # No NUL: it marks the key of a copy kept for a Vary header, which no request may name.
+        return self._request_key(scope).replace("\x00", "%00")
+
+    def _request_key(self, scope: dict):
         if self.key_func is not None:
             try:
                 return str(self.key_func(scope))
@@ -623,7 +627,7 @@ class ResponseCacheMiddleware:
     @staticmethod
     def _variant(key: str, names, headers_map: dict) -> str:
         """The key of the copy for a request with these values of the headers a reply varies on."""
-        return key + "|vary=" + repr([(name, headers_map.get(name)) for name in names])
+        return key + "\x00vary=" + repr([(name, headers_map.get(name)) for name in names])
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
