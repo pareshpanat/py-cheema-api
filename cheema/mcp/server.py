@@ -1068,7 +1068,8 @@ class MCPServer:
         if data is None or data.get("t") != params.get("name") or data.get("a") != _arguments_digest(params) or not hmac.compare_digest(str(data.get("w")), self._caller(req, principal)):
             raise _InvalidParams("requestState is not valid for this call (it may have expired); call the tool again")
         responses = params.get("inputResponses")
-        if isinstance(responses, dict) and responses:
+        # Also without new responses: answers it already carries could run the action again.
+        if data.get("n") or isinstance(responses, dict) and responses:
             self._use_once(str(sealed))
         return CallState(progress_token=token, can_ask=can_ask, answers=data.get("n"), asked=data.get("q"), responses=responses if isinstance(responses, dict) else None)
 
