@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextvars
 from typing import Any, Callable, Iterable, Optional
 
-from .deps import Depends
+from .deps import Depends, _CheckedByCaller
 from .errors import HTTPError
 from .logs import log_event
 from .request import Request
@@ -98,14 +98,23 @@ def _make_check(
         raise ValueError(f"require_{kind}() needs at least one name")
     wanted = tuple(str(n) for n in names)
 
-    def check(req: Request, principal: Any) -> Any:
-        if principal is None:
-            raise HTTPError(401, "Not authenticated", headers={"www-authenticate": "Bearer"})
-        have = roles_of(principal, claim)
+    def held_and_missing(principal: Any) -> tuple[bool, list[str]]:
+        # Called by hand, nothing looked the user up: ``principal`` is still ``Depends(user)``.
+        try:
+            have = set() if isinstance(principal, Depends) else roles_of(principal, claim)
+        except Exception:
+            if kind != "scopes":
+                raise
+            have = set()  # a scope that can't be read is not there
         if hierarchy is not None:
             have = hierarchy.expand(have)
         missing = [n for n in wanted if n not in have]
-        ok = len(missing) < len(wanted) if any_of else not missing
+        return (len(missing) < len(wanted) if any_of else not missing), missing
+
+    def check(req: Request, principal: Any) -> Any:
+        if principal is None:
+            raise HTTPError(401, "Not authenticated", headers={"www-authenticate": "Bearer"})
+        ok, missing = held_and_missing(principal)
         if not ok:
             route = req.scope.get("route")
             log_event(
@@ -136,7 +145,8 @@ def _make_check(
         async def dep(req: Request):
             return check(req, _principal_from_state(req))
     else:
-        marker = Depends(user, scopes=list(wanted)) if kind == "scopes" else Depends(user)
+        # The scopes are named on the marker for OpenAPI; ``check`` is what enforces them.
+        marker = _CheckedByCaller(user, scopes=list(wanted)) if kind == "scopes" else Depends(user)
 
         async def dep(req: Request, principal: Any = marker):  # type: ignore[misc]
             return check(req, principal)

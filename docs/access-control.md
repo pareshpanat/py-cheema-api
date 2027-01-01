@@ -55,6 +55,9 @@ async def reports(me=Depends(require_roles("viewer", user=auth, hierarchy=roles)
     ...  # admins and staff get in too
 ```
 
+A check with `user=` also works as a gate: pass it as the `auth=` of `mount`, `add_mcp`,
+`add_actuator` or `add_status_route`, or as `docs_auth=`, and the user is looked up first.
+
 ## Scopes in the OpenAPI document
 
 With an `oauth2_bearer(...)` user, `require_scopes` adds the scopes to the route's `security`

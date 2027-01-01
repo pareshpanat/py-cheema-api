@@ -680,6 +680,7 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
         fn = dep.call
         fn = overrides.get(fn, fn)
         if dep.cache and fn in dep_cache:
+            _enforce_scopes(dep, dep_cache[fn])
             return dep_cache[fn]
         val = await resolve_callable(fn, req=req, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path=path, receive=receive, path_param_names=path_param_names, dep_cache=dep_cache, cleanups=cleanups, dependency_overrides=overrides)
         _enforce_scopes(dep, val)
@@ -750,6 +751,7 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             default = spec.dep
             dep_fn = overrides.get(default.call, default.call)
             if default.cache and dep_fn in dep_cache:
+                _enforce_scopes(default, dep_cache[dep_fn])
                 kwargs[name] = dep_cache[dep_fn]
                 continue
             dep_val = await resolve_callable(dep_fn, req=req, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path=path, receive=receive, path_param_names=path_param_names, dep_cache=dep_cache, cleanups=cleanups, dependency_overrides=overrides)
@@ -824,7 +826,15 @@ def _extract_scopes_from_claims(value: Any):
         return {str(s) for s in raw2}
     return set()
 
+class _CheckedByCaller(Depends):
+    """The user of ``require_scopes``, which checks the scopes itself, with its claim and ``any_of``."""
+
+    __slots__ = ()
+
+
 def _enforce_scopes(dep: Depends, value: Any):
+    if isinstance(dep, _CheckedByCaller):
+        return
     wanted = set(dep.scopes or [])
     if not wanted:
         return
