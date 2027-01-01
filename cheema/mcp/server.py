@@ -904,7 +904,8 @@ class MCPServer:
             if schema is not None and not unchecked and _resolve_ref(schema, components).get("type") == "object":
                 output_schema = _allow_null_properties(_json_schema(schema, components))
                 if route.reply_trim is not None:
-                    _drop_trimmed(output_schema, *route.reply_trim)
+                    trim = route.reply_trim
+                    _drop_trimmed(output_schema, trim.include, trim.exclude, trim.unset, trim.none)
         route_scopes: list[str] = []
         for requirement in operation.get("security", []) or []:
             if isinstance(requirement, dict):
@@ -1796,10 +1797,10 @@ def _encodes(text: str) -> bool:
 
 def _reply(body: dict[str, Any], status: int = 200) -> Response:
     """A JSON-RPC message as the reply, with ``?`` for text that UTF-8 can't hold."""
-    try:
-        return JSONResponse(body, status=status)
-    except UnicodeEncodeError:
+    reply = JSONResponse(body, status=status)
+    if b"\\ud" in reply.body:  # an escaped half (some clients refuse it), or just a backslash in a text
         return JSONResponse(_clean(body), status=status)
+    return reply
 
 
 def _clean(message: Any) -> Any:
