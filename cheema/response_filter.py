@@ -447,7 +447,7 @@ class _Shape:
         def one(value: Any) -> Any:
             if isinstance(value, SSEEvent):  # a dataclass too, so this comes first
                 return replace(value, data=one(value.data))
-            if isinstance(value, Mapping) or is_pydantic_model_instance(value) or (is_dataclass(value) and not isinstance(value, type)):
+            if isinstance(value, (Mapping, list, tuple, deque)) or is_pydantic_model_instance(value) or (is_dataclass(value) and not isinstance(value, type)):
                 return item(value)
             return value  # text and the like carry no fields
 

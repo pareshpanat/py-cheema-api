@@ -330,3 +330,14 @@ def test_a_csv_keeps_a_column_that_is_empty_in_the_first_row():
     app = Cheema()
     app.get("/", response_class=CSVResponse, response_model_exclude_none=True, response_model_exclude={"secret"})(handler)
     assert TestClient(app).get("/").text == "a,b\r\n1,\r\n2,x\r\n"
+
+
+@pytest.mark.parametrize("model", [list[list[User]], Iterator[list[User]], Iterator[tuple[User, ...]]], ids=str)
+def test_an_event_that_holds_several_objects_is_filtered(model):
+    def handler():
+        yield [ROW]
+        yield "text"
+
+    app = Cheema()
+    app.get("/", response_model=model, response_class=EventSourceResponse)(handler)
+    assert TestClient(app).get("/").text == 'data: [{"id":1}]\n\ndata: text\n\n'
