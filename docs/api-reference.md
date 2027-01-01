@@ -503,12 +503,17 @@ Property:
 - `NegotiatedResponse(accept_header, variants, status=200, headers=None, default_media_type=None, background=None)`
 
 A streaming reply (`StreamingResponse`, `EventSourceResponse`, the row responses below and a handler
-that uses `yield`) runs to its end even after its client has left. An endless one then runs for good
-and holds one of the `max_concurrency` slots. `Cheema(stop_streams_on_disconnect=True)` stops it: the
+that uses `yield`) runs on after its client has left. An endless one then runs for good and holds one
+of the `max_concurrency` slots. An event stream with pings (`ping_interval`) is the exception: once
+its client has gone and no event has come for that long, it is stopped. For a request whose body
+nothing has read, where the client can't be watched, it ends after that quiet time in any case.
+
+`Cheema(stop_streams_on_disconnect=True)` stops any streaming reply as soon as its client leaves: the
 generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the last chunk
 doesn't run for a stopped stream; background tasks and dependency cleanup do. Set
-`response.stop_on_disconnect` to `True` or `False` to choose for one reply. A request body that
-nothing has read is left for the generator, and such a stream isn't stopped.
+`response.stop_on_disconnect` to `True` or `False` to choose for one reply; `False` also keeps a
+quiet event stream running. A request body that nothing has read is left for the generator, and such
+a stream isn't stopped this way.
 
 ### Rows and tables
 

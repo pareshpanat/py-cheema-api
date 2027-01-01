@@ -268,6 +268,77 @@ def test_a_quiet_event_stream_outlives_its_pings(stops):
     assert text.index("data: first") < text.index("event: ping") < text.index("data: second")
 
 
+def _quiet_app(closed, **kwargs):
+    app = Cheema(**kwargs)
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            try:
+                yield "first"
+                await asyncio.sleep(3600)
+            finally:
+                closed.append(True)
+
+        return EventSourceResponse(gen(), ping_interval=0.05)
+
+    return app
+
+
+def test_a_quiet_event_stream_ends_once_its_client_has_left():
+    # Without the setting: nothing else would ever free the request slot.
+    closed: list = []
+    app = _quiet_app(closed, max_concurrency=2)
+
+    async def main():
+        for _ in range(5):
+            await _call(app, "/s", leave_after=0.01)
+
+    asyncio.run(main())
+    assert closed == [True] * 5
+
+
+def test_a_quiet_event_stream_stays_while_its_client_does():
+    closed: list = []
+    app = _quiet_app(closed)
+
+    async def main():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_call(app, "/s"), 0.4)
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_quiet_event_stream_nobody_can_watch_ends_whole(stops):
+    # The body was never read, so reading on for the disconnect would take it from the content.
+    closed: list = []
+    app = _quiet_app(closed, stop_streams_on_disconnect=stops)
+    headers = [(b"content-length", b"1")]
+    body = asyncio.run(_call(app, "/s", headers=headers, body=b"x"))
+    assert b"data: first" in body and closed == [True]
+
+
+def test_one_reply_can_keep_a_quiet_stream_after_the_client_left():
+    app = Cheema()
+    done: list = []
+
+    @app.get("/s")
+    async def stream():
+        async def gen():
+            yield "first"
+            await asyncio.sleep(0.2)
+            done.append(True)
+            yield "second"
+
+        reply = EventSourceResponse(gen(), ping_interval=0.05)
+        reply.stop_on_disconnect = False
+        return reply
+
+    assert b"second" in asyncio.run(_call(app, "/s", leave_after=0.01))
+    assert done == [True]
+
+
 def test_a_timeout_raised_by_the_content_is_not_taken_for_a_ping():
     async def gen():
         yield "first"

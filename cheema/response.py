@@ -405,14 +405,27 @@ async def _client_left(receive: Callable[[], Any]) -> None:
     while (await receive()).get("type") != "http.disconnect":
         await asyncio.sleep(0.1)  # a server only has the disconnect left to report; don't spin if not
 
-async def stream_until_disconnect(response: StreamingResponse, send, receive) -> None:
+async def stream_until_disconnect(response: StreamingResponse, send, receive, *, quiet: float = 0.0) -> None:
     """Send ``response``, and stop its content if the client leaves first. The background task
-    runs either way. Only for a request whose body has been read: this takes what is left."""
+    runs either way. Only for a request whose body has been read: this takes what is left.
+
+    With ``quiet``, for an event stream, the content is stopped only once the client has left *and*
+    no event has come for that many seconds. ``receive=None`` is a client that can't be watched,
+    because the body was never read: a quiet stream is then ended, whole, as before 1.5.0."""
+    clock = asyncio.get_running_loop().time
+    if quiet:
+        response._last_event = clock()
     streaming = asyncio.ensure_future(response._stream(send))
-    watching = asyncio.ensure_future(_client_left(receive))
+    watching = asyncio.ensure_future(_client_left(receive) if receive is not None else asyncio.sleep(0))
     try:
         await asyncio.wait((streaming, watching), return_when=asyncio.FIRST_COMPLETED)
         left = watching.done() and watching.exception() is None and not streaming.done()
+        while left and quiet:
+            idle = clock() - response._last_event
+            if idle >= quiet:
+                break
+            await asyncio.wait((streaming,), timeout=quiet - idle)
+            left = not streaming.done()
         if not left:
             await streaming
     finally:
@@ -428,6 +441,8 @@ async def stream_until_disconnect(response: StreamingResponse, send, receive) ->
             await content.aclose()
         elif inspect.isgenerator(content):
             content.close()
+        if receive is None:  # the client may well still be there
+            await send({"type":"http.response.body","body":b"","more_body":False})
     await response._run_background()
 
 @dataclass(slots=True)
@@ -487,6 +502,8 @@ def encode_sse_event(event: Any) -> bytes:
     return ("\n".join(lines) + "\n\n").encode("utf-8")
 
 class EventSourceResponse(StreamingResponse):
+    _last_event: float = 0.0  # when the content last gave an event, on the loop's clock
+
     def __init__(self, events, *, status: int = 200, headers: Optional[Headers] = None, ping_interval: Optional[float] = 15.0, ping_message: str = "ping", background: Optional[Background] = None):
         hdrs = list(headers or [])
         hdrs.append((b"cache-control", b"no-cache"))
@@ -538,6 +555,7 @@ class EventSourceResponse(StreamingResponse):
         try:
             async for item in content:
                 await put(encode_sse_event(item))
+                self._last_event = clock()
                 await asyncio.sleep(0)
         finally:
             pinging.cancel()

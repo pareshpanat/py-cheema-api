@@ -3048,10 +3048,12 @@ class Cheema:
             try:
                 if req.scope.get("cheema.head_only"):
                     resp = _head_only(resp)
-                if isinstance(resp, StreamingResponse) and await self._stops_with_client(resp, req, receive):
-                    await stream_until_disconnect(resp, send, receive)
-                else:
+                stop = await self._stops_with_client(resp, req, receive) if isinstance(resp, StreamingResponse) else None
+                if stop is None:
                     await resp.send(send)
+                else:
+                    watch, quiet = stop
+                    await stream_until_disconnect(resp, send, watch, quiet=quiet)
             except BaseException as exc:
                 failed = exc
                 raise
@@ -3063,25 +3065,34 @@ class Cheema:
                 if self._inflight_http <= 0:
                     self._drain_event.set()
 
-    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> bool:
-        """Whether to watch for the client leaving while ``resp`` streams."""
+    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> Optional[tuple[Any, float]]:
+        """Whether to stop ``resp`` when its client leaves. ``None`` is no. Else what to watch the
+        client with (``None`` if it can't be) and how long the content must also have been quiet."""
         if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
-            return False
+            return None
         wanted = resp.stop_on_disconnect
+        # A quiet event stream sends only pings, so nothing else would ever end it once its client
+        # has gone, and it would hold its request slot for good.
+        pings = 0.0
+        if wanted is not False and isinstance(resp, EventSourceResponse) and hasattr(resp.content, "__aiter__"):
+            pings = max(float(resp.ping_interval or 0), 0.0)
+        quiet = 0.0
         if not (self.stop_streams_on_disconnect if wanted is None else wanted):
-            return False
+            if not pings:
+                return None
+            quiet = pings
         # Watching reads from the client, so the body has to be read first. One that the handler
         # left unread may still be wanted by the content, and then the stream is left alone.
         if req._body is None and req._form_multi is None:
             length = self._request_header(req, b"content-length")
             if self._request_header(req, b"transfer-encoding") or (length or "0") != "0":
-                return False
+                return (None, pings) if pings else None
             # HTTP/2 and later can send a body without saying how long it is.
             if length is None and not str(req.scope.get("http_version", "1.1")).startswith("1") and req.method not in ("GET", "HEAD"):
-                return False
+                return (None, pings) if pings else None
             await req.body(receive)  # nothing to read: keeps a later read from waiting on us
         req.scope["cheema.wait_for_disconnect"] = True  # for the test client, as a server behaves
-        return True
+        return receive, quiet
 
     async def _final_handler(self, req:Request, receive, send)->Response:
         return await self._handle(req, receive, send)

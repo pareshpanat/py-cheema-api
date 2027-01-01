@@ -170,8 +170,8 @@ and security fixes. Some behaviour changes, so read "Breaking changes" below bef
 **Fixed**
 
 - A server-sent event stream that stayed quiet for longer than `ping_interval` (15 seconds by
-  default) ended after the ping. It now stays open. A `TimeoutError` raised by the generator is
-  now an error, not a ping.
+  default) ended after the ping. It now stays open while its client does, and ends once the client
+  has left. A `TimeoutError` raised by the generator is now an error, not a ping.
 - A stream whose content never waits no longer holds up other requests once its client has left.
 - A client that left while sending its body froze the whole server, and a cut-off upload reached the
   handler as a shorter file. Both are now a `400`.
@@ -233,8 +233,8 @@ Check these before you upgrade. Where there is a way back to the 1.4.0 behaviour
   `request.stream()`, which used to hang or end early. No switch.
 - **OpenAPI and MCP names.** Classes that share a name get separate schemas, all but one with the
   module added. Regenerate clients built from them. No switch.
-- **Event streams** that stay quiet past `ping_interval` stay open, and a `TimeoutError` raised by
-  the generator is an error, not a ping. No switch.
+- **Event streams** that stay quiet past `ping_interval` stay open while the client is there, and a
+  `TimeoutError` raised by the generator is an error, not a ping. No switch.
 - **Streams behind compression or response cache middleware** are sent as they are made. One that
   fails part way reaches the client as a cut-off `200`, not a `500`. No switch.
 - **Smaller ones:** `206` range replies are not compressed, and the "cannot resolve" warning comes
