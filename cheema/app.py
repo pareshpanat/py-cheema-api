@@ -367,8 +367,9 @@ def _body_validator(ann: Any) -> Callable[..., Any]:
 
 def _default_value(candidate: ParamSpec) -> Any:
     """What a body parameter that wasn't sent gets: its default, and a copy of a list or dict."""
-    default = candidate.param.default if candidate.param is not None else candidate.default
-    return copy.deepcopy(default) if isinstance(default, (list, dict, set)) else default
+    if candidate.copy_default is not None:
+        return candidate.copy_default()
+    return candidate.param.default if candidate.param is not None else candidate.default
 
 
 def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:

@@ -172,7 +172,8 @@ class ParamSpec:
     def __post_init__(self):
         self.text_type = _without_annotated(self.annotation)
         default = self.param.default if self.param is not None else self.default
-        if default is not inspect._empty and self.kind in ("param", "auto"):
+        # ``_clients={}`` is how a function keeps something between calls: that one has to stay.
+        if default is not inspect._empty and self.kind in ("param", "auto") and not self.name.startswith("_"):
             self.copy_default = default_copier(default)
 
 def unwrap_optional(tp):
@@ -325,7 +326,7 @@ def compile_constraints(param: Param, name: str, annotation: Any = inspect._empt
         elif isinstance(value, str):
             if regex is not None and regex.search(value) is None:
                 _param_error(source, alias, "String does not match pattern", "value_error.string.pattern", {"pattern": regex.pattern}, input_value=value)
-            if number_as_text:
+            if number_as_text and (value or param.required):  # an HTML form sends ``?max=`` for a field left empty
                 try:
                     number = Decimal(value)
                 except InvalidOperation:

@@ -256,6 +256,8 @@ def _collect_model_validators(model_cls: type[Model]):
     return out
 
 
+# A default that holds more than this is a lookup table: copying it would slow every request down.
+_LARGE_DEFAULT = 1000
 # Values that are safe to hand to every request.
 _PLAIN = frozenset({type(None), str, int, float, bool, bytes, complex, Decimal, datetime, date, time, UUID})
 
@@ -274,7 +276,10 @@ def _copied(value: Any) -> Any:
     if cls is tuple:
         items = [_copied(v) for v in value]
         return value if all(a is b for a, b in zip(items, value)) else tuple(items)
-    if isinstance(value, (list, dict, set, deque, bytearray)) or is_pydantic_model_instance(value):
+    if isinstance(value, (list, dict, set, deque, bytearray)):
+        # A class of the app's own, such as ``class Store(dict)``, is an object it means to share.
+        return copy.deepcopy(value) if cls.__module__ in ("builtins", "collections") else value
+    if is_pydantic_model_instance(value):
         return copy.deepcopy(value)
     if is_dataclass(value) and not isinstance(value, type):
         new = None
@@ -288,6 +293,21 @@ def _copied(value: Any) -> Any:
     return value
 
 
+def _is_large(value: Any) -> bool:
+    waiting, found = [value], 0
+    while waiting and found <= _LARGE_DEFAULT:
+        value = waiting.pop()
+        if isinstance(value, dict):
+            inner = value.values()
+        elif is_dataclass(value) and not isinstance(value, type):
+            inner = [getattr(value, f.name, None) for f in dataclass_fields(value)]
+        else:
+            inner = value if isinstance(value, (list, tuple, set, deque)) else ()
+        found += len(inner)
+        waiting += inner
+    return found > _LARGE_DEFAULT
+
+
 def default_copier(default: Any) -> Any:
     """What makes a request's own copy of a default, or ``None`` when one object can serve them all.
 
@@ -296,7 +316,7 @@ def default_copier(default: Any) -> Any:
     if default.__class__ in _PLAIN:
         return None
     try:
-        if _copied(default) is default:
+        if _is_large(default) or _copied(default) is default:
             return None
     except Exception:  # something in it can't be copied
         return None
@@ -862,7 +882,7 @@ def _add_reply_only_fields(model_cls: type[Model], fields: dict[str, Any], filte
         elif name in raw:
             value = raw[name]
         elif default is not _MISSING and not isinstance(default, FieldInfo):
-            out[name] = _copied(default)
+            out[name] = _own_default(default)
             continue
         else:
             continue
