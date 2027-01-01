@@ -512,6 +512,7 @@ A server waits for open requests before it stops. On SIGINT or SIGTERM, an event
 that has been quiet for `ping_interval` is ended, client or not, unless the reply sets
 `stop_on_disconnect` to `False`. A stream that keeps sending events is left alone, as is any other
 streaming reply: give the server its own limit, such as `uvicorn --timeout-graceful-shutdown`.
+hypercorn's workers aren't sent the signal, so there its own graceful timeout applies.
 
 `Cheema(stop_streams_on_disconnect=True)` stops any streaming reply as soon as its client leaves: the
 generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the last chunk

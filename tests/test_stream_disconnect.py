@@ -390,6 +390,24 @@ def test_content_that_watches_for_the_disconnect_still_hears_of_it():
     assert heard == ["http.disconnect"]
 
 
+def test_reading_for_the_disconnect_after_a_stream_does_not_wait_for_ever():
+    app = Cheema()
+    heard: list = []
+
+    @app.get("/s")
+    async def stream(request: Request):
+        async def later():
+            heard.append((await request.scope["cheema.receive"]())["type"])
+
+        async def gen():
+            yield "x"
+
+        return EventSourceResponse(gen(), ping_interval=0.5, background=BackgroundTask(later))
+
+    assert "data: x" in TestClient(app).get("/s").text
+    assert heard == ["http.disconnect"]
+
+
 @pytest.fixture
 def server_handler():
     """A SIGTERM handler such as a server installs, put back afterwards."""

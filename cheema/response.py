@@ -487,6 +487,8 @@ async def stream_until_disconnect(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if gone is not None:  # the watcher has stopped: a later reader must not wait on it
+            gone.set()
     if not streaming.cancelled():
         streaming.result()  # raises what the content raised
     else:
