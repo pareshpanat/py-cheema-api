@@ -122,6 +122,7 @@ from .response import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
     SSEEvent,
     StreamingResponse,
@@ -242,6 +243,7 @@ class Route:
     subprotocols: list[str] | None = None
     dependencies: list[Depends] | None = None
     response_class: Optional[type] = None
+    app_response_class: bool = False  # ``response_class`` is the app's default, not the route's own
     response_headers: list[tuple[bytes, bytes]] | None = None
     cache: Optional[RouteCache] = None
     max_body_bytes: Optional[int] = None
@@ -531,6 +533,34 @@ def _trim_result(returned: Any, reply: Any, trim: _ReplyTrim, response_class: Op
             yield one(row)
 
     return rows()
+
+
+def _default_class_for(response_class: Any, result: Any) -> Optional[type]:
+    """``default_response_class``, or ``None`` for a result it can't send and the app can without it."""
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
+        return None if getattr(response_class, "send", None) is Response.send else response_class
+    if response_class.__init__ in _ONE_VALUE_INITS and (isinstance(result, (bytes, bytearray, memoryview)) or is_table(result)):
+        return None
+    return response_class
+
+
+# A class with a constructor of its own may know what to do with bytes or a table.
+_ONE_VALUE_INITS = (JSONResponse.__init__, TextResponse.__init__, HTMLResponse.__init__)
+
+
+@functools.lru_cache(maxsize=256)
+def _response_class_options(response_class: type) -> tuple[bool, int]:
+    """Whether a class takes the app's ``encoders``, and the status it has when the route sets none."""
+    try:
+        params = signature(response_class).parameters
+    except (TypeError, ValueError):
+        params = {}
+    encoders, status = params.get("encoders"), params.get("status")
+    own_status = 200
+    if issubclass(response_class, RedirectResponse):
+        own_status = status.default if status is not None and isinstance(status.default, int) else 307
+    # An ``encoders`` with a default of its own is the class's choice.
+    return encoders is not None and encoders.default is None, own_status
 
 
 def _head_only(response: Response) -> Response:
@@ -1308,6 +1338,7 @@ class Cheema:
                 subprotocols=None,
                 dependencies=explicit_dependencies or None,
                 response_class=response_class if internal or response_class is not None else self.default_response_class,
+                app_response_class=not internal and response_class is None and self.default_response_class is not None,
                 cache=route_cache,
                 max_body_bytes=max_body_bytes,
                 max_file_size=max_file_size,
@@ -1824,7 +1855,7 @@ class Cheema:
 
         if auth is not None:
             _mark_gate(_status, "status")
-        self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_status)
+        self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"], response_class=JSONResponse)(_status)
 
     async def _status_payload(self, extra: Optional[Callable[[], Any]] = None) -> dict[str, Any]:
         """What the status route (and the actuator's ``status`` endpoint) report."""
@@ -2740,6 +2771,7 @@ class Cheema:
             return self._error_response(404, "Not Found", req.path)
         req.scope["cheema.route"] = route.path if route is not None else req.path
         cache_state = None
+        response_class: Optional[type] = None
         total = 0
         if method != req.method:
             req.scope["cheema.head_only"] = True
@@ -2813,6 +2845,9 @@ class Cheema:
                         # Its session cookie or background tasks belong to this one request.
                         cache_state = None
                 returned = res
+                response_class = route.response_class
+                if route.app_response_class:
+                    response_class = _default_class_for(response_class, res)
                 # A dependency that is finishing can see what is sent, such as a stream still to be read.
                 req.scope["cheema.handler_result"] = res
                 if route.validate_response_fn is not None:
@@ -2821,11 +2856,11 @@ class Cheema:
                     elif not route.response_model_derived:
                         raise HTTPError(500,"response_model cannot be used with raw Response objects")
                 elif route.response_filter_fn is not None:
-                    res = _filter_response(route.response_filter_fn, res, route.response_class)
+                    res = _filter_response(route.response_filter_fn, res, response_class)
                 if route.reply_trim is not None and not isinstance(res, Response):
-                    res = _trim_result(returned, res, route.reply_trim, route.response_class)
+                    res = _trim_result(returned, res, route.reply_trim, response_class)
                 if res is not returned and route.validate_response_fn is None:
-                    res = _same_envelope(returned, res, route.response_class)
+                    res = _same_envelope(returned, res, response_class)
             except BaseException as exc:
                 # Without dependency_cleanup, generator dependencies are closed, not thrown into;
                 # this lets them see the error.
@@ -2842,7 +2877,7 @@ class Cheema:
                 elif cache_hit is not None:
                     await run_cleanups(cleanups)
         try:
-            resp = self._finish_response(req, route, res)
+            resp = self._finish_response(req, route, res, response_class)
             if cache_state is not None:
                 resp = await self._route_cache_store(route.cache, req, resp, cache_state)
         except BaseException as exc:
@@ -2858,8 +2893,8 @@ class Cheema:
                 req.scope["cheema.deferred_cleanups"] = cleanups
         return resp
 
-    def _finish_response(self, req: Request, route: Optional[Route], res: Any) -> Response:
-        resp = self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=route.response_class if route is not None else None)
+    def _finish_response(self, req: Request, route: Optional[Route], res: Any, response_class: Optional[type] = None) -> Response:
+        resp = self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=response_class)
         if route is not None and route.response_headers:
             resp.headers = [*list(resp.headers or []), *route.response_headers]
         sub = req.scope.get("cheema.response")
@@ -3077,7 +3112,18 @@ class Cheema:
         if response_class_override is not None:
             if response_class_override is JSONResponse:
                 return JSONResponse(result, status=status, encoders=self._json_encoders)
-            return response_class_override(result, status=status)
+            takes_encoders, own_status = _response_class_options(response_class_override)
+            if status_code_override is None:
+                status = own_status
+            if takes_encoders and self._json_encoders:
+                resp = response_class_override(result, status=status, encoders=self._json_encoders)
+            else:
+                resp = response_class_override(result, status=status)
+            if isinstance(resp, CSVResponse):
+                resp._own_encoders = None  # the app's, which CSV dates and numbers don't follow
+            if isinstance(resp, FileResponse) and req is not None:
+                resp.prepare_for_request(req.headers, method=req.method)
+            return resp
         if isinstance(result, (dict,list,int,float,bool)) or result is None:
             return JSONResponse(result, status=status, encoders=self._json_encoders)
         if isinstance(result, str):
@@ -3090,7 +3136,10 @@ class Cheema:
         """Stream a DataFrame, Arrow table, DuckDB relation or cursor in the format the
         ``Accept`` header asks for (JSON, CSV or NDJSON), JSON when it names none of them."""
         fmt = pick_format(req, query_param=None) or "json"
-        return table_response(req, table, format=fmt, status=status, encoders=self._json_encoders)
+        resp = table_response(req, table, format=fmt, status=status, encoders=self._json_encoders)
+        if isinstance(resp, CSVResponse):
+            resp._own_encoders = None  # the app's, which CSV dates and numbers don't follow
+        return resp
 
     async def __call__(self, scope, receive, send):
         if self._unsettled:
