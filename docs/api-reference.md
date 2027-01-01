@@ -722,7 +722,7 @@ def me():
 
 Request bodies and the OpenAPI schema use only the model's own fields unless you set `model_config = {"inherit_fields": True}` on the model or a parent. Parent fields are then validated, required when they have no default, and listed in the schema. With `False`, parent fields are ignored in replies too.
 
-A `ClassVar` on a `Model` belongs to the class: a request can't set it, and one with no value isn't a field. `model_config = {"class_var_fields": True}` makes it an ordinary field, as before 1.4.1.
+A `ClassVar` on a `Model` belongs to the class: a request can't set it, and one with no value isn't a field. `model_config = {"class_var_fields": True}` makes it an ordinary field, as before 1.5.0.
 
 Without `True`, parent fields are copied into a `response_model=User` reply as returned: they are not validated, and field validators don't run on them.
 
@@ -734,7 +734,7 @@ comes later in the module. The route is finished when the app is first used (sta
 `response_model="User"` and `list["User"]`. The class has to be defined at module level: one that
 appears only later inside a function, or only under `TYPE_CHECKING`, can't be looked up, and the app
 warns that it isn't validated or filtered. `Cheema(resolve_later_response_models=False)` leaves
-replies for such routes as they were before 1.4.1.
+replies for such routes as they were before 1.5.0.
 
 ### What `response_model` sends
 

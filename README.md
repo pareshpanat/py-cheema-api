@@ -150,7 +150,10 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
-### v1.4.1
+### v1.5.0
+
+Faster requests, classes that can be named before they are defined, an option to stop streams, and bug
+and security fixes. Some behaviour changes, so read "Breaking changes" below before you upgrade.
 
 **Faster**
 
@@ -576,7 +579,7 @@ Initial stable release under the `py-cheema-api` name (renamed from TurboAPI/`py
 
 ## Stability
 - Compatibility policy: `API_COMPATIBILITY.md`
-- Current status: v1.4.1
+- Current status: v1.5.0
 
 ## Install
 
