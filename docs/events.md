@@ -68,9 +68,9 @@ async def chat_stream():
 |---|---|---|
 | `MemoryBroadcast` | `Broadcast()` or `"memory://"` | nothing; one process only |
 | `RedisBroadcast` | `"redis://..."`, `"rediss://..."`, `"unix://..."` | `[redis]` |
-| `PostgresBroadcast` | `"postgresql://..."` | `[postgres]`; messages up to 8,000 bytes |
+| `PostgresBroadcast` | `"postgresql://..."` | `[postgres]`; messages under 8,000 bytes; channel names over 63 bytes are sent as a hash |
 
-`RedisBroadcast(database=redis_db)` reuses a `RedisDatabase` you added with `app.add_database()` (add the database first). `PostgresBroadcast` opens one dedicated connection for LISTEN.
+`RedisBroadcast(database=redis_db)` reuses a `RedisDatabase` you added with `app.add_database()` (add the database first). `PostgresBroadcast` opens one dedicated connection for LISTEN. If that connection is lost it connects again by itself and listens to the same channels. Messages published in the meantime don't arrive, and `publish()` raises `ConnectionError` if the connection isn't back within 2 seconds.
 
 Reading a channel:
 
@@ -114,14 +114,15 @@ async def signup(email: str):
 
 How it behaves:
 
-- **Leases.** A worker claims a job for `lease_seconds` (default 60) and extends the lease while the job runs. If the worker dies, another worker claims the job once the lease runs out.
+- **Leases.** A worker claims a job for `lease_seconds` (default 60) and extends the lease while the job runs. If the worker dies, another worker claims the job once the lease runs out. That counts as an attempt, so give such jobs `max_retries` of at least 1. With the default `RetryPolicy` the job goes to the failed list instead, where you can replay it. The same holds for a job that `stop_timeout` cuts off at a deploy.
+- **Shared stores.** Workers only take jobs they have a handler for, so several queues can share a store. A job whose name no worker knows waits, with a `job.no_handler` warning in the log, and goes to the failed list after 7 days.
 - **Retries.** A job that raises runs again after `RetryPolicy`'s delay, up to `max_retries` more times.
 - **Dead letters.** A job that still fails is marked `failed` and logged as `job.failed` with `dead_letter=True`. `await jobs.failed_jobs()` lists them and `await jobs.replay(job_id)` queues one again.
 - **Idempotency.** A second `enqueue` with the same `idempotency_key` returns the first job's ID.
-- **Cleanup.** Succeeded jobs are removed after `keep_succeeded` seconds (default one day).
+- **Cleanup.** Succeeded jobs are removed after `keep_succeeded` seconds (default one day). `cheema worker --burst` removes them at its end.
 - `await jobs.get_job(id)`, `await jobs.jobs("queued")`, `await jobs.counts()` and `await jobs.stats()` show what's there; `app.add_status_route()` includes the stats.
 
-`RedisJobStore` also picks up jobs that `RedisQueueAdapter` pushed to its list, so code that already enqueues through the adapter keeps working.
+`RedisJobStore` also picks up jobs that `RedisQueueAdapter` pushed to its list, so code that already enqueues through the adapter keeps working. On Redis Cluster put the prefix in braces, `RedisJobStore(client=cluster, prefix="{jobs}")`, so that each change of a job is one step.
 
 ### Run workers in their own process
 
@@ -165,7 +166,7 @@ async def create_order():
 | Broker | Install | Targets and sources |
 |---|---|---|
 | `RabbitMQBroker(url)` | `[rabbitmq]` (aio-pika) | queues; `exchange=` and `routing_key=` for exchanges |
-| `SQSBroker(region_name=...)` | `[sqs]` (aioboto3) | queue names or URLs; FIFO needs `message_group_id` |
+| `SQSBroker(region_name=...)` | `[sqs]` (aioboto3) | queue names or URLs; FIFO needs `message_group_id`; consumers need the `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes` and `sqs:ChangeMessageVisibility` permissions |
 | `SNSBroker(topic_arn_prefix=...)` | `[sns]` (aioboto3) | topic ARNs or names; publish only |
 | `AzureServiceBusBroker(connection_string)` | `[servicebus]` (azure-servicebus) | queues; `topic=True` and `subscription=` for topics |
 
@@ -176,6 +177,8 @@ What happens to a message:
 - Dicts and lists are sent as JSON, text as `text/plain`, bytes as they are, and a `CloudEvent` as `application/cloudevents+json`.
 - SNS can't be read from directly: subscribe an SQS queue to the topic and read it with `SQSBroker`, which unwraps the SNS envelope.
 - `app.add_broker(broker, consume=False)` only publishes from this process; `cheema worker` runs the subscribers (`--broker NAME` picks some).
+- On stop, running handlers get `stop_timeout` seconds (30 by default) to finish and acknowledge.
+- RabbitMQ queues are declared when the broker connects, for the subscribers registered by then. A message to a queue that doesn't exist is dropped by RabbitMQ and logged as `broker.unroutable`.
 - `broker.info()` (and the status route) shows the published, received, handled and failed counts.
 
 SQS and SNS take the usual AWS credentials and region from the environment, or `session_kwargs=` and `endpoint_url=` (LocalStack, for example). Service Bus also takes `namespace=` with an azure-identity `credential=`.
@@ -231,7 +234,7 @@ app = Cheema()
 
 
 @app.post("/events")
-async def receive(event: CloudEvent = Depends(read_cloud_event)):    # structured or binary; 400 if invalid
+async def receive(event: CloudEvent = Depends(read_cloud_event)):    # structured or binary; 400 if it isn't a CloudEvent
     reply = CloudEvent(type="com.example.order.accepted", source="/orders", data={"id": event.data["id"]})
     return CloudEventResponse(reply, mode="binary", status=202)
 ```
