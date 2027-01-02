@@ -421,7 +421,7 @@ Key properties:
 - `cookies`
 - `request_id`
 - `csrf_token`
-- `session`: the visitor's session, a dict to read. A change made in it (`request.session["cart"] = ...`) is **not** saved: use `set_session_value()` or `set_session()`. The first such change is logged as `session.change_lost`.
+- `session`: the visitor's session, a dict to read. A change made in it (`request.session["cart"] = ...`) is **not** saved: use `set_session_value()` or `set_session()`. Such a change is logged as `session.change_lost`, once; only the first 1,000 sessions are checked for it, and large ones hardly.
 - `base_url`
 
 Methods:
@@ -553,11 +553,18 @@ What happens once the client has left:
 
 - The stream gives its slot back and may run on, so that it can finish its work, such as saving what it
   sent. After `abandoned_stream_timeout` seconds (300) it is stopped. One that keeps a database
-  connection is stopped after 30 seconds at most.
+  connection is stopped after 10 seconds at most.
 - At most `max_concurrency` such streams run on at once (100 if that is less). The oldest is stopped first.
 - An event stream with pings (`ping_interval`) is stopped as soon as no event has come for that long.
 - A reply that is the rows of a database query, or that a `@bulkhead` function with `yield` makes,
   is stopped at once, because others wait for what it holds. So is a file.
+
+- Content that never waits for anything, such as a large export, is made more slowly from then on, so
+  that it leaves time for other requests. Give a long one that has to finish more time, or run it as a job.
+
+A stream that can stay silent for long should be an `EventSourceResponse` with pings: its next message is
+also what shows that a client has gone. And the app goes by what it is told: an ASGI middleware of your
+own that replaces `receive` must answer `http.disconnect` only once the client has left.
 
 A stopped stream's generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the
 last chunk doesn't run then; background tasks and dependency cleanup do. The first stream of a route

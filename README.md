@@ -231,7 +231,8 @@ will notice a change.
 - **Errors:** handlers for 500, 408, 401, 403 and 404 run wherever that status arises; a handler that
   fails is logged and answered; WebSocket errors are logged; a failed startup shuts down what it had
   started.
-- **Databases:** DuckDB transactions commit and roll back; a slow or silent server no longer freezes
+- **Databases:** requests that use two connections no longer block every database route for each other,
+  and neither do slow plain handlers; DuckDB transactions commit and roll back; a slow or silent server no longer freezes
   other routes; streamed replies and background tasks keep a working connection; TLS options in a
   MySQL URL are used; migrations of several processes no longer block each other.
 - **Jobs, brokers, schedules:** a killed Redis worker loses no job; workers take only jobs they have a
@@ -269,7 +270,8 @@ say now happens:
 | DuckDB `transaction()` | did nothing | real, so two writers can conflict | Retry on a conflict |
 | `conn.raw` writes on MySQL, SQL Server and Oracle without a commit | sometimes saved by a later request | rolled back | Call `conn.raw.commit()` |
 | `@bulkhead` and `CircuitBreaker` on a function with `yield` | had no effect | limit it; a `@bulkhead` stream stops when its client leaves | Take the decorator off if you don't want the limit |
-| A stream still running after its client left | ran on for good, in its request slot | runs on without the slot, and is stopped after 5 minutes (30 seconds if it keeps a database connection), or when more than `max_concurrency` of them run | `Cheema(abandoned_stream_timeout=...)` for more time; `response.stop_on_disconnect = False` for one that has to finish |
+| A stream still running after its client left | ran on for good, in its request slot | runs on without the slot, and is stopped after 5 minutes (10 seconds if it keeps a database connection), or when more than `max_concurrency` of them run | `Cheema(abandoned_stream_timeout=...)` for more time; `response.stop_on_disconnect = False` for one that has to finish. Your own ASGI middleware must answer `http.disconnect` only once the client has left |
+| A request that holds connections while every other one also waits for a second one (MySQL, PostgreSQL and the like) | all of them waited 10 seconds, then got a 408 | one gets a 408 at once, and the others go on | Share one `use_database()` alias, or a larger pool |
 | A quiet event stream on a request whose body the app never read | ended after `ping_interval` | stays open while its client is there | Nothing |
 | A job without a handler | failed at once | waits, with a warning, and fails after 7 days | Nothing |
 | Stopping with a broker handler running | cut off at once | waits up to 30 seconds | `stop_timeout=0` on the broker |

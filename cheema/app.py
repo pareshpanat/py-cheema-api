@@ -394,7 +394,7 @@ _BIG_FILE = 1_000_000
 # How many streams may run on after their clients have left, if ``max_concurrency`` is less.
 _MIN_ABANDONED = 100
 # How long one may that keeps a database connection.
-_KEEPS_CONNECTION = 30.0
+_KEEPS_CONNECTION = 10.0
 
 
 class _Abandoned:
