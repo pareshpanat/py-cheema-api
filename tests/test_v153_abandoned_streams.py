@@ -633,3 +633,53 @@ def test_work_of_a_middleware_after_the_last_message_is_not_cancelled(tmp_path, 
 
     assert asyncio.run(main())
     assert log == [path]
+
+
+@pytest.mark.parametrize("reads_after", [0, 0.1])  # before and after receive() has failed
+def test_content_that_reads_the_body_gets_an_error_of_receive(reads_after):
+    app = Cheema()
+    got: list = []
+
+    @app.post("/s")
+    async def stream(req: Request):
+        async def gen():
+            yield "a"
+            await asyncio.sleep(0.04 + reads_after)
+            try:
+                await req.body()
+            except PermissionError as exc:
+                got.append(str(exc))
+            yield "b"
+
+        return StreamingResponse(gen())
+
+    async def receive():  # a middleware that limits the body
+        await asyncio.sleep(0.08)
+        raise PermissionError("too much")
+
+    async def send(message):
+        pass
+
+    scope = {"type": "http", "method": "POST", "path": "/s", "query_string": b"", "headers": [(b"content-length", b"9")]}
+    asyncio.run(asyncio.wait_for(app(scope, receive, send), 3))
+    assert got == ["too much"]
+
+
+def test_a_file_is_sent_whole_if_a_middleware_says_disconnect_straight_after_the_body(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "_LOOK_AFTER", 0)
+    (tmp_path / "big.bin").write_bytes(b"\0" * 5_000_000)
+    app = Cheema()
+    app.get("/file")(lambda: FileResponse(str(tmp_path / "big.bin")))
+    body = [{"type": "http.request", "body": b"", "more_body": False}]
+    size = 0
+
+    async def receive():
+        return body.pop() if body else {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal size
+        size += len(message.get("body", b""))
+
+    asyncio.run(app({"type": "http", "method": "GET", "path": "/file", "query_string": b"", "headers": []}, receive, send))
+    assert size == 5_000_000
+    assert app._sem._value == 200 and not app._abandoned

@@ -3708,7 +3708,9 @@ class Cheema:
         def left(task: "asyncio.Task[None]") -> None:
             if task.cancelled() or task.exception() is not None or sent:
                 return
-            if at_once:
+            # A middleware that hands on a body it has read may say "disconnect" straight after it,
+            # with the client still there. A file isn't cut off for that.
+            if at_once and watch is not None and watch.waited:
                 stop()
             else:
                 self._abandon(entry, resp, req, slot, stop)

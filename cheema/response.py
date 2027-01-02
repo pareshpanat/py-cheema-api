@@ -486,10 +486,11 @@ class ClientWatch:
     What it reads of a body that nothing has read yet is kept for the content, which may still want
     it: up to ``limit`` bytes, after which a reader gets 413 in any case."""
 
-    __slots__ = ("left", "_request", "_waiting", "_receive", "_limit", "_kept", "_events", "_news", "_task")
+    __slots__ = ("left", "waited", "_request", "_waiting", "_receive", "_limit", "_kept", "_events", "_news", "_task")
 
     def __init__(self, request: Any, receive: Callable[[], Any], limit: int):
         self.left = False
+        self.waited = False  # whether the client was still there when we looked, and left later
         self._request = request
         self._waiting = 0
         self._receive = receive
@@ -505,6 +506,15 @@ class ClientWatch:
         return self._task
 
     async def _run(self) -> None:
+        try:
+            await self._read()
+        finally:
+            self._news.set()  # a reader must not wait for a watch that has ended, or that failed
+
+    def _still_there(self) -> None:
+        self.waited = True
+
+    async def _read(self) -> None:
         request = self._request
         while request.scope.get("cheema.reading"):  # the message that someone waits for already is theirs
             await asyncio.sleep(0.05)
@@ -512,10 +522,14 @@ class ClientWatch:
         untouched = "cheema.reading" not in request.scope and not self._waiting
         whole = False
         while True:
-            event = await self._receive()
+            self.waited = False
+            waiting = asyncio.get_running_loop().call_soon(self._still_there)
+            try:
+                event = await self._receive()
+            finally:
+                waiting.cancel()
             if event.get("type") == "http.disconnect":
                 self.left = True
-                self._news.set()
                 return
             again = whole
             if event.get("type") == "http.request" and not whole:
@@ -534,6 +548,9 @@ class ClientWatch:
         """The next message for the content: body it hasn't read yet, and then the disconnect."""
         while not self._events:
             if self.left or self._task is None or self._task.done():
+                failed = None if self._task is None or not self._task.done() or self._task.cancelled() else self._task.exception()
+                if failed is not None:  # such as from a middleware that limits the body: it is for who reads
+                    raise failed
                 return {"type": "http.disconnect"}
             self._news.clear()
             self._waiting += 1
@@ -547,7 +564,7 @@ class ClientWatch:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-        self._news.set()  # a later reader must not wait for a watch that has ended
+        self._news.set()  # also if it was cancelled before it began
 
 # One event for each event loop with an event stream open, set when the server is told to stop.
 _stop_events: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event]" = weakref.WeakKeyDictionary()
