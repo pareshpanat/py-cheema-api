@@ -1,7 +1,7 @@
 """The response caches and the tool calls of an MCP endpoint."""
 import pytest
 
-from cheema import Cheema, HTTPError, ResponseCacheMiddleware, RouteCache
+from cheema import Cheema, HTTPError, Response, ResponseCacheMiddleware, RouteCache
 from cheema.request import Request
 from cheema.testing import MCPTestClient, TestClient
 
@@ -9,12 +9,12 @@ KINDS = ["middleware", "route"]
 SAME = {"host": "testserver", "accept": "application/json"}  # what a tool call sends
 
 
-def make(kind, **mcp_options):
+def make(kind, key_func=None, **mcp_options):
     app = Cheema()
     mcp = app.add_mcp("/mcp", **mcp_options)
     app.cache = type(app.cache)()
     if kind == "middleware":
-        app.use(ResponseCacheMiddleware(ttl_seconds=60))
+        app.use(ResponseCacheMiddleware(ttl_seconds=60, key_func=key_func))
     return app, mcp, {"cache": RouteCache(60)} if kind == "route" else {}
 
 
@@ -79,3 +79,36 @@ def test_open_tools_still_share_the_cache_with_http(kind):
     assert http.get("/report/mon", headers=SAME).json() == {"day": "mon"}
     assert text(agent, "report", {"day": "mon"}) == '{"day":"mon"}'
     assert runs == ["mon"]
+
+
+@pytest.mark.parametrize("by_key", [True, False])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_reply_that_varies_on_a_header_the_tool_call_lacks_is_not_cached(kind, by_key):
+    # Such as the user's name from a proxy in front of the app, which a middleware puts on the state.
+    def who(app):
+        async def run(scope, receive, send):
+            user = dict(scope.get("headers", [])).get(b"x-user")
+            if user:
+                scope.setdefault("state", {})["user"] = user.decode()
+            await app(scope, receive, send)
+
+        return run
+
+    app, mcp, cached = make(kind, (lambda scope: str(dict(scope["headers"]).get(b"x-user"))) if by_key else None)
+    if kind == "route":
+        cached = {"cache": RouteCache(60, key=lambda req: req.headers.get("x-user")) if by_key else RouteCache(60, vary=("x-user",))}
+    app.use(who)
+
+    @mcp.expose()
+    @app.get("/me", **cached)
+    def me(req: Request, res: Response):
+        """Who is calling."""
+        if kind == "middleware" and not by_key:
+            res.headers.append((b"vary", b"X-User"))
+        return {"me": getattr(req.state, "user", None)}
+
+    def agent(user):
+        return MCPTestClient(app, headers={"host": "testserver", "x-user": user} if user else {"host": "testserver"})
+
+    assert [text(agent(user), "me") for user in ("ann", "bob", None, "ann")] == ['{"me":"ann"}', '{"me":"bob"}', '{"me":null}', '{"me":"ann"}']
+    assert TestClient(app).get("/me", headers=SAME).json() == {"me": None}

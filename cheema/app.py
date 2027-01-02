@@ -3111,8 +3111,14 @@ class Cheema:
             return None, None
         backend = rc.backend if rc.backend is not None else self.cache
         base = self._route_cache_base_key(rc, req)
+        if agent_call and rc.key is not None:  # does the key come from a header that a tool call doesn't pass on?
+            asked = Request({**req.scope, "headers": [*req.scope["headers"], *agent_call["left_out"].values()]})
+            if self._route_cache_base_key(rc, asked) != base:
+                return None, None
         names = await backend.get("cheema:vary:" + base)
         names = tuple(names) if names else rc.vary
+        if agent_call and not agent_call["left_out"].keys().isdisjoint(names):
+            return None, None
         entry = await backend.get(self._route_cache_vary_key(base, names, req))
         if entry is None:
             return None, (backend, base, backend._begin_load() if isinstance(backend, MemoryCache) else None)
@@ -3172,6 +3178,9 @@ class Cheema:
                     sent_vary.add(name)
                     if name and name not in vary_names:
                         vary_names.append(name)
+        agent_call = req.scope.get("cheema.mcp_call")
+        if agent_call and not agent_call["left_out"].keys().isdisjoint(vary_names):
+            return resp
         missing_vary = [name for name in rc.vary if name not in sent_vary]
         if missing_vary:
             headers.append((b"vary", ", ".join(missing_vary).encode("latin1")))

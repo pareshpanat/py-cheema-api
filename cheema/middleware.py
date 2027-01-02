@@ -726,16 +726,22 @@ class ResponseCacheMiddleware:
             if agent_call.get("borrowed_path") or (agent_call.get("signed_in") and self.private_headers != ()):
                 await app(scope, receive, send)
                 return
+            left_out: dict[str, Any] = agent_call.get("left_out", {})  # headers that the tool call doesn't pass on
             if "authorization" in headers_map or "cookie" in headers_map or any(h in headers_map for h in private):
                 # A response to a signed-in request may be personal: don't serve it to others.
                 await app(scope, receive, send)
                 return
             cache_key = self._key(scope)
+            if left_out and self.key_func is not None and self._key({**scope, "headers": [*scope["headers"], *left_out.values()]}) != cache_key:
+                cache_key = None
             if cache_key is None:
                 await app(scope, receive, send)
                 return
             cached = await self.cache.get(cache_key)
             if cached is not None and cached[0] == "vary":  # this address has a copy per header value
+                if not left_out.keys().isdisjoint(cached[1]):
+                    await app(scope, receive, send)
+                    return
                 cached = await self.cache.get(self._variant(cache_key, cached[1], headers_map))
             if cached is not None:
                 status, headers, body = cached
@@ -784,6 +790,7 @@ class ResponseCacheMiddleware:
                     and "private" not in cache_control
                     and "no-cache" not in cache_control  # would have to be checked again before reuse
                     and "*" not in vary
+                    and left_out.keys().isdisjoint(vary)
                     and b"set-cookie" not in header_map
                     # A SessionMiddleware or CSRFMiddleware around this one adds its cookie later.
                     and _session_changes(scope) == session_before

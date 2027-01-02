@@ -1709,10 +1709,13 @@ class MCPServer:
             # timeout. Any other route keeps the app's own limit, as over plain HTTP.
             SCOPE_KEY: {"tool": tool.name, "state": state, "timeout": self.timeout if tool.route is None or tool.reports else None},
         }
-        # Two reasons for the response caches to leave the call alone. They know a signed-in request by
-        # its headers, and this one may hold none of those the caller sent.
-        private = api_key_headers() | {"cookie"}
-        scope[SCOPE_KEY]["signed_in"] = self.auth is not None or "cheema.mount_auth" in outer or any(k.decode("latin-1").lower() in private for k, _ in outer.get("headers", []))
+        # Reasons for the response caches to leave the call alone. They know a signed-in request by
+        # its headers, and this one may hold none of those the caller sent. Nor can they keep the
+        # replies of two callers apart by such a header. (``accept-encoding`` only says how it is sent.)
+        given = {k.decode("latin-1").lower(): (k, v) for k, v in outer.get("headers", [])}
+        scope[SCOPE_KEY]["signed_in"] = self.auth is not None or "cheema.mount_auth" in outer or not given.keys().isdisjoint(api_key_headers() | {"cookie"})
+        kept = {k.decode("latin-1") for k, _ in headers} | {"accept-encoding"}
+        scope[SCOPE_KEY]["left_out"] = {name: pair for name, pair in given.items() if name not in kept}
         if tool.route is not None:
             scope[SCOPE_KEY]["route"] = (self.app, path, Match(handler=tool.route, params=path_values))
             # And its path may be the address of something else: ``/users/export`` for the user "export".
