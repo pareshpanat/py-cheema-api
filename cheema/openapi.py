@@ -157,6 +157,7 @@ def build_openapi(app, *, title="py-cheema-api", version="0.1.0") -> Dict[str, A
 def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], names: dict[Any, str], pydantic: _PydanticSchemas) -> Dict[str, Any]:
     reuse_params = bool(getattr(app, "_openapi_reuse_parameters", False))
     problem_details = bool(getattr(app, "_problem_details", False))
+    typed_params = bool(getattr(app, "typed_params", False))
     components: dict[str, Any] = {"schemas": schemas, "securitySchemes": {}, "parameters": {}}
     http_methods = {"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"}
     ws_docs: list[dict[str, Any]] = []
@@ -291,7 +292,7 @@ def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], na
             if kind in ("form", "file"):
                 schema = _schema_for_param(ann, components, seen)
                 if kind == "form":
-                    schema = _as_read(schema, ann)
+                    schema = _as_read(schema, ann, typed_params)
                 if p.kind == "param" and p.param is not None and p.param.schema:
                     schema = dict(p.param.schema)
                 elif p.kind == "param" and p.param is not None:
@@ -302,7 +303,7 @@ def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], na
                 if _spec_required(p):
                     form_required.append(param_name)
                 continue
-            schema = _as_read(model_ref_any(ann), ann)
+            schema = _as_read(model_ref_any(ann), ann, typed_params)
             if p.kind == "param" and p.param is not None and p.param.schema:
                 schema = dict(p.param.schema)
             elif p.kind == "param" and p.param is not None:
@@ -610,12 +611,13 @@ def _schema_for_param(tp: Any, components: dict[str, Any], seen: set[type]):
 _NUMBER_KEYS = (("gt", "exclusiveMinimum"), ("ge", "minimum"), ("lt", "exclusiveMaximum"), ("le", "maximum"))
 
 
-def _as_read(schema: dict[str, Any], ann: Any) -> dict[str, Any]:
+def _as_read(schema: dict[str, Any], ann: Any, typed: bool) -> dict[str, Any]:
     """The schema of a query, header, cookie or form parameter. Only ``list[...]`` takes several
-    values; a plain ``list``, a set or a tuple is handed the text of one."""
-    if schema.get("type") == "array" and not _is_list_annotation(_without_annotated(ann)):
-        return {"type": "string"}
-    return schema
+    values; without ``typed_params`` a plain ``list``, a set or a tuple is handed the text of one."""
+    if schema.get("type") != "array" or _is_list_annotation(_without_annotated(ann)):
+        return schema
+    tp = strip_type(ann)
+    return schema if typed and (get_origin(tp) or tp) in (list, set, frozenset, tuple) else {"type": "string"}
 
 
 def _apply_param_constraints(schema: dict[str, Any], param: Param) -> dict[str, Any]:

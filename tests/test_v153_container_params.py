@@ -53,3 +53,18 @@ def test_an_agent_can_send_a_plain_list_as_text():
     client = MCPTestClient(app)
     assert client.list_tools()[0]["inputSchema"]["properties"]["tags"] == TEXT
     assert client.call_tool("search", {"tags": "a,b"})["structuredContent"] == {"tags": ["a", "b"]}
+
+
+@pytest.mark.parametrize("annotation", [list, set[int], tuple[int, ...], Optional[list]])
+def test_with_typed_params_containers_take_several_values_and_say_so(annotation):
+    app = Cheema(typed_params=True)
+    mcp = app.add_mcp("/mcp")
+
+    @mcp.expose()
+    @app.get("/search")
+    def search(ids: annotation = Query(default=None)):
+        """Search."""
+        return {"ids": [int(i) for i in ids]}
+
+    assert mcp.tools["search"].input_schema["properties"]["ids"]["type"] == "array"
+    assert sorted(MCPTestClient(app).call_tool("search", {"ids": [1, 2]})["structuredContent"]["ids"]) == [1, 2]
