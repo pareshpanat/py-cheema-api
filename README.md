@@ -152,9 +152,10 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ### v1.5.3
 
-The last 1.5.x release. Every feature of every release was tested again, on running servers and with
-options combined, and the bugs that turned up are fixed here. Upgrade: several of them are security
-holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps will notice a change.
+The last 1.5.x release. The features of all releases were tested again, most of them on running
+servers and with options combined, and this fixes most of the bugs that turned up. Upgrade: several of
+them are security holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
+will notice a change.
 
 **Security: sign-in and access**
 
@@ -178,7 +179,8 @@ holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
 - A response object that a handler returns again and again no longer keeps the cookies, headers and
   background tasks that an earlier request added.
 - A parameter default that is a list, dict or set is copied for each request.
-- A database connection whose query was cut off by a timeout is never handed to another request.
+- A database connection never goes to another request while a query that a timeout cut off still runs
+  on it.
 - `@cached` on methods, `cache=` routes with `vary=`, and `ResponseCacheMiddleware` with a custom
   `key_func` no longer mix up callers. Pages that start or change a session, or hold a CSRF token,
   aren't cached.
@@ -191,14 +193,14 @@ holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
 **Security: input**
 
 - `Annotated[Item, "a note"]` no longer turns off validation of a parameter or body, and declared limits
-  are enforced where they were skipped without a word (`Decimal`, number enums, sets, unions, `bytes`,
-  dicts). Validators written above `@classmethod` run.
+  are enforced where they were skipped without a word (`Decimal` and number enum parameters; sets,
+  unions, `bytes` and dicts in models). Validators written above `@classmethod` run.
 - Requests that could hold up the whole server are answered quickly: long paths on routes with several
   parameters in one part, deeply nested unions, hostile text with `redact_secrets=True`, large form
   headers, ZIP files that lie about their size, long MCP resource addresses.
-- `check_sql()` closes more ways around `tables=`, `check_url()` and `fetch()` read addresses as browsers
-  do, `fetch()` has a limit on the whole call (`total_timeout=`), `TrustedHostMiddleware` refuses odd
-  `Host` values, and a webhook delivery can't be sent again with its headers respelled.
+- `check_sql()` closes more ways around `tables=`, `check_url()` and `fetch()` read addresses as
+  browsers do, `fetch()` has a limit on the whole call (`total_timeout=`), `TrustedHostMiddleware`
+  refuses odd `Host` values, and a webhook delivery can't be sent again with its headers respelled.
 - Templates escape values unless the file is plain text (`.txt`, `.md`, `.csv` and the like). Names such
   as `page.html.j2` and `page.jinja2` were not escaped.
 - Secrets stay out of more places: exceptions and named fields in JSON logs, lists and URLs in
@@ -209,20 +211,22 @@ holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
 
 - **Behind a path prefix:** routes, docs, static files, mounts, MCP and WebSockets answer under
   `--root-path` and inside a Starlette-based app. They were all a 404. Redirects keep the prefix.
-- **Requests:** declared `Body()` defaults are used; repeated cookies and headers are all read; file names
-  with `;` arrive whole; odd text, NaN and huge numbers are a 422 rather than a 500; `request.json()` and
-  the like work without `receive`; WebSockets have `app` and `state`, so `use_database()` works there.
+- **Requests:** declared `Body()` defaults are used; repeated cookies and headers are all read; file
+  names with `;` arrive whole; odd text and huge numbers no longer cause a 500, and NaN no longer
+  passes a limit; `request.json()` and the like work without `receive`; WebSockets have `app` and
+  `state`, so `use_database()` works there.
 - **Replies:** DuckDB 2 relations, tables with `columns=`, missing values as `null`, text with half an
-  emoji, `headers=` as a dict, repeated headers on files, `If-Range`, and download names in any language.
-  App encoders and `strict_json` reach replies that you build yourself. Background tasks run after the
-  reply behind compression too. Large downloads leave room for other requests.
-- **Dependencies:** every `yield` dependency is closed, also after a timeout or when another one fails to
-  close, and a refused request rolls back `use_database(transaction=True)`.
-- **Errors:** handlers for 500, 408, 404 and 403 run wherever that status arises; a handler that fails is
-  logged and answered; WebSocket errors are logged; a failed startup shuts down what it had started.
-- **Databases:** DuckDB transactions commit and roll back; a slow or silent server no longer freezes other
-  routes; streamed replies and background tasks keep a working connection; TLS options in a MySQL URL are
-  used; migrations of several processes no longer block each other.
+  emoji, `headers=` as a dict, repeated headers on files, `If-Range`, and download names in any
+  language. Background tasks run after the reply behind compression too. Large downloads leave room
+  for other requests.
+- **Dependencies:** every `yield` dependency is closed, also after a timeout or when another one fails
+  to close, and a refused request rolls back `use_database(transaction=True)`.
+- **Errors:** handlers for 500, 408, 401, 403 and 404 run wherever that status arises; a handler that
+  fails is logged and answered; WebSocket errors are logged; a failed startup shuts down what it had
+  started.
+- **Databases:** DuckDB transactions commit and roll back; a slow or silent server no longer freezes
+  other routes; streamed replies and background tasks keep a working connection; TLS options in a
+  MySQL URL are used; migrations of several processes no longer block each other.
 - **Jobs, brokers, schedules:** a killed Redis worker loses no job; workers take only jobs they have a
   handler for; Postgres broadcasts reconnect; broker handlers may finish when the app stops; RabbitMQ
   queues exist before the first message; `timezone="local"` follows clock changes.
@@ -231,9 +235,9 @@ holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
   --no-access-log`; bulkheads and circuit breakers cover functions with `yield`.
 - **OpenAPI:** the document is valid 3.0.3, describes containers, nullable fields, several bodies and
   pydantic models as they are, and has the same order on every start.
-- **MCP and test clients:** tools read and answer more kinds of routes, errors are told as tool errors with
-  their reason, `def` resources no longer block the server, `cheema mcp` survives any input, and the test
-  clients decode paths, end cookies and take `files=` in the async client too.
+- **MCP and test clients:** tools read and answer more kinds of routes, errors are told as tool errors
+  with their reason, `def` resources no longer block the server, `cheema mcp` survives any input, and
+  `AsyncTestClient` takes `files=`.
 
 #### Upgrading from 1.5.2
 
@@ -243,15 +247,15 @@ say now happens:
 | Case | 1.5.2 | 1.5.3 | What you may need to change |
 |---|---|---|---|
 | The same sign-in dependency used twice in a request, with scopes on the second use | the second use's scopes were ignored | 403 without them | Give those users the scope, or take it off the route |
-| `auth=jwt_auth(auto_error=False)`, or another optional sign-in, as a gate | let everyone in | 401 without a user | To let everyone in, pass a function that returns `None` |
-| `SecurityPolicy.strict()` and a route whose only sign-in is `security=[...]` or a dependency not marked `@auth_check` | started | stops at startup | Add `@auth_check`, a real dependency or `@public`; `CHEEMA_SECURITY_CHECK=warn` only warns |
+| `auth=jwt_auth(auto_error=False)`, or another optional sign-in, as a gate | let everyone in | 401 without a user | To let everyone in, wrap it: `auth=lambda request: optional(request)` |
+| `SecurityPolicy.strict()` in production, and a route with `security=[...]` but no sign-in that the check knows, or a weak secret in `oauth2_*` or `secret_key_fallbacks` | started | stops at startup | Mark your own sign-in dependency `@auth_check` or the route `@public`, and change the secret; `CHEEMA_SECURITY_CHECK=warn` only warns |
 | A parameter default that is a list, dict, set, dataclass or model, used to keep data between requests | shared by all requests | a copy for each request | Keep the data in a module-level name and use that in the function. Names that start with `_` are not copied |
 | A parameter with a note in `Annotated`, such as `n: Annotated[int, "page"]` | text, unchecked | an `int`, or a 422 | Annotate it `str` to keep the text |
-| Limits on `Decimal`, enum, set, union, `bytes` and dict fields, and validators that never ran | ignored | enforced, 422 | Correct the limit or validator if it refuses good data |
+| Limits on `Decimal` and number enum parameters and on set, union, `bytes` and dict fields, and validators that never ran | ignored | enforced, 422 | Correct the limit or validator if it refuses good data |
 | `Body(default=...)` that isn't sent | `None`, or a 422 without a body | the default | Write `default=None` to get `None` |
 | Templates named `.html.j2`, `.jinja2`, `.svg` and other names that aren't plain text | values not escaped | escaped | `{{ value\|safe }}` for ready-made HTML, or `Jinja2Templates(dir, autoescape=...)` |
 | Text events that end in a line break, such as `yield "[DONE]\n"` | the break was dropped | it arrives | Leave it off where the client compares the text |
-| An app under `--root-path` | 404 for its own routes | answers, `/docs` and the actuator included | Set `docs_auth=` and `auth=` if those pages were only hidden by the bug |
+| An app under `--root-path` | 404 for its own routes | answers, `/docs` and the actuator included | Set `docs_auth=` and `auth=` if those pages were only hidden by the bug. Take out an `app.use_asgi()` middleware of yours that cuts the prefix off without checking that it is there |
 | `@mcp.expose()` with several endpoints | the tool was on all | only on that endpoint | Mark the route with each endpoint |
 | `def` MCP resources and prompts, and plain health checks | ran on the event loop | run in a thread, with the timeout | Use `async def` for objects tied to the server's thread, such as a module-level `sqlite3` connection |
 | A request refused after a dependency wrote rows with `transaction=True` | rows kept | rolled back | Write such rows (a log of failed tries) without `transaction=True` |
@@ -260,49 +264,58 @@ say now happens:
 | `@bulkhead` and `CircuitBreaker` on a function with `yield` | had no effect | limit it; a `@bulkhead` stream stops when its client leaves | Take the decorator off if you don't want the limit |
 | A job without a handler | failed at once | waits, with a warning, and fails after 7 days | Nothing |
 | Stopping with a broker handler running | cut off at once | waits up to 30 seconds | `stop_timeout=0` on the broker |
-| `CORSMiddleware` | `Vary: Origin` on some replies | on every reply | Nothing |
+| `CORSMiddleware` | `Vary: Origin`, or `Access-Control-Allow-Origin: *`, on some replies | on every reply | Nothing |
 | `RateLimitMiddleware` | `/items` and `/items/` counted apart | counted together | `key_func=` to count your own way |
 | POST, PUT and DELETE on a page of a single-page app | the page | 404 | Nothing |
 | The OpenAPI 3.0.3 document | `webhooks`, numeric `exclusiveMinimum`, `oneOf` for unions | `x-webhooks`, `minimum` with `exclusiveMinimum: true`, `anyOf` | Generate clients again; `openapi_version="3.1.0"` keeps the first two |
-| `redact_secrets=True` | left some secrets | hides more text, and fields named `password`, `api_key` and the like | Nothing |
-| A `FEATURE_*` variable that can't be read, such as `enabled` | ignored | turns the flag off | Write `true` or a percentage |
-| `TestClient(follow_redirects=True)` and a redirect to another host, your public one included | followed inside the app | returned | Send that host in the `Host` header |
-| Undeclared fields inside tuples, sets, mappings, generic models and streamed rows | sent | left out | Declare them; `Cheema(filter_response_containers=False)` for the nested ones |
+| `redact_secrets=True` | left some secrets | hides more text, and log fields named `password`, `api_key` and the like | Nothing |
+| A `FEATURE_*` variable or `[features]` entry that can't be read, such as `enabled` | ignored | turns the flag off | Write `true` or a number for a percentage |
+| `client.get(..., follow_redirects=True)` in tests and a redirect to another host, your public one included | followed inside the app | returned | Send that host in the `Host` header |
+| Undeclared fields of a model inside a tuple, set, mapping or generic model, and in streamed rows | sent | left out | Declare them, or `Cheema(filter_response_containers=False)` |
+| `?max_size=` and `?default_size=` with `parse_pagination` | read from the query | ignored | Set them in the app: `Depends(functools.partial(parse_pagination, max_size=500))` |
 | Workers of 1.5.2 and 1.5.3 side by side during a deploy | | a schedule with a name of its own can run twice, and a killed 1.5.2 worker can still lose a Redis job | Stop the old workers first where that matters |
 
 Smaller changes:
 
-- **Replies:** missing values of a DataFrame or Arrow table are `null` in JSON and empty in CSV. CSV column
-  names that look like formulas are escaped, numbers aren't. `columns=` on a table picks columns by name.
-  App encoders and `strict_json` apply to responses you build yourself (`encoders={}` turns that off).
-  `RedirectResponse` encodes spaces and letters outside ASCII. HEAD on a file sends no body.
-- **Errors:** handlers for 500, 408, 401, 403 and 404 run in more cases, and more errors reach the
-  `cheema.error` log. `build_bearer_guard` answers 401, not 422 or 500. `require_scopes(user=...)` adds
-  `mode` to its 403, uses `status=`, and `any_of=True` needs one of the scopes, not all.
+- **Replies:** missing values of a DataFrame or Arrow table are `null` in JSON and empty in CSV. CSV
+  column names that look like formulas are escaped, numbers aren't. `columns=` on a table picks
+  columns by name. App encoders and `strict_json` apply to responses you build yourself (`encoders={}`
+  turns that off). `RedirectResponse` encodes spaces and letters outside ASCII. A `Content-Type` in
+  `headers=` replaces the default one. HEAD on a file sends no body.
+- **Errors:** more errors reach your exception handlers and the `cheema.error` log.
+  `build_bearer_guard` answers 401, not 422 or 500. `require_scopes(user=...)` adds `mode` to its 403,
+  uses `status=`, and `any_of=True` needs one of the scopes, not all.
 - **Sign-in:** an expired JWT key set stays in use while a new one is fetched, for at most a day.
-  `redact_secrets`, `check_sql()`, `check_url()` and `TrustedHostMiddleware` refuse or hide more.
+  `check_sql()`, `check_url()` and `TrustedHostMiddleware` refuse more.
 - **Outbound calls:** `fetch()` and `afetch()` stop after 30 seconds in all, or later with a longer
   `timeout` or a larger `max_bytes`; set `total_timeout=` to choose. A reply shorter than its
   `Content-Length` raises `OutboundBlocked`.
-- **Webhooks:** the same signed body sent twice within the window gets a 409, also with another
-  `X-GitHub-Delivery`. Use one `verify_webhook()` per hook.
-- **Uploads:** text that starts with an HTML tag is `text/html`, Markdown included. Archives inside archives
-  are found by their contents. Names are cut at 255 bytes.
-- **WebSockets:** a broadcast goes to all clients at once, and one that takes no message for 10 seconds is
-  closed (`manager.send_timeout`).
-- **Databases:** a wrong `ssl_ca` path in a MySQL URL stops the connection, and other unknown options give a
-  warning. Postgres waits at most 5 seconds for open connections when the app stops.
-- **Jobs:** `InMemoryJobQueue` keeps the newest 100,000 finished jobs (`keep_finished=`). Two queues, brokers
-  or databases with one name give a warning.
-- **Settings:** `add_settings(PydanticModel, strict=True)` stops at startup for keys the model doesn't have.
-- **Health, logs, metrics:** a plain check slower than `health_timeout` is down. Static files are one route,
-  `/static/{path}`, and mounted apps show their own route with the prefix. Methods that no route uses
-  count as `OTHER`.
-- **MCP:** a value with `/` for a one-part path parameter is a tool error; use `{name:path}`. Replies cut at
-  `max_result` from tools with an output schema, and redirects, are tool errors.
+- **Webhooks:** a delivery with a signature already seen within the window gets a 409, also with
+  another `X-GitHub-Delivery`, so give each hook its own `verify_webhook()`. With `id_header=` and no
+  signed time the id alone counts, as before.
+- **Audit log:** a call that a timeout cuts off is recorded as a `failure`. With a `chain_key`, call
+  `prune()` on the sink you gave to `AuditLog`, or `verify()` reports it.
+- **Uploads:** text that starts with an HTML tag is `text/html`, Markdown included. Archives inside
+  archives are found by their contents. Names are cut at 255 bytes.
+- **WebSockets:** a broadcast goes to all clients at once, and one that takes no message for 10
+  seconds is closed (`manager.send_timeout`).
+- **Databases:** a wrong `ssl_ca` path in a MySQL URL stops the connection, and other unknown options
+  give a warning. Postgres waits at most 5 seconds for open connections when the app stops.
+- **Jobs:** `InMemoryJobQueue` keeps the newest 100,000 finished jobs (`keep_finished=`). Two queues,
+  brokers or databases with one name give a warning.
+- **Settings:** `add_settings(PydanticModel, strict=True)` stops at startup for keys the model doesn't
+  have.
+- **Health, logs, metrics:** a plain check slower than `health_timeout` is down. Static files are one
+  route, `/static/{path}`, and mounted apps show their own route with the prefix. In metrics, made-up
+  methods count as `OTHER`, and with `multiprocess_dir=` there is no `process` label.
+- **MCP:** a value with `/` for a one-part path parameter is a tool error; use `{name:path}`. Replies
+  cut at `max_result` from tools with an output schema, and redirects, are tool errors.
+- **Tests:** the clients decode `%20` and the like in paths and drop cookies that the server ends. An
+  entry in `dependency_overrides` applies once: with `{a: b, b: c}`, `a` gives `b`.
 
-Requests take 1 to 4 microseconds longer, which doesn't show behind a server; large CSV exports are
-about 10 % slower, and routes with `async` `yield` dependencies over a third faster.
+Requests take 1 to 4 microseconds longer, static files and streams about 8, which hardly shows behind
+a server; large CSV exports are about 10 % slower, and routes with `async` `yield` dependencies over a
+third faster.
 
 ### v1.5.2
 
