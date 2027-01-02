@@ -742,3 +742,34 @@ def test_cosmos_client_is_set_up_on_first_use(monkeypatch):
 
     run(main())
     assert log == ["set up", "set up", "close"]
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "duckdb"])
+def test_requests_with_two_connections_do_not_wait_for_each_other(tmp_path, kind):
+    """One alias that reads and one with ``transaction=True``, as in the docs, on a full pool."""
+    if kind == "duckdb":
+        pytest.importorskip("duckdb")
+    make = SQLiteDatabase if kind == "sqlite" else DuckDBDatabase
+    db = make(str(tmp_path / "a.db"), pool_size=2, acquire_timeout=2)
+    app = Cheema()
+    app.add_database(db)
+    together = []
+
+    async def user(conn=use_database()):
+        together.append(1)
+        while len(together) < 2:
+            await asyncio.sleep(0)
+        return await conn.fetch_val("SELECT 7")
+
+    @app.get("/")
+    async def handler(user=Depends(user), conn=use_database(transaction=True)):
+        return user + await conn.fetch_val("SELECT 1")
+
+    async def main():
+        async with AsyncTestClient(app) as client:
+            replies = await asyncio.gather(*(client.get("/") for _ in range(8)))
+            return [r.json() for r in replies], db.info()
+
+    replies, info = asyncio.run(main())
+    assert replies == [8] * 8
+    assert info["in_use"] == 0 and info["idle"] <= 2

@@ -115,6 +115,10 @@ class BaseDatabase:
         """Whether a cursor of ``conn.raw`` still has rows to fetch, where ``_detaches`` says it never has."""
         return False
 
+    def _all_taken(self) -> bool:
+        """Whether who asks for a connection now has to wait, where ``_lend()`` can change that."""
+        return False
+
     async def _lend(self, link: Any) -> None:
         """A streamed reply keeps ``link`` for as long as its client takes: put another one in its place."""
 

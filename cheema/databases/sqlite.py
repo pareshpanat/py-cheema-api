@@ -258,6 +258,9 @@ class SQLiteDatabase(ThreadedDatabase):
         else:
             self._keep(link)
 
+    def _all_taken(self) -> bool:
+        return self._lends and self._idle is not None and self._idle.empty()
+
     async def _lend(self, link: Link) -> None:
         if not self._lends or link not in self._all:
             return

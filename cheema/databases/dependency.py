@@ -126,7 +126,14 @@ def use_database(name: str = "main", *, transaction: bool = False):
         db = _lookup(req, name)
         if transaction and getattr(db, "kind", "") in _NO_TRANSACTIONS:
             raise RuntimeError(f"use_database({name!r}, transaction=True): a {db.kind} client has no transaction that spans a request; leave transaction out")
+        held = req.scope.setdefault("cheema.connections", [])
+        for other in held:
+            # Requests that have one connection and wait for a second would wait for each other.
+            if other._db is db and not other._returned and db._all_taken():
+                await db._lend(other._link)
         async with db.acquire() as conn:
+            if isinstance(conn, PooledConnection):
+                held.append(conn)
             if getattr(req.scope.get("app"), "dependency_cleanup", False):  # the app ends this only after the reply
                 req.scope["cheema.reply_keeps_connection"] = True
             if not transaction or not hasattr(conn, "transaction"):

@@ -712,6 +712,9 @@ class DuckDBDatabase(DBAPIDatabase):
     def _reader(self, link: Link) -> Any:
         return _WholeResult(link.raw) if self._on_raw(link) else link.raw.cursor()
 
+    def _all_taken(self) -> bool:
+        return self._slots is not None and self._slots.locked()
+
     async def _lend(self, link: Link) -> None:
         if link.lent:
             return
