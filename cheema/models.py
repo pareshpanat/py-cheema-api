@@ -180,6 +180,146 @@ def _get_schema_by_alias(model_cls: type[Model]) -> bool:
 
 # Set while a single ``response_model`` validates a reply.
 _REPLY: ContextVar[bool] = ContextVar("cheema_reply_validation", default=False)
+# Set for each request to an app made with ``validate_annotated=True``.
+_CHECK_ANNOTATED: ContextVar[bool] = ContextVar("cheema_check_annotated", default=False)
+# Set while a union of several types is tried: which member takes a value decides what the
+# handler gets, so wrapped members are left to match as they always have.
+_IN_UNION: ContextVar[bool] = ContextVar("cheema_in_union", default=False)
+# Set by ``Request.parse_payload`` for a body that isn't JSON: a form, text or raw bytes.
+_TEXT_BODY: ContextVar[bool] = ContextVar("cheema_text_body", default=False)
+_TEXT_SOURCES = frozenset({"query", "header", "cookie", "form", "path", "file"})
+
+# The types that hold one plain value.
+_PLAIN_TYPES = (str, int, float, bool, bytes, Decimal, datetime, date, time, UUID)
+
+
+def _is_plain(tp: Any, depth: int = 0) -> bool:
+    """A plain value, or a list, dict or ``| None`` of one: no model, dataclass, upload or union."""
+    if depth > 8:
+        return False
+    tp = _split_annotated(tp)[0]
+    if isinstance(tp, type):
+        if tp in _TYPE_VALIDATORS:
+            return False
+        return tp in _PLAIN_TYPES or tp in (list, dict) or issubclass(tp, Enum)
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is Literal:
+        return True
+    if origin is list:
+        return not args or _is_plain(args[0], depth + 1)
+    if origin is dict:
+        return len(args) != 2 or _is_plain(args[1], depth + 1)
+    members = [a for a in _union_args(tp) if a is not type(None)]
+    return len(members) == 1 and _is_plain(members[0], depth + 1)
+
+
+# What ``_plain_inside`` found for each ``Annotated`` type, so that a long list looks it up once.
+_PLAIN_INSIDE: dict[Any, Optional[tuple[Any, Optional[FieldInfo]]]] = {}
+
+
+def _plain_inside(tp: Any) -> Optional[tuple[Any, Optional[FieldInfo]]]:
+    """``(type, constraints)`` of an ``Annotated`` plain value, else ``None``."""
+    try:
+        return _PLAIN_INSIDE[tp]
+    except KeyError:
+        keep = len(_PLAIN_INSIDE) < 4096
+    except TypeError:  # it holds something unhashable
+        keep = False
+    inner, fi = _split_annotated(tp)
+    counted = fi is not None and not (fi.min_items is None and fi.max_items is None)
+    # Of a bare list or dict only the length can be checked.
+    out = (inner, fi) if _is_plain(inner) and (counted or unwrap_optional(inner) not in (list, dict)) else None
+    if keep:
+        _PLAIN_INSIDE[tp] = out
+    return out
+
+
+def _unqualified(tp: Any) -> Any:
+    """A typed dict key's type without ``Required`` or ``NotRequired``, on either side of ``Annotated``."""
+    if get_origin(tp) in (Required, NotRequired):
+        return get_args(tp)[0]
+    if get_origin(tp) is Annotated:
+        inner = get_args(tp)[0]
+        if get_origin(inner) in (Required, NotRequired):
+            return Annotated[(get_args(inner)[0], *tp.__metadata__)]
+    return tp
+
+
+def _key_type(hint: Any) -> Any:
+    """What ``validate_annotated=True`` checks a typed dict key against.
+
+    ``NotRequired[Annotated[...]]`` counts as ``Annotated[...]``. A ``NotRequired`` list or dict
+    is left as it is: checking it would mean building it anew, which can change what arrives.
+    """
+    bare = _unqualified(hint)
+    if bare is hint:
+        return hint
+    members = [a for a in _union_args(bare) if a is not type(None)]
+    leaf = members[0] if len(members) == 1 else bare
+    return bare if get_origin(leaf) is Annotated and _is_plain(leaf) else hint
+
+
+def unchecked_annotated(tp: Any, memo: Optional[dict[type, bool]] = None) -> bool:
+    """Whether ``validate_annotated=True`` checks something in a body of this type that isn't checked without it.
+
+    ``memo`` keeps what was found per class, for a caller that asks about many types.
+    """
+    memo = {} if memo is None else memo
+    seen: set[type] = set()
+    while get_origin(tp) is Annotated or type(tp).__name__ == "TypeAliasType":  # a body's own limits always count
+        tp = tp.__value__ if type(tp).__name__ == "TypeAliasType" else get_args(tp)[0]
+    found = _unchecked_in(tp, seen, memo)
+    if not found:  # everything reachable was looked at
+        memo.update(dict.fromkeys(seen, False))
+    return found
+
+
+def _unchecked_in(tp: Any, seen: set[type], memo: dict[type, bool]) -> bool:
+    if get_origin(tp) is Annotated:
+        return _plain_inside(tp) is not None
+    union = _union_args(tp)
+    if union:
+        members = [a for a in union if a is not type(None)]
+        return len(members) == 1 and _unchecked_in(members[0], seen, memo)
+    if get_origin(tp) in (list, dict):
+        args = get_args(tp)
+        return bool(args) and _unchecked_in(args[-1], seen, memo)
+    if not isinstance(tp, type):
+        return False
+    if tp in memo:
+        return memo[tp]
+    if tp in seen:
+        return False
+    seen.add(tp)
+    if issubclass(tp, Model):  # a field's own ``Annotated`` is checked either way; what is inside it may not be
+        hints = [_split_annotated(hint)[0] for hint in _model_fields(tp).values()]
+    elif _is_typed_dict_class(tp):
+        hints = [_key_type(hint) for hint in class_annotations(tp).values()]
+    elif is_dataclass(tp):
+        annotations = inherited_annotations(tp)
+        hints = [annotations.get(f.name, f.type) for f in dataclass_fields(tp) if f.init]
+    else:
+        return False
+    found = any(_unchecked_in(hint, seen, memo) for hint in hints)
+    if found:
+        memo[tp] = True
+    return found
+
+
+def _check_annotated(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], loc: list[Any]) -> None:
+    """Refuse a value that doesn't fit the type inside ``Annotated``. The value stays as it was sent."""
+    union = _union_args(tp)
+    if val is None and type(None) in union:
+        return
+    if union:  # ``Annotated[int | None, field(gt=0)]``: the constraints are the int's
+        tp = next(a for a in union if a is not type(None))
+    validate_value(name, val, tp, fi, loc=loc)
+
+
+def _checks_annotated(loc: list[Any]) -> bool:
+    """Whether ``Annotated`` values at ``loc`` are to be checked: the app asks for it, and this is a JSON body."""
+    return _CHECK_ANNOTATED.get() and not (_REPLY.get() or _IN_UNION.get() or _TEXT_BODY.get() or loc[0] in _TEXT_SOURCES)
 
 
 def _is_class_var(annotation: Any) -> bool:
@@ -406,6 +546,7 @@ def type_validator(tp: type, *, mode: str = "after"):
         bucket = _TYPE_VALIDATORS.setdefault(tp, {"before": [], "after": []})
         bucket[mode].append(fn)
         _FAST_MODELS.clear()  # fast paths bypass type validators; rebuild lazily
+        _PLAIN_INSIDE.clear()  # a type with its own validator isn't a plain value
         return fn
 
     return deco
@@ -963,7 +1104,11 @@ def compile_type_validator(tp: Any):
 
     def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
         if data is None and _union_args(tp):  # a body that is null or wasn't sent, not a null inside one
-            return _validate_union(None, tp, list(loc_prefix), fi=fi)
+            inside = _IN_UNION.set(True)  # ``validate_annotated`` doesn't refuse a null that is taken without it
+            try:
+                return _validate_union(None, tp, list(loc_prefix), fi=fi)
+            finally:
+                _IN_UNION.reset(inside)
         token = _TRIED.set(_Tried()) if _TRIED.get() is None else None
         try:
             return validate_value("body", data, tp, fi, loc=list(loc_prefix))
@@ -1003,6 +1148,16 @@ def _discriminator_tags_for_arg(arg: Any, discriminator: str) -> list[Any]:
 
 
 def _validate_union(val: Any, tp: Any, loc: list[Any], fi: Optional[FieldInfo] = None):
+    if _checks_annotated(loc):
+        members = [a for a in _union_args(tp) if a is not type(None)]
+        if len(members) > 1:
+            token = _IN_UNION.set(True)
+            try:
+                return _validate_union(val, tp, loc, fi=fi)
+            finally:
+                _IN_UNION.reset(token)
+        if fi is not None and members and get_origin(members[0]) is Annotated and _plain_inside(members[0]) is not None:
+            return validate_value("union", val, members[0], fi, loc=loc)  # the limits outside count as well
     if fi is None and get_origin(tp) is Annotated:
         _, fi = _split_annotated(tp)
         tp = unwrap_optional(tp)
@@ -1280,6 +1435,17 @@ def _with_type_validators(hooks: dict[str, list[Any]], name: str, val: Any, tp: 
 
 def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc: Optional[list[Any]] = None, hooks: bool = True):
     path = list(loc or [name])
+    # ``Annotated[int, ...]`` inside a list, dict or ``Optional``, or on a dataclass or typed dict
+    # field, isn't checked unless the app asks with ``validate_annotated=True``: checking it by default
+    # would start refusing requests that are accepted today. It covers plain values in a JSON body, and
+    # hands them on as sent. Replies, text values and unions of several types are left as they are.
+    if _CHECK_ANNOTATED.get() and get_origin(tp) is Annotated and _checks_annotated(path):
+        wrapped = _plain_inside(tp)
+        if wrapped is not None:
+            _check_annotated(name, val, wrapped[0], wrapped[1], path)
+            if fi is not None:  # ``Optional[Annotated[int, field(ge=1)]] = field(le=10)`` has both limits
+                _check_annotated(name, val, wrapped[0], fi, path)
+            return val
     if hooks and _TYPE_VALIDATORS and isinstance(tp, type):
         typed = _TYPE_VALIDATORS.get(tp)
         if typed:
@@ -1698,6 +1864,8 @@ def _validate_typed_dict(val: Any, tp: Any, loc: list[Any]):
             if k in required:
                 _validation_error([*loc, k], "Field required", "value_error.missing")
             continue
+        if _checks_annotated(loc):
+            ann = _key_type(ann)
         out[k] = validate_value(k, val[k], ann, None, loc=[*loc, k])
     return out
 
@@ -1728,7 +1896,11 @@ def _validate_dataclass(val: Any, tp: Any, loc: list[Any]):
                 kwargs[f.name] = f.default_factory()
                 continue
             _validation_error([*loc, f.name], "Field required", "value_error.missing")
-        kwargs[f.name] = validate_value(f.name, val[f.name], hints.get(f.name, f.type), None, loc=[*loc, f.name])
+        hint = hints.get(f.name, f.type)
+        if val[f.name] is None and f.default is None and get_origin(hint) is Annotated:
+            kwargs[f.name] = None  # null for ``Annotated[int, ...] = None`` says "no value"
+            continue
+        kwargs[f.name] = validate_value(f.name, val[f.name], hint, None, loc=[*loc, f.name])
     if not hasattr(tp, "__post_init__"):
         return tp(**kwargs)
     try:

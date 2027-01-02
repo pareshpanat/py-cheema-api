@@ -214,6 +214,16 @@ will notice a change.
   `/actuator/env`, lists in audit events, and errors about wrong settings. A request can't forge a log
   line or a metric.
 
+**New setting**
+
+- `Cheema(validate_annotated=True)` checks `Annotated[...]` values of a JSON body inside a list,
+  dict or `Optional`, and on dataclass and `TypedDict` fields, such as the numbers in
+  `list[Annotated[int, field(ge=1)]]`. It is off by default, and they are then accepted as sent, as in
+  earlier releases. Turning it on refuses wrong values with a `422`, so try your clients first.
+  [What it covers](docs/api-reference.md#stricter-options).
+- `cheema security` and the production startup check warn about routes that take such values without
+  checking them (`annotated_not_validated`). It is a warning only, and the app starts.
+
 **Fixed**
 
 - **Behind a path prefix:** routes, docs, static files, mounts, MCP and WebSockets answer under

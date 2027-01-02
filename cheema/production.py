@@ -255,17 +255,25 @@ def _route_is_covered(app: Any, route: Any, policy: SecurityPolicy) -> bool:
     return any(_is_auth_call(c) for c in _route_calls(route))
 
 
-def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
-    """The types a JSON body of this route is checked against, by the handler and by its dependencies."""
+def _json_body_types(app: Any, route: Any, *, json_only: bool = False) -> Iterator[Any]:
+    """The types a JSON body of this route is checked against, by the handler and by its dependencies.
+
+    ``json_only`` leaves out bodies declared with another ``media_type``, a form say.
+    """
     from .coerce import is_body_type, is_model_type, strip_type
     from .deps import callable_plan
+
+    def skip(spec: Any) -> bool:
+        declared = getattr(spec.param, "media_type", None) if json_only and spec.kind == "param" else None
+        essence = (declared or "").split(";")[0].strip().lower() or "application/json"
+        return not (essence == "application/json" or essence.endswith("+json"))
 
     names = route.request_body_param_names or {route.request_body_param_name}
     pending: list[Any] = []
     for spec in route.param_specs or ():
         if spec.kind == "dep":
             pending.append(spec.dep.call)
-        elif spec.name in names:
+        elif spec.name in names and not (len(names) == 1 and skip(spec)):  # with several, the request's own type decides
             yield spec.annotation
     seen: set[int] = set()
     while pending:
@@ -275,6 +283,7 @@ def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
         if id(call) in seen:
             continue
         seen.add(id(call))
+        lead = None  # a dependency reads the body once, as its first ``Body()`` says
         for spec in callable_plan(call):
             if spec.kind == "dep":
                 pending.append(spec.dep.call)
@@ -284,9 +293,21 @@ def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
                 and spec.name not in route.path_param_names and is_body_type(spec.annotation)
             )
             marked_body = app.validate_dependency_bodies and spec.kind == "param" and spec.param.source == "body"
-            if model_body or marked_body:
+            if marked_body and lead is None:
+                lead = spec
+            if (model_body or marked_body) and not skip(lead if marked_body else spec):
                 base = strip_type(spec.annotation)
                 yield base if isinstance(base, type) and is_model_type(base) else spec.annotation
+
+
+def _accepts_unchecked_values(app: Any, route: Any, memo: dict[type, bool]) -> bool:
+    """Whether the route's JSON body has ``Annotated`` values that only ``validate_annotated=True`` checks."""
+    from .models import unchecked_annotated
+
+    try:
+        return any(unchecked_annotated(tp, memo) for tp in _json_body_types(app, route, json_only=True))
+    except Exception:  # a type the walk can't follow: this is only a notice
+        return False
 
 
 def _loses(marker: Any, info: Any, has_default: bool) -> bool:
@@ -544,6 +565,21 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
             "write the limit on the model field with field(), such as field(ge=1)",
             ignored,
         )
+    if not app.validate_annotated:
+        memo: dict[type, bool] = {}
+        loose = [
+            f"{r.method} {r.path}  ({getattr(r.handler, '__qualname__', r.name)})"
+            for r in app._routes
+            if not r.internal and r.method != "WS" and _accepts_unchecked_values(app, r, memo)
+        ]
+        if loose:
+            add(
+                "annotated_not_validated",
+                "warning",
+                f"{len(loose)} route(s) take Annotated values in the body that aren't checked, so wrong values reach the handler",
+                "pass Cheema(validate_annotated=True). Requests with wrong values are then refused with 422, so try your clients first",
+                loose,
+            )
     if not _has_middleware(app, RateLimitMiddleware):
         add(
             "no_rate_limit",

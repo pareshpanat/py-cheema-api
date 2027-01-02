@@ -97,7 +97,9 @@ from .logs import (
 )
 from .middleware import MiddlewareStack
 from .models import (
+    _CHECK_ANNOTATED,
     _REPLY,
+    _TEXT_BODY,
     FieldInfo,
     Model,
     compile_model_validator,
@@ -827,7 +829,7 @@ def _wraps_an_app(mw: Any) -> bool:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: Optional[bool] = None, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False, abandoned_stream_timeout: Optional[float] = 300.0):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: Optional[bool] = None, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, validate_annotated: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False, abandoned_stream_timeout: Optional[float] = 300.0):
         self.router=Router()
         # list[Out], Out | None and other shapes around a model send only the model's fields.
         self.filter_response_containers = bool(filter_response_containers)
@@ -845,6 +847,7 @@ class Cheema:
         self.abandoned_stream_timeout = abandoned_stream_timeout
         self._abandoned: dict[Any, _Abandoned] = {}  # streams that run on without a client, oldest first
         self.validate_dependency_bodies = bool(validate_dependency_bodies)
+        self.validate_annotated = bool(validate_annotated)
         self.reject_unknown_results = bool(reject_unknown_results)
         self.strict_json = bool(strict_json)
         self.method_not_allowed = bool(method_not_allowed)
@@ -3424,9 +3427,17 @@ class Cheema:
         encoders, outer_encoders = self._json_encoders or None, APP_ENCODERS.get()
         if encoders is not outer_encoders:
             APP_ENCODERS.set(encoders)
+        # Set for this app alone: a mounted or nested app without the option keeps its own behaviour.
+        outer_checks, outer_text = _CHECK_ANNOTATED.get(), _TEXT_BODY.get()
+        if self.validate_annotated or outer_checks:
+            _CHECK_ANNOTATED.set(self.validate_annotated)
+            _TEXT_BODY.set(False)  # an earlier request on the connection may have sent a form
         try:
             await self._asgi_app(scope, receive, send)
         finally:
+            if self.validate_annotated or outer_checks:
+                _CHECK_ANNOTATED.set(outer_checks)
+                _TEXT_BODY.set(outer_text)
             if encoders is not outer_encoders:
                 APP_ENCODERS.set(outer_encoders)
             if nested and principal is not None:  # with none, the audit log names the user of the tool call
