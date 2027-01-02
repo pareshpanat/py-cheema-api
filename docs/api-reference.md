@@ -202,7 +202,7 @@ Route decorator extras are available on HTTP methods and `route(...)`:
 
 `mount()`, `mount_host()`, `add_actuator()`, `add_status_route()`, `add_mcp()` and `docs_auth=` take a gate: a function that says who may pass.
 
-- It may be a plain or an async function. One parameter gets the `Request`, and may be left out; parameters with `Depends()`, `Security()`, `Header()` and the like are filled in as on a route. It may also `yield` its answer; the code after the `yield` runs before the app behind the gate does. `Depends(...)` or `Security(..., scopes=[...])` can be passed as the gate itself.
+- It may be a plain or an async function. One parameter gets the `Request`; only a gate with `Depends()` and the like can do without it. Parameters with `Depends()`, `Security()`, `Header()` and the like are filled in as on a route. It may also `yield` its answer; the code after the `yield` runs before the app behind the gate does. `Depends(...)` or `Security(..., scopes=[...])` can be passed as the gate itself.
 - `False` refuses with 401, a raised `HTTPError` is sent as that error, and a `Response`, such as a redirect, is sent as it is.
 - A built-in sign-in helper, such as `jwt_auth(...)`, `bearer_auth(auto_error=False)` or `require_roles(...)`, refuses when it finds nobody. So does a gate that returns `None` after such a helper in its `Depends()` found nobody.
 - Any other value lets the request in. That includes the `None` of a function of your own, so return `False` to refuse.
@@ -521,7 +521,7 @@ Property:
 - On `POST`, `PUT`, `PATCH` and `DELETE`, a required `dict`, a list of models or a union of models comes from the body, and so does a model in a dependency. `item: Item | None = None` is read from the query string: write `item: Item = None` for a body that may be left out.
 - A `422` lists every bad input it found. Dependencies don't run for a request whose parameters before them are already bad.
 - `Header(alias="X_Token")` reads `X-Token`, or `X_Token` if only that is sent.
-- A default that is a list, dict or set is copied for each request.
+- A default that is a list, dict, set, dataclass or model is copied for each request, except one with over 1,000 values, one whose class is your own kind of dict or list, and that of a parameter whose name starts with `_`.
 - `request: MyRequest` works for a subclass of `Request` that only adds methods and properties.
 - `tasks: BackgroundTasks` and `tasks.add_task(fn, *args)` run work after the reply is sent. An error there can't change the reply, which has gone, so log it in the task.
 

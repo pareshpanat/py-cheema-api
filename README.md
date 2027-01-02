@@ -153,8 +153,9 @@ Documentation: https://pycheemaapi.devconsole.org/
 ### v1.5.3
 
 The last 1.5.x release. The features of all releases were tested again, most of them on running
-servers and with options combined, and this fixes most of the bugs that turned up. Upgrade: several of
-them are security holes. Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
+servers and with options combined, and the bugs that turned up are fixed here, apart from a few whose
+fix would change working apps: those wait for 2.0.0. Upgrade: several of the bugs are security holes.
+Read [Upgrading from 1.5.2](#upgrading-from-152) first, because some apps
 will notice a change.
 
 **Security: sign-in and access**
@@ -182,7 +183,7 @@ will notice a change.
 - A database connection never goes to another request while a query that a timeout cut off still runs
   on it.
 - `@cached` on methods, `cache=` routes with `vary=`, and `ResponseCacheMiddleware` with a custom
-  `key_func` no longer mix up callers. Pages that start or change a session, or hold a CSRF token,
+  `key_func` no longer mix up callers, agents calling such routes as MCP tools included. Pages that start or change a session, or hold a CSRF token,
   aren't cached.
 - Undeclared fields are left out of a reply in more shapes: inside tuples, sets, mappings and generic
   models, in pydantic objects, and in rows and events of streams. `response_model_exclude` and the
