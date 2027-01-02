@@ -101,6 +101,14 @@ def _change_session(scope: dict, data: dict, *, dirty: bool = True, clear: bool 
         scope["cheema.session_rotate"] = rotate
 
 
+def session_as_text(data: dict) -> Optional[str]:
+    """What a session holds, to see later whether it was changed. ``None`` if that can't be told."""
+    try:
+        return json.dumps(data, default=repr)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
 def note_csrf_read(scope: dict) -> None:
     """Remember that this reply may hold the visitor's CSRF token, so no cache keeps it for others."""
     state = scope.get("cheema.session_state")
@@ -741,6 +749,8 @@ class Request:
     def session(self) -> Dict[str, Any]:
         state = session_state(self.scope)
         if state is not None:
+            if state.get("look_for_changes") and "before" not in state:
+                state["before"] = session_as_text(state["data"])
             return state["data"]
         data = self.scope.setdefault("cheema.session", {})
         if not isinstance(data, dict):

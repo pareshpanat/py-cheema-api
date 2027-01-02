@@ -19,7 +19,7 @@ from .annotations import signature
 from .cache import MemoryCache
 from .logs import log_event
 from .problem import raw_error_body
-from .request import session_state, share_session
+from .request import session_as_text, session_state, share_session
 from .security import api_key_headers
 
 HTTPMiddleware = Callable[..., Awaitable[Any]]
@@ -1077,6 +1077,8 @@ class SessionMiddleware:
         return "; ".join(bits).encode("latin1")
 
     def __call__(self, app: ASGIApp):
+        told = False  # that a change was lost; said once
+
         async def load(scope) -> bool:
             """Put the session into the scope. Says whether the backend had one for the cookie."""
             token = self._cookie_value(scope.get("headers"))
@@ -1092,7 +1094,7 @@ class SessionMiddleware:
             state = scope.get("cheema.session_state")
             if state is None or "data" in state:  # CSRFMiddleware makes an empty one, when it runs first
                 state = scope["cheema.session_state"] = {}
-            state.update(data=data, dirty=False, clear=False, rotate=False, csrf_new=False, changes=0)
+            state.update(data=data, dirty=False, clear=False, rotate=False, csrf_new=False, changes=0, look_for_changes=not told)
             share_session(scope, state)
             return bool(loaded)
 
@@ -1129,6 +1131,7 @@ class SessionMiddleware:
             had_data = await load(scope)
 
             async def send_wrapper(msg):
+                nonlocal told
                 if msg.get("type") == "http.response.start":
                     headers = list(msg.get("headers", []))
                     state = session_state(scope)
@@ -1141,6 +1144,12 @@ class SessionMiddleware:
                         cookie_val = await save(scope, state, had_data)
                         if cookie_val is not None:
                             headers.append((b"set-cookie", self._build_set_cookie(cookie_val, clear=False)))
+                    elif not told and "before" in state and session_as_text(state["data"]) != state["before"]:
+                        told = True
+                        log_event(
+                            "session.change_lost", level=30, route=scope.get("cheema.route"),
+                            message="request.session was changed in place, which isn't saved: use set_session_value() or set_session()",
+                        )
                     msg = dict(msg)
                     msg["headers"] = headers
                 await send(msg)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -400,3 +401,57 @@ def test_half_a_surrogate_pair_can_be_kept_in_a_session():
     client = TestClient(app)
     assert client.post("/").status_code == 200
     assert client.get("/").status_code == 200
+
+
+def _session_app(**options):
+    app = Cheema()
+    app.use_asgi(SessionMiddleware(secret_key="s" * 40, **options))
+
+    @app.get("/change")
+    async def change(req: Request):
+        req.session["cart"] = ["a"]
+        return "ok"
+
+    @app.get("/nested")
+    async def nested(req: Request):
+        req.session["kept"].append("b")
+        return "ok"
+
+    @app.get("/saved")
+    async def saved(req: Request):
+        kept = req.session.get("kept", [])
+        kept.append("b")
+        req.set_session_value("kept", kept)
+        return req.session
+
+    @app.get("/read")
+    async def read(req: Request):
+        return req.session
+
+    @app.get("/odd")
+    async def odd(req: Request):
+        req.session[("a", 1)] = object()
+        return "ok"
+
+    return app
+
+
+@pytest.mark.parametrize("server_side", [False, True])
+@pytest.mark.parametrize("path", ["/change", "/nested"])
+def test_a_session_changed_in_place_is_not_saved_and_that_is_logged_once(server_side, path, caplog):
+    client = TestClient(_session_app(**({"backend": MemorySessionBackend()} if server_side else {})))
+    with caplog.at_level(logging.WARNING):
+        client.get("/saved")
+        client.get("/read")
+        assert not [r for r in caplog.records if getattr(r, "event", "") == "session.change_lost"]
+        for _ in range(3):
+            assert client.get(path).text == "ok"
+    told = [r for r in caplog.records if getattr(r, "event", "") == "session.change_lost"]
+    assert len(told) == 1 and "set_session_value()" in told[0].getMessage()
+    assert told[0].route == path
+
+
+def test_a_session_value_that_cannot_be_compared_is_no_error(caplog):
+    client = TestClient(_session_app())
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/odd").text == "ok"
