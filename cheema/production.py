@@ -289,6 +289,16 @@ def _json_body_types(app: Any, route: Any) -> Iterator[Any]:
                 yield base if isinstance(base, type) and is_model_type(base) else spec.annotation
 
 
+def _accepts_unchecked_values(app: Any, route: Any, memo: dict[type, bool]) -> bool:
+    """Whether the route's JSON body has ``Annotated`` values that only ``validate_annotated=True`` checks."""
+    from .models import unchecked_annotated
+
+    try:
+        return any(unchecked_annotated(tp, memo) for tp in _json_body_types(app, route))
+    except Exception:  # a type the walk can't follow: this is only a notice
+        return False
+
+
 def _loses(marker: Any, info: Any, has_default: bool) -> bool:
     """Whether a marker in ``Annotated`` says something about a model field that ``info``, its ``field()``, doesn't."""
     if marker.source == "file":  # says where a form model takes the file from
@@ -544,6 +554,21 @@ def security_findings(app: Any, policy: Optional[SecurityPolicy] = None) -> list
             "write the limit on the model field with field(), such as field(ge=1)",
             ignored,
         )
+    if not app.validate_annotated:
+        memo: dict[type, bool] = {}
+        loose = [
+            f"{r.method} {r.path}  ({getattr(r.handler, '__qualname__', r.name)})"
+            for r in app._routes
+            if not r.internal and r.method != "WS" and _accepts_unchecked_values(app, r, memo)
+        ]
+        if loose:
+            add(
+                "annotated_not_validated",
+                "warning",
+                f"{len(loose)} route(s) take Annotated values in the body that aren't checked, so wrong values reach the handler",
+                "pass Cheema(validate_annotated=True). Requests with wrong values are then refused with 422, so try your clients first",
+                loose,
+            )
     if not _has_middleware(app, RateLimitMiddleware):
         add(
             "no_rate_limit",

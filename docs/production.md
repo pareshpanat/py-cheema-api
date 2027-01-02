@@ -68,6 +68,7 @@ Warnings:
 | `no_rate_limit` | no `RateLimitMiddleware` |
 | `session_cookie_not_secure` | `SessionMiddleware` without `https_only=True` |
 | `field_marker_ignored` | a model field is written with `Body()`, `Query()` or the like, whose limits, alias and "required" a model doesn't apply; use `field()` |
+| `annotated_not_validated` | a JSON body route has `Annotated` values that are only checked with `Cheema(validate_annotated=True)` |
 | `debug_logging` | the `cheema` logger is at `DEBUG`, which can write request data to logs |
 | `actuator_details_public` | `add_actuator(show_details="always")` |
 | `mount_without_auth` | only with `deny_by_default=True`: a mounted app has no `auth=` gate |
