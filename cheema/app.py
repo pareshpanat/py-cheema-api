@@ -400,10 +400,11 @@ _KEEPS_CONNECTION = 30.0
 class _Abandoned:
     """A stream that runs on after its client has left."""
 
-    __slots__ = ("loop", "stop", "timer")
+    __slots__ = ("loop", "route", "stop", "timer")
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, stop: Callable[[], None]):
+    def __init__(self, loop: asyncio.AbstractEventLoop, route: Any, stop: Callable[[], None]):
         self.loop = loop
+        self.route = route
         self.stop = stop
         self.timer: Optional[asyncio.TimerHandle] = None
 
@@ -3656,9 +3657,7 @@ class Cheema:
                 wanted = True
         if wanted is None:
             wanted = self.stop_streams_on_disconnect
-            runs_on = wanted is None or (wanted and not whole)
-        else:
-            runs_on = False
+        runs_on = wanted is None or (wanted and not whole)
         # A quiet event stream sends only pings, so nothing else would ever end it once its client
         # has gone. It is also ended, quiet that long, once the server is told to stop.
         pings = 0.0
@@ -3749,24 +3748,23 @@ class Cheema:
         if slot is not None:
             slot.release()
         loop = asyncio.get_running_loop()
-        route = req.scope.get("cheema.route")
-        self._abandoned[entry] = run = _Abandoned(loop, stop)
+        self._abandoned[entry] = run = _Abandoned(loop, req.scope.get("cheema.route"), stop)
         resp._pace = _pace(self._abandoned, not hasattr(getattr(resp, "content", None), "__aiter__"))
         limit = self.abandoned_stream_timeout
         if limit is not None and limit > 0:
             if req.scope.get("cheema.reply_keeps_connection"):  # others may be waiting for it
                 limit = min(limit, _KEEPS_CONNECTION)
-            run.timer = loop.call_later(limit, self._stop_abandoned, entry, route, f"its client left {limit:g} seconds ago")
+            run.timer = loop.call_later(limit, self._stop_abandoned, entry, f"its client left {limit:g} seconds ago")
         if len(self._abandoned) > max(self._max_concurrency, _MIN_ABANDONED):
-            self._stop_abandoned(next(iter(self._abandoned)), route, "too many streams run on without a client")
+            self._stop_abandoned(next(iter(self._abandoned)), "too many streams run on without a client")
 
-    def _stop_abandoned(self, entry: Any, route: Any, why: str) -> None:
+    def _stop_abandoned(self, entry: Any, why: str) -> None:
         run = self._not_abandoned(entry)
         if run is None:
             return
-        if route not in self._warned_streams:
-            self._warned_streams.add(route)
-            log_event("stream.stopped", level=30, route=route, reason=why)
+        if run.route not in self._warned_streams:
+            self._warned_streams.add(run.route)
+            log_event("stream.stopped", level=30, route=run.route, reason=why)
         with suppress(RuntimeError):  # its event loop, if not this one, is closed
             run.loop.call_soon_threadsafe(run.stop)
 

@@ -683,3 +683,44 @@ def test_a_file_is_sent_whole_if_a_middleware_says_disconnect_straight_after_the
     asyncio.run(app({"type": "http", "method": "GET", "path": "/file", "query_string": b"", "headers": []}, receive, send))
     assert size == 5_000_000
     assert app._sem._value == 200 and not app._abandoned
+
+
+def test_the_log_names_the_route_whose_stream_was_stopped(monkeypatch, caplog):
+    monkeypatch.setattr(app_module, "_MIN_ABANDONED", 1)
+    app = streams_app([], slots=1)
+
+    async def main():
+        first, = await leave(app, "/stream", 1)
+        await asyncio.sleep(0.06)
+        second, = await leave(app, "/silent", 1)
+        await asyncio.wait_for(first, 3)
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(main())
+    assert [r.route for r in caplog.records if getattr(r, "event", "") == "stream.stopped"] == ["/stream"]
+    assert app._sem._value == 1
+
+
+def test_a_reply_that_asks_to_be_stopped_but_sends_its_own_way_gives_its_slot_back():
+    app = Cheema(max_concurrency=1, abandoned_stream_timeout=0.1)
+    closed: list = []
+
+    class Own(StreamingResponse):
+        stop_on_disconnect = True
+
+        async def send(self, send):
+            await super().send(send)
+
+    async def endless():
+        try:
+            while True:
+                yield "x"
+                await asyncio.sleep(0.005)
+        finally:
+            closed.append(app._sem._value)
+
+    app.get("/own")(lambda: Own(endless()))
+    asyncio.run(asyncio.wait_for(call(app, "/own", leave_after=0.01), 3))
+    assert closed == [1]
