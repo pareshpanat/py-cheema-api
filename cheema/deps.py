@@ -1055,7 +1055,8 @@ def _extract_scopes_from_claims(value: Any):
         return {s for s in raw.split() if s}
     raw2 = get("scopes")
     if isinstance(raw2, (list, tuple, set, frozenset)):
-        return {str(s) for s in raw2}
+        # A scope may be an Enum member, whose text is "Scope.READ".
+        return {str(s) for s in raw2} | {str(s.value) for s in raw2 if isinstance(s, Enum)}
     return set()
 
 class _CheckedByCaller(Depends):

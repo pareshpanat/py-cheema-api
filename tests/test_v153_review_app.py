@@ -1,5 +1,6 @@
 """What the fixes of the app, its gates and its replies must leave working."""
 import asyncio
+from enum import Enum
 
 import pytest
 
@@ -162,9 +163,12 @@ def test_scopes_of_a_user_object_count():
     def write(user=Security(me, scopes=["write"])):
         return "ok"
 
+    class Scope(str, Enum):
+        READ = "read"
+
     client = TestClient(app)
     assert client.get("/read").status_code == 200
     assert client.get("/write").status_code == 403
-    for user, status in ((None, 403), (object(), 403), ({"scopes": ("read",)}, 200), ({"scope": "write"}, 403)):
+    for user, status in ((None, 403), (object(), 403), ({"scopes": ("read",)}, 200), ({"scope": "write"}, 403), (User({Scope.READ}), 200)):
         app.dependency_overrides[me] = lambda user=user: user
         assert client.get("/read").status_code == status
