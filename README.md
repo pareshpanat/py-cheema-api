@@ -200,6 +200,8 @@ will notice a change.
   endless streams left open that way took every request slot for good. A stream now gives its slot back
   when its client leaves, and is stopped after 5 minutes if it is still running then
   (`Cheema(abandoned_stream_timeout=...)`). Files are no longer read on for a client that has left.
+- An exception handler that never ends no longer keeps its request slot: after 30 seconds, or
+  `request_timeout` if that is longer, the client gets a plain 500.
 - Requests that could hold up the whole server are answered quickly: long paths on routes with several
   parameters in one part, deeply nested unions, hostile text with `redact_secrets=True`, large form
   headers, ZIP files that lie about their size, long MCP resource addresses.

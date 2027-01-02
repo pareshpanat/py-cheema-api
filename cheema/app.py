@@ -385,6 +385,8 @@ def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:
     return check
 
 
+# How long an exception handler may take, if ``request_timeout`` is less.
+_ERROR_HANDLER_TIMEOUT = 30.0
 # How long a stream runs before the app looks whether its client is still there.
 _LOOK_AFTER = 0.25
 # From what size on the app watches whether the client of a file is still there.
@@ -2854,6 +2856,20 @@ class Cheema:
                     sys.stderr.write(_redact_text(text) if self._redact_secrets else text)
 
     async def _error_reply(self, req: Request, exc: Exception) -> Response:
+        """The reply to an error, also when the exception handler for it never ends: it would keep
+        its request slot, and enough such errors would take them all."""
+        limit = self.request_timeout
+        clock = asyncio.timeout(max(limit, _ERROR_HANDLER_TIMEOUT) if limit is not None and limit > 0 else None)
+        try:
+            async with clock:
+                return await self._handled_error(req, exc)
+        except TimeoutError as raised:
+            if not clock.expired():
+                raise
+            self._log_unhandled(req, raised)
+            return self._error_response(500, "Internal Server Error", req.path)
+
+    async def _handled_error(self, req: Request, exc: Exception) -> Response:
         """The reply to an error. One that an exception handler raises itself is answered too."""
         try:
             return await self._handle_exception(req, exc)

@@ -488,6 +488,29 @@ def test_a_stream_that_keeps_a_database_connection_gives_it_back_sooner(monkeypa
     assert set(first) == set(second) == {ord("1")}
 
 
+@pytest.mark.parametrize("timeout", [0.05, None])
+def test_an_exception_handler_that_never_ends_does_not_keep_its_slot(monkeypatch, timeout):
+    monkeypatch.setattr(app_module, "_ERROR_HANDLER_TIMEOUT", 0.1)
+    app = Cheema(max_concurrency=1, request_timeout=timeout)
+
+    @app.exception_handler(ValueError)
+    async def handler(req, exc):
+        await asyncio.sleep(3600 if timeout else 0.2)
+        return JSONResponse({"handled": True}, status=400)
+
+    @app.get("/x")
+    async def x():
+        raise ValueError("x")
+
+    async def main():
+        for _ in range(2):
+            out: list = []
+            await asyncio.wait_for(call(app, "/x", out=out), 3)
+            assert out[0]["status"] == (500 if timeout else 400)
+
+    asyncio.run(main())
+
+
 def test_plain_content_that_blocks_leaves_most_of_the_time_to_others_once_its_client_left():
     app = Cheema()
 
