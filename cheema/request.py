@@ -7,7 +7,7 @@ import math
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from tempfile import SpooledTemporaryFile
 from typing import Any, AsyncIterator, Dict, Optional
 from urllib.parse import parse_qs
@@ -660,6 +660,7 @@ class Request:
     _form_multi: Optional[Dict[str, list[Any]]] = None
     multipart_limits: Optional[dict[str, int]] = None
     _form_streamed: bool = False
+    _route: Any = field(default=None, repr=False, compare=False)  # the route that is answering
 
     @property
     def method(self)->str: return self.scope["method"]

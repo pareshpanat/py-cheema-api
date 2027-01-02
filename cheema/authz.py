@@ -160,8 +160,11 @@ def _make_check(
                 )
             detail: dict[str, Any] = {"required": list(wanted), "mode": "any" if any_of else "all"}
             if kind == "scopes" and user is not None:  # the words of every other scope check
-                raise HTTPError(status, "Insufficient scope" if status == 403 else "Forbidden", {**detail, "missing": missing})
-            raise HTTPError(status, "Forbidden", detail)
+                refused = HTTPError(status, "Insufficient scope" if status == 403 else "Forbidden", {**detail, "missing": missing})
+            else:
+                refused = HTTPError(status, "Forbidden", detail)
+            refused._required_kind = kind  # so that a retry hint can tell scopes from roles
+            raise refused
         _principal.set(principal)
         return principal
 

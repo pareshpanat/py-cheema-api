@@ -397,6 +397,8 @@ def _build_openapi(app, *, title: str, version: str, schemas: dict[str, Any], na
 
     ensure()
     _install_error_schemas(components, problem_details=problem_details)
+    if getattr(app, "self_healing_errors", False):
+        _document_retry_guidance(components["schemas"], problem_details=problem_details)
     if not components["parameters"]:
         components.pop("parameters", None)
     if not components["securitySchemes"]:
@@ -1024,6 +1026,33 @@ def _install_problem_schemas(schemas: dict[str, Any]):
             ]
         },
     )
+
+def _document_retry_guidance(schemas: dict[str, Any], *, problem_details: bool) -> None:
+    """``Cheema(self_healing_errors=True)``: what a validation error carries beside its errors."""
+    item = {
+        "type": "object",
+        "properties": {
+            "location": {"type": "array", "items": {"oneOf": [{"type": "string"}, {"type": "integer"}]}},
+            "action": {"type": "string"},
+            "hint": {"type": "string"},
+            "constraint": {"type": "object"},
+        },
+        "required": ["location", "action", "hint"],
+    }
+    name = "RetryGuidance"
+    if schemas.setdefault(name, item) != item:  # the app has a model of that name
+        name = "CheemaRetryGuidance"
+        schemas.setdefault(name, item)
+    listed = {"type": "array", "items": {"$ref": f"#/components/schemas/{name}"}}
+    try:
+        if problem_details:
+            target = schemas["HTTPValidationProblem"]["allOf"][1]["properties"]
+        else:
+            target = schemas["HTTPValidationError"]["properties"]["detail"]["properties"]
+    except (KeyError, IndexError, TypeError):  # the app has a model of that name: leave it alone
+        return
+    target["retry_guidance"] = listed
+
 
 def _attach_default_error_responses(operation: dict[str, Any], *, problem_details: bool = False):
     responses = operation.setdefault("responses", {})

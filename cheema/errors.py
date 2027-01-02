@@ -25,11 +25,14 @@ class HTTPError(Exception):
     ``headers`` are added to that response, for example
     ``{"Retry-After": "30"}`` or ``{"WWW-Authenticate": "Bearer"}``. Give a list of pairs to
     send a name more than once. A subclass can set ``headers`` on the class instead.
+    ``retry_guidance`` tells the client how to fix the request; it is sent with the error as
+    given, in place of the hints ``Cheema(self_healing_errors=True)`` would work out.
     """
 
     headers: Optional[Mapping[str, str]] = None
+    retry_guidance: Optional[list[dict[str, Any]]] = None
 
-    def __init__(self, status:int, message:str='Error', detail=None, *, problem_type: Optional[str] = None, headers: Optional[Union[Mapping[str, str], list[tuple[str, str]]]] = None):
+    def __init__(self, status:int, message:str='Error', detail=None, *, problem_type: Optional[str] = None, headers: Optional[Union[Mapping[str, str], list[tuple[str, str]]]] = None, retry_guidance: Optional[list[dict[str, Any]]] = None):
         super().__init__(message)
         self.status=int(status)
         self.message=str(message)
@@ -37,6 +40,8 @@ class HTTPError(Exception):
         self.problem_type=problem_type
         if headers:
             self.headers = _header_dict(headers)
+        if retry_guidance is not None:
+            self.retry_guidance = retry_guidance
 
 
 def error_headers(exc: BaseException) -> list[tuple[bytes, bytes]]:

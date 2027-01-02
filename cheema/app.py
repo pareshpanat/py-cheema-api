@@ -35,6 +35,7 @@ from typing import (
 )
 from urllib.parse import parse_qsl, quote, urlencode
 
+from . import guidance
 from .annotations import (
     has_later_names,
     is_unresolved,
@@ -829,7 +830,7 @@ def _wraps_an_app(mw: Any) -> bool:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: Optional[bool] = None, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, validate_annotated: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False, abandoned_stream_timeout: Optional[float] = 300.0):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: Optional[bool] = None, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, validate_annotated: bool = False, self_healing_errors: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False, abandoned_stream_timeout: Optional[float] = 300.0):
         self.router=Router()
         # list[Out], Out | None and other shapes around a model send only the model's fields.
         self.filter_response_containers = bool(filter_response_containers)
@@ -848,6 +849,7 @@ class Cheema:
         self._abandoned: dict[Any, _Abandoned] = {}  # streams that run on without a client, oldest first
         self.validate_dependency_bodies = bool(validate_dependency_bodies)
         self.validate_annotated = bool(validate_annotated)
+        self.self_healing_errors = bool(self_healing_errors)
         self.reject_unknown_results = bool(reject_unknown_results)
         self.strict_json = bool(strict_json)
         self.method_not_allowed = bool(method_not_allowed)
@@ -2820,8 +2822,31 @@ class Cheema:
         if first_exc is not None:
             raise first_exc
 
+    def _retry_guidance(self, req: Request, exc: HTTPError) -> Optional[list[Any]]:
+        """The error's own ``retry_guidance``, else the hints worked out for it when they are on."""
+        given = getattr(exc, "retry_guidance", None)
+        if given is not None or not self.self_healing_errors:
+            return given or None
+        if req.scope.get("cheema.reply_refused"):  # the handler's answer was wrong, not the request
+            return None
+        if isinstance(exc.detail, dict) and "retry_guidance" in exc.detail:  # the app wrote its own
+            return None
+        try:
+            # The route that ran. The path isn't matched again: an agent's tool call is pinned to one.
+            found = guidance.build(req._route, exc, self, req.headers)
+        except Exception:  # a hint must never turn a 4xx into a 500
+            error_logger.warning("Could not work out retry guidance for %s %s", req.method, req.path, exc_info=True)
+            return None
+        if found:
+            log_event("errors.retry_guidance", level=10, status=exc.status, hints=len(found))
+        return found or None
+
     async def _handle_exception(self, req: Request, exc: Exception) -> Response:
+        hints = None
         if isinstance(exc, HTTPError):
+            hints = self._retry_guidance(req, exc)
+            if hints:
+                req.scope["cheema.retry_guidance"] = hints  # for a custom exception handler
             # exception_handler(404): a handler for one status code.
             by_status = self._exception_handlers.get(exc.status)
             if by_status is not None:
@@ -2834,7 +2859,7 @@ class Cheema:
             value = await call_callable(fn, req, exc)
             return self._to_response(value, req=req)
         if isinstance(exc, HTTPError):
-            return self._http_error_reply(req, exc)
+            return self._http_error_reply(req, exc, hints)
         status, message = 500, "Internal Server Error"
         if isinstance(exc, TimeoutError):
             status, message = 408, "Request Timeout"
@@ -2846,17 +2871,28 @@ class Cheema:
             return self._to_response(value, req=req, status_code_override=status)
         return self._error_response(status, message, req.path)
 
-    def _http_error_reply(self, req: Request, exc: HTTPError) -> Response:
+    def _http_error_reply(self, req: Request, exc: HTTPError, hints: Optional[list[Any]] = None) -> Response:
+        if hints is None:
+            hints = self._retry_guidance(req, exc)
         extra = error_headers(exc)
         message, detail = exc.message, exc.detail
         if self._redact_secrets:
             from .llm import redact_value
 
             message, detail = redact_value(message), redact_value(detail)
+            hints = redact_value(hints) if hints else None
         if self._problem_details:
             payload = problem_from_error(exc.status, message, detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
+            if hints:
+                payload["retry_guidance"] = hints
             return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
-        return JSONResponse({"error":message,"detail":detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
+        body = {"error":message,"detail":detail}
+        if hints:
+            if detail is None or isinstance(detail, dict):
+                body["detail"] = {**(detail or {}), "retry_guidance": hints}
+            else:
+                body["retry_guidance"] = hints
+        return JSONResponse(body, status=exc.status, headers=extra, encoders=self._json_encoders)
 
     def _log_unhandled(self, req: Request | WebSocket, exc: BaseException) -> None:
         if error_logger.isEnabledFor(40):
@@ -3003,6 +3039,8 @@ class Cheema:
             req.scope["cheema.route"] = "__unmatched__"
             return await self._refuse(req, 404, "Not Found")
         req.scope["cheema.route"] = route.path if route is not None else req.path
+        if self.self_healing_errors:
+            req._route = route  # what a retry hint describes
         cache_state = None
         response_class: Optional[type] = None
         total = 0
@@ -3089,7 +3127,11 @@ class Cheema:
                 req.scope["cheema.handler_result"] = res
                 if route.validate_response_fn is not None:
                     if not isinstance(res, Response):
-                        res=route.validate_response_fn(res)
+                        try:
+                            res=route.validate_response_fn(res)
+                        except HTTPError:
+                            req.scope["cheema.reply_refused"] = True
+                            raise
                     elif not route.response_model_derived:
                         raise HTTPError(500,"response_model cannot be used with raw Response objects")
                 elif route.response_filter_fn is not None:

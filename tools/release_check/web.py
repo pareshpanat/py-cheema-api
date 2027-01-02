@@ -730,3 +730,72 @@ def check_audit_log_with_several_workers() -> None:
         assert AuditLog([sink], chain_key="k").verify() == []
         assert len(sink.query(limit=1000)) == 200
         sink.close()
+
+
+def check_retry_guidance() -> None:
+    """Retry hints stay with their own request and change no status, under load and with clients leaving"""
+    source = """
+    from cheema import Cheema, HTTPError, Model, Query, Security, field, oauth2_bearer
+
+    class Item(Model):
+        quantity: int = field(ge=1, le=9)
+        note: str = field(max_len=5)
+
+    user = oauth2_bearer("/token", secret="k" * 40)
+    app = Cheema(self_healing_errors=True, validate_annotated=True, redact_secrets=True)
+
+    @app.post("/items")
+    async def items(data: Item):
+        return {"ok": True}
+
+    @app.get("/list")
+    def listing(size: int = Query(ge=1, le=50)):
+        return {"size": size}
+
+    @app.get("/admin")
+    async def admin(me=Security(user, scopes=["admin"])):
+        return {"ok": True}
+
+    @app.get("/own")
+    async def own():
+        raise HTTPError(409, "Busy", retry_guidance=[{"location": ["own"], "action": "wait", "hint": "Try later."}])
+
+    @app.exception_handler(ZeroDivisionError)
+    async def handled(request, exc):
+        raise HTTPError(422, "Validation Error", {"errors": []})
+
+    @app.get("/broken")
+    async def broken():
+        return 1 / 0
+    """
+    good = {"quantity": 2, "note": "ok"}
+    cases = [
+        ("POST", "/items", good, 200, None),
+        ("POST", "/items", {"quantity": 0, "note": "ok"}, 422, [["body", "quantity"]]),
+        ("POST", "/items", {"quantity": 2, "note": "far too long"}, 422, [["body", "note"]]),
+        ("POST", "/items", {"note": "ok"}, 422, [["body", "quantity"]]),
+        ("GET", "/list?size=7", None, 200, None),
+        ("GET", "/list?size=99", None, 422, [["query", "size"]]),
+        ("GET", "/list", None, 422, [["query", "size"]]),
+        ("GET", "/admin", None, 401, [["header", "authorization"]]),
+        ("GET", "/own", None, 409, [["own"]]),
+        ("GET", "/broken", None, 422, None),
+    ]
+
+    def one(server: Server, number: int) -> None:
+        method, path, body, status, where = cases[number % len(cases)]
+        if number % 13 == 0:  # a client that sends and leaves
+            open_stream(server.url + path, method, headers={"content-type": "application/json"}, body=b'{"quantity": 0}').close()
+            return
+        reply = server.request(path, method, json=body)
+        assert reply.status == status, (path, body, reply.status, reply.body)
+        answer = reply.json()
+        hints = answer.get("retry_guidance") or (answer.get("detail") or {}).get("retry_guidance") if isinstance(answer, dict) else None
+        got = [h["location"] for h in hints] if hints else None
+        assert got == where, (path, body, answer)
+
+    with start_server(source) as server:
+        with ThreadPoolExecutor(max_workers=100) as pool:
+            list(pool.map(lambda n: one(server, n), range(4000)))
+        assert server.request("/list?size=1").status == 200
+        assert "Traceback" not in server.errors, server.errors[-3000:]
