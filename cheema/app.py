@@ -425,20 +425,29 @@ class _Slot:
 def _pace(running: Any, plain: bool) -> Callable[[], Any]:
     """What a stream without a client waits on after each chunk. Nothing slows its sending any more,
     so content that never waits would take all the time there is: together they get about a quarter.
-    ``plain`` is content that isn't async, so all the time it takes is taken from others."""
+    Content that waits for something leaves the others their time, and isn't slowed. ``plain`` is
+    content that isn't async, which never lets anyone in."""
+    loop = asyncio.get_running_loop()
     since = time.perf_counter()
     owed = 0.0
+    turn = waited = 0  # equal once the loop has gone round twice: more than a sleep(0) in the content
+
+    def seen(number: int) -> None:
+        nonlocal waited
+        waited = number
 
     async def pace() -> None:
-        nonlocal since, owed
+        nonlocal since, owed, turn
         took = time.perf_counter() - since
-        owed = owed + 3 * took * max(len(running), 1) if plain or took < 0.005 else 0.0
+        owed = owed + 3 * took * max(len(running), 1) if plain or waited != turn else 0.0
         if owed > 0.005:
             pause, owed = owed, 0.0
             await asyncio.sleep(pause)
         else:
             await asyncio.sleep(0)
         since = time.perf_counter()
+        turn += 1
+        loop.call_soon(loop.call_soon, seen, turn)
 
     return pace
 

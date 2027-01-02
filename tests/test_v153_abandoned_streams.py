@@ -28,7 +28,7 @@ def look_soon(monkeypatch):
     monkeypatch.setattr(app_module, "_LOOK_AFTER", 0.02)
 
 
-async def call(app, path, *, leave_after=None, method="GET", headers=(), body=b"", out=None):
+async def call(app, path, *, leave_after=None, leave_at=None, method="GET", headers=(), body=b"", out=None):
     """Call ``app`` as a server does. Once the client has left, sending neither fails nor waits."""
     sent = [] if out is None else out
     left = asyncio.Event()
@@ -42,6 +42,8 @@ async def call(app, path, *, leave_after=None, method="GET", headers=(), body=b"
 
     async def send(message):
         sent.append(message)
+        if len(sent) == leave_at:
+            left.set()
 
     scope = {"type": "http", "method": method, "path": path, "query_string": b"", "headers": list(headers)}
     if leave_after is not None:
@@ -441,7 +443,7 @@ def test_a_big_file_is_not_read_on_for_a_client_that_left(tmp_path, static, monk
 
     whole = asyncio.run(call(app, "/files/big.bin" if static else "/file"))
     assert len(whole) == 40_000_000
-    part = asyncio.run(call(app, "/files/big.bin" if static else "/file", leave_after=0))
+    part = asyncio.run(call(app, "/files/big.bin" if static else "/file", leave_at=100))
     assert len(part) < 20_000_000
     assert ran == ([] if static else [1, 1])
 
@@ -534,3 +536,34 @@ def test_plain_content_that_blocks_leaves_most_of_the_time_to_others_once_its_cl
         return free
 
     assert asyncio.run(main()) > 0.3
+
+
+@pytest.mark.parametrize("pause", ["sleep", "queue"])
+def test_many_streams_that_wait_for_their_content_finish_as_soon_as_with_a_client(pause):
+    """Such as the words of a language model: they come in bursts, a few milliseconds apart."""
+    app = Cheema()
+    done: list = []
+
+    @app.get("/chat")
+    async def chat():
+        async def words():
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
+            for n in range(60):
+                if pause == "queue":
+                    loop.call_later(0.002, queue.put_nowait, n)
+                    await queue.get()
+                else:
+                    await asyncio.sleep(0.002)
+                yield str(n)
+            done.append(1)
+
+        return StreamingResponse(words())
+
+    async def main():
+        started = time.perf_counter()
+        await asyncio.wait_for(asyncio.gather(*(call(app, "/chat", leave_after=0) for _ in range(50))), 20)
+        return time.perf_counter() - started
+
+    assert asyncio.run(main()) < 3  # held up, each of the 3000 chunks would wait a good part of a second
+    assert len(done) == 50
