@@ -318,7 +318,8 @@ class SQLiteDatabase(ThreadedDatabase):
 
     def _can_interrupt(self, link: Link) -> bool:
         # interrupt() stops everything on the connection, and until all of it has ended also what starts next.
-        return not self._readers and all(cur is link.target for cur in link.cursors)
+        # A cursor of ``raw`` may be open without our knowing, also one of an earlier request that failed.
+        return not (self._readers or link.raw_read or link.raw_seen) and all(cur is link.target for cur in link.cursors)
 
     def _detach(self, link: Link, cur: Any) -> Link:
         reader = Link(_Reader(cur, self._readers))

@@ -113,7 +113,7 @@ def _close_unused(call: concurrent.futures.Future[Any]) -> None:
 class Link:
     """A driver connection with what the pool knows about it. One handle holds it at a time."""
 
-    __slots__ = ("raw", "lock", "turn", "target", "depth", "raw_read", "left", "undo", "stop", "cut", "cursors", "broken", "dirty", "slots", "temp", "switched", "lent")
+    __slots__ = ("raw", "lock", "turn", "target", "depth", "raw_read", "raw_seen", "left", "undo", "stop", "cut", "cursors", "broken", "dirty", "slots", "temp", "switched", "lent")
 
     def __init__(self, raw: Any):
         self.raw = raw
@@ -128,12 +128,14 @@ class Link:
         self.temp: Any = None
         self.switched = False  # transaction() turned the driver's own autocommit off
         self.lent = False  # a streamed reply has it, and another one took its place in the pool
+        self.raw_read = self.raw_seen = False
         self.reset()
 
     def reset(self) -> None:
         self.depth = 0  # transaction() blocks open
         self.dirty = False  # a call failed before its commit, so a transaction may be open
         self.cut = False  # the open transaction() block lost its transaction to a cancelled call
+        self.raw_seen = self.raw_seen or self.raw_read  # some request had ``raw``, and may have left a cursor open
         self.raw_read = False
         self.cursors: list[Any] = []  # of iterate() loops that haven't ended, so neither has their transaction
 

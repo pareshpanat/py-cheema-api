@@ -1,5 +1,6 @@
 """Streamed replies that read a database: slow clients, clients that leave, and what others get meanwhile."""
 import asyncio
+import contextlib
 import gc
 
 import pytest
@@ -379,3 +380,32 @@ def test_nothing_of_a_streamed_reply_stays_with_a_task_that_answers_many(tmp_pat
             return sum(type(thing) is SQLiteConnection for thing in gc.get_objects())
 
     assert asyncio.run(main()) < 10
+
+
+@pytest.mark.parametrize("place", ["memory", "file"])
+def test_a_cut_off_query_spares_what_follows_an_open_cursor_of_raw(tmp_path, place):
+    """SQLite's interrupt lasts until every open statement has ended, a forgotten one too."""
+    app = Cheema()
+    app.add_database(_sqlite(tmp_path, place))
+    kept = []
+
+    @app.get("/left")
+    def left(conn: SQLiteConnection = use_database()):
+        cur = conn.raw.execute(NUMBERS)
+        kept.append((cur, cur.fetchone()))  # as the traceback of a failed request does
+        return "ok"
+
+    @app.get("/cut")
+    async def cut(conn: SQLiteConnection = use_database()):
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await conn.fetch_val(f"SELECT count(*) FROM ({NUMBERS.replace('20000', '500000')})")
+        return "ok"
+
+    @app.get("/one")
+    async def one(conn: SQLiteConnection = use_database()):
+        return await conn.fetch_val("SELECT 1")
+
+    with TestClient(app) as client:
+        assert [client.get(path).status_code for path in ("/left", "/cut", "/one", "/one")] == [200] * 4
+    kept.clear()
