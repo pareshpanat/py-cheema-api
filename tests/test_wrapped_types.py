@@ -794,3 +794,115 @@ def test_nan_on_a_plain_field_with_a_decimal_limit_is_a_422():
     for path, body in cases:
         reply = client.post(path, content=body, headers={"content-type": "application/json"})
         assert reply.status_code == 422, reply.text
+
+
+# -- found in the review of the joined code ------------------------------------------------------
+
+
+def _post(app: Cheema, annotation, raw: bytes, **marker):
+    @app.post("/v")
+    async def v(data: annotation = Body(**marker)):
+        return {"got": repr(data)}
+
+    return TestClient(app).post("/v", content=raw, headers={"content-type": "application/json"})
+
+
+@pytest.mark.parametrize("checks", [False, True])
+def test_a_null_body_gets_the_same_answer_with_and_without_the_option(checks):
+    class A(Model):
+        t: Literal["a"]
+
+    class B(Model):
+        t: Literal["b"]
+
+    tagged = Annotated[Union[Annotated[A, "x"], B, None], field(discriminator="t")]
+    assert _post(Cheema(validate_annotated=checks), tagged, b"null").status_code == 422
+    assert _post(Cheema(validate_annotated=checks), Optional[Annotated[int, field(ge=1)]], b"null").json() == {"got": "None"}
+
+
+@pytest.mark.parametrize("bare, good, bad", [(list, [1, 2], [1, 2, 3]), (dict, {"a": 1}, {"a": 1, "b": 2, "c": 3})])
+def test_the_length_of_a_bare_list_or_dict_is_checked(bare, good, bad):
+    class Data(Model):
+        v: list[Annotated[bare, field(max_items=2)]]
+
+    app = Cheema(validate_annotated=True)
+
+    @app.post("/d")
+    async def d(data: Data):
+        return data
+
+    client = TestClient(app)
+    assert client.post("/d", json={"v": [good]}).json() == {"v": [good]}
+    assert client.post("/d", json={"v": [bad]}).status_code == 422
+
+
+def test_limits_outside_and_inside_count_for_a_body_of_its_own():
+    both = Annotated[Optional[Annotated[int, field(ge=1)]], field(le=10)]
+    assert [_post(Cheema(validate_annotated=True), both, raw).status_code for raw in (b"0", b"1", b"10", b"11")] == [422, 200, 200, 422]
+
+
+@pytest.mark.parametrize("inner", [b"o=1", b"{}"])
+def test_a_call_to_another_app_inside_a_dependency_changes_nothing(inner):
+    other = Cheema(validate_annotated=True)
+
+    @other.post("/other")
+    async def takes(data: dict = Body()):
+        return "ok"
+
+    app = Cheema(validate_annotated=True, validate_dependency_bodies=True)
+
+    async def calls():
+        kind = "application/json" if inner == b"{}" else "application/x-www-form-urlencoded"
+        async with AsyncTestClient(other) as client:
+            assert (await client.post("/other", content=inner, headers={"content-type": kind})).status_code == 200
+
+    async def reads(a: dict = Body(), _=Depends(calls), v: list[Annotated[int, field(ge=1)]] = Body()):
+        return v
+
+    @app.post("/v")
+    async def v(data=Depends(reads)):
+        return "ok"
+
+    client = TestClient(app)
+    assert client.post("/v", json={"a": {}, "v": [0]}).status_code == 422
+    assert client.post("/v", json={"a": {}, "v": [1]}).status_code == 200
+
+
+def test_the_notice_leaves_out_what_the_option_does_not_check():
+    @dataclasses.dataclass
+    class Made:
+        n: int
+        ids: list[Annotated[int, field(gt=0)]] = dataclasses.field(init=False, default_factory=list)
+
+    app = Cheema()
+
+    @app.post("/init")
+    async def init(data: Made):
+        return "ok"
+
+    @app.post("/form")
+    async def form(data: Noted = Body(media_type="application/x-www-form-urlencoded")):
+        return "ok"
+
+    @app.post("/bare")
+    async def bare(data: list[Annotated[list, "numbers"]] = Body()):
+        return "ok"
+
+    @app.post("/custom")
+    async def custom(data: Noted = Body(media_type="application/vnd.api+json")):
+        return "ok"
+
+    assert [item.split("  ")[0] for item in _notice(app)] == ["POST /custom"]
+
+
+def test_with_require_content_type_a_form_cannot_go_around_the_check():
+    app = Cheema(validate_annotated=True, require_content_type=True)
+
+    @app.post("/p")
+    async def p(data: Payload):
+        return "ok"
+
+    client = TestClient(app)
+    assert client.post("/p", json={"code": "long"}).status_code == 422
+    for kind in ("application/x-www-form-urlencoded", "text/plain"):
+        assert client.post("/p", content=b"code=long", headers={"content-type": kind}).status_code == 415

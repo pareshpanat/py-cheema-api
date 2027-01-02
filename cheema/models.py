@@ -201,7 +201,7 @@ def _is_plain(tp: Any, depth: int = 0) -> bool:
     if isinstance(tp, type):
         if tp in _TYPE_VALIDATORS:
             return False
-        return tp in _PLAIN_TYPES or issubclass(tp, Enum)
+        return tp in _PLAIN_TYPES or tp in (list, dict) or issubclass(tp, Enum)
     origin = get_origin(tp)
     args = get_args(tp)
     if origin is Literal:
@@ -227,7 +227,8 @@ def _plain_inside(tp: Any) -> Optional[tuple[Any, Optional[FieldInfo]]]:
     except TypeError:  # it holds something unhashable
         keep = False
     inner, fi = _split_annotated(tp)
-    out = (inner, fi) if _is_plain(inner) else None
+    # Of a bare list or dict only the length can be checked.
+    out = (inner, fi) if _is_plain(inner) and (fi is not None or inner not in (list, dict)) else None
     if keep:
         _PLAIN_INSIDE[tp] = out
     return out
@@ -296,7 +297,7 @@ def _unchecked_in(tp: Any, seen: set[type], memo: dict[type, bool]) -> bool:
         hints = [_key_type(hint) for hint in class_annotations(tp).values()]
     elif is_dataclass(tp):
         annotations = inherited_annotations(tp)
-        hints = [annotations.get(f.name, f.type) for f in dataclass_fields(tp)]
+        hints = [annotations.get(f.name, f.type) for f in dataclass_fields(tp) if f.init]
     else:
         return False
     found = any(_unchecked_in(hint, seen, memo) for hint in hints)
@@ -1102,9 +1103,11 @@ def compile_type_validator(tp: Any):
 
     def validate(data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
         if data is None and _union_args(tp):  # a body that is null or wasn't sent, not a null inside one
-            if _CHECK_ANNOTATED.get() and type(None) in _union_args(tp) and any(get_origin(a) is Annotated for a in _union_args(tp)):
-                return None  # ``Optional[Annotated[int, ...]]`` takes it without the option too
-            return _validate_union(None, tp, list(loc_prefix), fi=fi)
+            inside = _IN_UNION.set(True)  # ``validate_annotated`` doesn't refuse a null that is taken without it
+            try:
+                return _validate_union(None, tp, list(loc_prefix), fi=fi)
+            finally:
+                _IN_UNION.reset(inside)
         token = _TRIED.set(_Tried()) if _TRIED.get() is None else None
         try:
             return validate_value("body", data, tp, fi, loc=list(loc_prefix))
@@ -1144,12 +1147,16 @@ def _discriminator_tags_for_arg(arg: Any, discriminator: str) -> list[Any]:
 
 
 def _validate_union(val: Any, tp: Any, loc: list[Any], fi: Optional[FieldInfo] = None):
-    if _CHECK_ANNOTATED.get() and not _IN_UNION.get() and sum(a is not type(None) for a in _union_args(tp)) > 1:
-        token = _IN_UNION.set(True)
-        try:
-            return _validate_union(val, tp, loc, fi=fi)
-        finally:
-            _IN_UNION.reset(token)
+    if _checks_annotated(loc):
+        members = [a for a in _union_args(tp) if a is not type(None)]
+        if len(members) > 1:
+            token = _IN_UNION.set(True)
+            try:
+                return _validate_union(val, tp, loc, fi=fi)
+            finally:
+                _IN_UNION.reset(token)
+        if fi is not None and members and get_origin(members[0]) is Annotated and _plain_inside(members[0]) is not None:
+            return validate_value("union", val, members[0], fi, loc=loc)  # the limits outside count as well
     if fi is None and get_origin(tp) is Annotated:
         _, fi = _split_annotated(tp)
         tp = unwrap_optional(tp)
@@ -1431,7 +1438,7 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
     # field, isn't checked unless the app asks with ``validate_annotated=True``: checking it by default
     # would start refusing requests that are accepted today. It covers plain values in a JSON body, and
     # hands them on as sent. Replies, text values and unions of several types are left as they are.
-    if get_origin(tp) is Annotated and _checks_annotated(path):
+    if _CHECK_ANNOTATED.get() and get_origin(tp) is Annotated and _checks_annotated(path):
         wrapped = _plain_inside(tp)
         if wrapped is not None:
             _check_annotated(name, val, wrapped[0], wrapped[1], path)

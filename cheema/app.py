@@ -3428,7 +3428,7 @@ class Cheema:
         if encoders is not outer_encoders:
             APP_ENCODERS.set(encoders)
         # Set for this app alone: a mounted or nested app without the option keeps its own behaviour.
-        outer_checks = _CHECK_ANNOTATED.get()
+        outer_checks, outer_text = _CHECK_ANNOTATED.get(), _TEXT_BODY.get()
         if self.validate_annotated or outer_checks:
             _CHECK_ANNOTATED.set(self.validate_annotated)
             _TEXT_BODY.set(False)  # an earlier request on the connection may have sent a form
@@ -3437,6 +3437,7 @@ class Cheema:
         finally:
             if self.validate_annotated or outer_checks:
                 _CHECK_ANNOTATED.set(outer_checks)
+                _TEXT_BODY.set(outer_text)
             if encoders is not outer_encoders:
                 APP_ENCODERS.set(outer_encoders)
             if nested and principal is not None:  # with none, the audit log names the user of the tool call
