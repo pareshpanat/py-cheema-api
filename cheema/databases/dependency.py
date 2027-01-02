@@ -78,28 +78,30 @@ async def _keep_for_reply(req: Request, conn: Any) -> None:
         req.scope["cheema.reply_holds_connection"] = True
     released = False
 
+    task = asyncio.current_task()
+
     async def release() -> None:
         nonlocal released
         if not released:
             released = True
+            if task is not None:
+                task.remove_done_callback(ended)  # or a task that answers many requests would hold on to them all
             await db._release(conn)
 
     async def finish() -> None:
         await conn._end_loops()
         await release()
 
+    def ended(_task: Any) -> None:
+        if not released and not loop.is_closed():
+            late = loop.create_task(finish())
+            _releases.add(late)
+            late.add_done_callback(_releases.discard)
+
     conn._let_go = release
     req.scope.setdefault("cheema.deferred_cleanups", []).append(finish)
-    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
     if task is not None:  # a request cancelled before its reply starts never gets to that list
-        loop = asyncio.get_running_loop()
-
-        def ended(_task: Any) -> None:
-            if not released and not loop.is_closed():
-                late = loop.create_task(finish())
-                _releases.add(late)
-                late.add_done_callback(_releases.discard)
-
         task.add_done_callback(ended)
 
 

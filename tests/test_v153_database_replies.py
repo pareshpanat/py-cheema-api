@@ -1,14 +1,17 @@
 """Streamed replies that read a database: slow clients, clients that leave, and what others get meanwhile."""
 import asyncio
+import gc
 
 import pytest
 
 from cheema import (
+    AsyncTestClient,
     Cheema,
     CSVResponse,
     DBAPIDatabase,
     MySQLDatabase,
     NDJSONResponse,
+    SQLiteConnection,
     SQLiteDatabase,
     TestClient,
     bulkhead,
@@ -356,3 +359,21 @@ def test_an_unbuffered_mysql_cursor_can_be_a_reply(reply):
     with TestClient(app) as client:
         assert len(client.get("/rows").text.splitlines()) == 1500
         assert db.stats.in_use == 0
+
+
+def test_nothing_of_a_streamed_reply_stays_with_a_task_that_answers_many(tmp_path):
+    app = Cheema()
+    app.add_database(_sqlite(tmp_path, "file"))
+
+    @app.get("/rows")
+    async def rows(conn=use_database()):
+        return conn.iterate("SELECT 1 AS x")
+
+    async def main():
+        async with AsyncTestClient(app) as client:
+            for _ in range(20):
+                assert (await client.get("/rows")).status_code == 200
+            gc.collect()
+            return sum(type(thing) is SQLiteConnection for thing in gc.get_objects())
+
+    assert asyncio.run(main()) < 10
