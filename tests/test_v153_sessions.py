@@ -455,3 +455,44 @@ def test_a_session_value_that_cannot_be_compared_is_no_error(caplog):
     client = TestClient(_session_app())
     with caplog.at_level(logging.WARNING):
         assert client.get("/odd").text == "ok"
+
+
+def test_a_session_value_whose_repr_fails_is_no_error():
+    class Detached:
+        def __repr__(self):
+            raise AttributeError("not loaded")
+
+    app = _session_app()
+
+    @app.get("/keep")
+    async def keep(req: Request):
+        req.session["user"] = Detached()
+        return "ok"
+
+    assert TestClient(app).get("/keep").text == "ok"
+
+
+def test_sessions_are_not_checked_for_lost_changes_for_good(monkeypatch):
+    import cheema.request as request_module
+
+    compared: list = []
+    as_text = request_module.session_as_text
+    monkeypatch.setattr(request_module, "session_as_text", lambda data: compared.append(1) or as_text(data))
+    client = TestClient(_session_app())
+    for _ in range(1010):
+        client.get("/read")
+    assert len(compared) == 1000
+
+    compared.clear()
+    app = _session_app(backend=MemorySessionBackend())
+
+    @app.get("/large")
+    async def large(req: Request):
+        req.set_session({"text": "x" * 30_000})
+        return "ok"
+
+    client = TestClient(app)
+    client.get("/large")
+    for _ in range(5):
+        client.get("/read")
+    assert len(compared) == 1  # a large one takes too long to check each time

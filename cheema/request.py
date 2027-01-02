@@ -105,7 +105,7 @@ def session_as_text(data: dict) -> Optional[str]:
     """What a session holds, to see later whether it was changed. ``None`` if that can't be told."""
     try:
         return json.dumps(data, default=repr)
-    except (TypeError, ValueError, RecursionError):
+    except Exception:  # whatever the repr() of something in it may raise
         return None
 
 
