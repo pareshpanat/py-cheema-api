@@ -64,6 +64,7 @@ BYPASSES = [
     # DuckDB reads a table with these after a WITH list and after UNION
     "WITH t AS (SELECT 1) PIVOT users ON id USING max(password)", "WITH t AS (SELECT 1) UNPIVOT users ON password",
     "WITH t AS MATERIALIZED (SELECT 1), u AS (SELECT 2) PIVOT 'users' ON id",
+    "WITH N'x' AS (SELECT 1) PIVOT users ON id USING max(password)", "WITH t(a), N'x' AS (SELECT 1) SUMMARIZE users",
     "SELECT * FROM (WITH t AS (SELECT 1) PIVOT users ON id)", "WITH t AS (WITH u AS (SELECT 1) PIVOT users ON id) SELECT * FROM t",
     "SELECT 1 AS a UNION ALL BY NAME PIVOT users ON id", "SELECT 1 UNION BY NAME SUMMARIZE users",
     "SELECT 1, 'x' UNION PIVOT users ON id", "SELECT 1 UNION ALL SHOW TABLES", "SELECT 1 EXCEPT DESCRIBE users",

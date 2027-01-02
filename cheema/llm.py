@@ -541,6 +541,8 @@ def _check_sql_reads(tokens: list[tuple[str, str]], written: list[str], allowed:
             i = read_name(i)
             continue
         else:
+            if allowed is not None and level.cte in ("name", "named", "as"):  # DuckDB: WITH N'x' AS (...)
+                raise LLMOutputError("the names after WITH can't be read")
             level.cte = None
             if tokens[i] in _SQL_OPEN:
                 if allowed is not None and mark == "(" and token(i + 1)[0] == "word" and token(i + 1)[1] in _SQL_TABLE_STATEMENTS:
