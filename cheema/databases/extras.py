@@ -249,6 +249,9 @@ class PostgresDatabase(BaseDatabase):
                 db_logger.warning("closing database %s with connections still in use", self.name)
                 pool.terminate()
 
+    def _limit(self) -> float:
+        return self.max_size
+
     async def _checkout(self) -> PostgresConnection:
         pool = self.pool
         size, idle = getattr(pool, "get_size", None), getattr(pool, "get_idle_size", None)

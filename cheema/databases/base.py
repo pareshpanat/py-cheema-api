@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Optional, Protocol, runtime_checkable
 
@@ -76,6 +77,7 @@ class BaseDatabase:
         self.stats = DatabaseStats()
         self._hooks: list[QueryHook] = []
         self._connected = False
+        self._waiting = 0  # connections of requests that wait for one more
 
     # -- lifecycle --------------------------------------------------------------------------
     @property
@@ -107,6 +109,20 @@ class BaseDatabase:
             if getattr(conn, "_kept", False) is not True:  # otherwise it is given back later, with _release()
                 await self._release(conn)
 
+    @asynccontextmanager
+    async def _acquire_more(self, held: int) -> AsyncIterator[Any]:
+        """``acquire()`` for a request that has ``held`` connections already. When all of them belong to
+        requests that wait like this, nobody is left to give one back, so the last one gives up."""
+        async with AsyncExitStack() as stack:
+            self._waiting += held
+            try:
+                if self._waiting >= self._limit():
+                    raise self._none_free(0, "; the requests that have them all wait for another one: share one use_database() alias, or make the pool larger")
+                conn = await stack.enter_async_context(self.acquire())
+            finally:
+                self._waiting -= held
+            yield conn
+
     async def _release(self, conn: Any) -> None:
         self.stats.in_use -= 1
         await self._checkin(conn)
@@ -134,9 +150,13 @@ class BaseDatabase:
     def info(self) -> dict[str, Any]:
         return {"backend": self.kind, "connected": self._connected, **self.stats.as_dict()}
 
-    def _none_free(self, timeout: Any) -> TimeoutError:
+    def _limit(self) -> float:
+        """How many connections there can be."""
+        return getattr(self, "pool_size", math.inf)
+
+    def _none_free(self, timeout: Any, why: str = "") -> TimeoutError:
         """The error for a request that waited in vain. It is answered like any timeout, so the log says why."""
-        message = f"no free connection in database {self.name!r} after {timeout}s"
+        message = f"no free connection in database {self.name!r} after {timeout}s{why}"
         db_logger.warning("%s (%s in use)", message, self.stats.in_use, extra={"event": "db.pool_exhausted", "database": self.name})
         return TimeoutError(message)
 

@@ -773,3 +773,35 @@ def test_requests_with_two_connections_do_not_wait_for_each_other(tmp_path, kind
     replies, info = asyncio.run(main())
     assert replies == [8] * 8
     assert info["in_use"] == 0 and info["idle"] <= 2
+
+
+def test_a_request_gives_up_when_all_wait_for_a_second_connection(caplog):
+    """A server's pool has its size, so one of them has to, or nobody gets a connection until the timeout."""
+    db = DBAPIDatabase(lambda: sqlite3.connect(":memory:", check_same_thread=False), pool_size=2)
+    app = Cheema()
+    app.add_database(db)
+    together = []
+
+    async def user(conn=use_database()):
+        together.append(1)
+        while len(together) < 2:
+            await asyncio.sleep(0)
+        return 7
+
+    @app.get("/")
+    async def handler(user=Depends(user), conn=use_database(transaction=True)):
+        return user + await conn.fetch_val("SELECT 1")
+
+    @app.get("/one")
+    async def one(conn=use_database()):
+        return await conn.fetch_val("SELECT 1")
+
+    async def main():
+        async with AsyncTestClient(app) as client:
+            async with asyncio.timeout(3):
+                first = await asyncio.gather(client.get("/"), client.get("/"))
+                return sorted(r.status_code for r in first), (await client.get("/")).json(), (await client.get("/one")).json()
+
+    assert asyncio.run(main()) == ([200, 408], 8, 1)
+    assert "share one use_database() alias" in caplog.text
+    assert db.info()["in_use"] == 0
