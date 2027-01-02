@@ -383,6 +383,8 @@ class DBAPIDatabase(ThreadedDatabase):
 
     async def _checkin(self, conn: DBAPIConnection) -> None:
         link = conn._give_up()
+        if self._unread(link):  # a new connection takes less time than the rest of a large result
+            link.broken = True
         if link.lent or link.busy or link.undo or link.broken or link.temp is not None or not self._connected or self._may_be_open(link):
             if link.left is not None and link.broken:
                 self._abort(link)

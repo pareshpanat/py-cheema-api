@@ -340,12 +340,13 @@ def test_an_unbuffered_mysql_cursor_can_be_a_reply(reply):
         unbuffered_active = True
 
     class Connection(ClosingConnection):
-        _result = Result()
+        def __init__(self):
+            self._result = Result()
 
-        def rollback(self):
-            self._result.unbuffered_active = False
-            self.turn += 1
+        def close(self):
+            closed.append(self)
 
+    closed = []
     db = MySQLDatabase(host="nowhere", pool_size=1, acquire_timeout=0.3)
     db._connect_raw = Connection
     app = Cheema()
@@ -359,6 +360,7 @@ def test_an_unbuffered_mysql_cursor_can_be_a_reply(reply):
     with TestClient(app) as client:
         assert len(client.get("/rows").text.splitlines()) == 1500
         assert db.stats.in_use == 0
+        assert len(closed) == 1  # it says that there are more rows, and reading them could take long
 
 
 def test_nothing_of_a_streamed_reply_stays_with_a_task_that_answers_many(tmp_path):
