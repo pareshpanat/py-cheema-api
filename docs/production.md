@@ -7,7 +7,7 @@ protections are there when you opt in:
 | Opt-in | What it does |
 |---|---|
 | `SecurityPolicy(startup_check="refuse")` | stops the app at startup instead of warning, with the list of fixes |
-| `SecurityPolicy(deny_by_default=True)` | every route needs an auth check unless you mark it `@public` |
+| `SecurityPolicy(deny_by_default=True)` | reports every route without an auth check, unless you mark it `@public`. With `startup_check="refuse"` the app stops for it; with `"warn"` the route still answers |
 | `SecurityPolicy(headers=True)` | adds `SecurityHeadersMiddleware` to every response |
 | `SecurityPolicy(allowed_hosts=[...])` or `CHEEMA_ALLOWED_HOSTS` | adds `TrustedHostMiddleware` |
 | `SecurityPolicy.strict()` | the first three together |
@@ -67,6 +67,7 @@ Warnings:
 | `no_allowed_hosts` | no host list (`CHEEMA_ALLOWED_HOSTS` or `SecurityPolicy(allowed_hosts=...)`) and no `TrustedHostMiddleware` |
 | `no_rate_limit` | no `RateLimitMiddleware` |
 | `session_cookie_not_secure` | `SessionMiddleware` without `https_only=True` |
+| `field_marker_ignored` | a model field is written with `Body()`, `Query()` or the like, whose limits, alias and "required" a model doesn't apply; use `field()` |
 | `debug_logging` | the `cheema` logger is at `DEBUG`, which can write request data to logs |
 | `actuator_details_public` | `add_actuator(show_details="always")` |
 | `mount_without_auth` | only with `deny_by_default=True`: a mounted app has no `auth=` gate |
@@ -81,7 +82,11 @@ change, for the day you must deploy before you can fix a finding.
 
 ## Deny by default (opt-in)
 
-With `SecurityPolicy(deny_by_default=True)`, these count as an auth check on a route:
+`SecurityPolicy(deny_by_default=True)` adds the finding `route_without_auth` to the startup check.
+Use it with `startup_check="refuse"`, or take `SecurityPolicy.strict()`, which sets both: with
+`"warn"`, or `CHEEMA_SECURITY_CHECK=warn`, an unprotected route is logged and still answers.
+
+These count as an auth check on a route:
 
 - `jwt_auth`, `api_key_auth`, `bearer_auth`, the `oauth2_*` helpers, `websocket_token_auth`
   and `websocket_jwt_auth`, on the route or anywhere in its dependencies;
@@ -90,14 +95,18 @@ With `SecurityPolicy(deny_by_default=True)`, these count as an auth check on a r
 - your own dependency, or an auth middleware that covers every route, marked with `@auth_check`;
 - a `Cheema` app mounted under another with `app.mount(prefix, child, auth=...)`.
 
+`security=[...]` on a route only documents it and doesn't count.
+
 Mark routes that are meant to be open with `@public`, above or below the route decorator, or
 list path patterns with `SecurityPolicy(public_paths=["/health", "/public/*"])`:
 
 ```python
-from cheema import Cheema, Depends, SecurityPolicy, auth_check, jwt_auth, public
+import os
 
-app = Cheema(docs_auth=admin_only, security=SecurityPolicy.strict())
+from cheema import Cheema, Depends, Request, SecurityPolicy, auth_check, jwt_auth, public, require_roles
+
 user = jwt_auth(os.environ["JWT_SECRET"])
+app = Cheema(docs_auth=require_roles("admin", user=user), security=SecurityPolicy.strict())
 
 @app.get("/health")
 @public
@@ -109,15 +118,24 @@ async def orders(me=Depends(user)):
     ...
 
 @auth_check
-async def session_user(request):  # your own check
+async def session_user(request: Request):  # your own check
     ...
 ```
+
+Say `request: Request` in a dependency of your own. Without the type, `request` is a required query
+parameter.
 
 The framework's own routes are already covered: actuator endpoints check their own `auth`,
 `add_readiness_route()` is open (it only says up or down), `add_status_route(auth=...)` checks
 its gate, and the MCP endpoint checks its `auth`. `add_status_route()` without `auth` is
 reported, because it shows the app's routes and middleware to everyone. Static files from
 `mount_static()` are treated as public.
+
+A gate (`auth=` or `docs_auth=`) is a function, plain or async, that gets the `Request` and may have
+`Depends()` or `Security()` parameters or `yield`. `False` refuses, a `Response` is sent as it is,
+and a raised `HTTPError` is sent as that error. A built-in sign-in helper such as `jwt_auth(...)`
+refuses when it finds nobody. A function of your own that returns `None` lets the request in, so
+return `False` to refuse. See [Gates](access-control.md#gates-auth).
 
 ## Security headers (opt-in)
 
@@ -137,14 +155,18 @@ route already sets is kept, and `None` leaves one out:
 400. Both middlewares go just inside `ProxyHeadersMiddleware` when you have one, so they see the
 scheme and host your proxy forwarded, and neither is added twice.
 
-Rate limits stay yours to add, because behind a proxy without `ProxyHeadersMiddleware` every
-client shares the proxy's address. `rate_limit_key` gives each `Authorization` token its own
-bucket (it keeps a hash, never the token) and counts anonymous callers by IP address:
+Rate limits stay yours to add, because behind a proxy without `ProxyHeadersMiddleware` every client
+shares the proxy's address. By default `RateLimitMiddleware` counts each address and path, so every
+path has its own allowance. `rate_limit_key` gives each `Authorization` token one bucket for all
+paths (it keeps a hash, never the token) and counts anonymous callers by IP address. It doesn't
+check the token, so a caller who makes up one each time gets a new bucket each time. Keep a limit
+per address as well:
 
 ```python
 from cheema import ProxyHeadersMiddleware, RateLimitMiddleware, rate_limit_key
 
 app.use_asgi(ProxyHeadersMiddleware(trusted_cidrs=["10.0.0.0/8"]))
+app.use_asgi(RateLimitMiddleware(max_requests=600, window_seconds=60, key_func=lambda scope: scope["client"][0]))
 app.use_asgi(RateLimitMiddleware(max_requests=300, window_seconds=60, key_func=rate_limit_key))
 ```
 
@@ -153,7 +175,7 @@ app.use_asgi(RateLimitMiddleware(max_requests=300, window_seconds=60, key_func=r
 | Field | Default | Meaning |
 |---|---|---|
 | `startup_check` | `"warn"` | `"refuse"` stops the app on an error; `"off"` skips the check |
-| `deny_by_default` | `False` | routes need an auth check or `@public` |
+| `deny_by_default` | `False` | a route without an auth check or `@public` is an error |
 | `public_paths` | `()` | path patterns that count as public |
 | `headers` | `False` | add `SecurityHeadersMiddleware`; `True` or a dict of its options |
 | `allowed_hosts` | `None` | hosts for `TrustedHostMiddleware`; `None` reads `CHEEMA_ALLOWED_HOSTS` |
@@ -174,34 +196,47 @@ When a user or an agent gives your app a URL to fetch, an attacker can give
 instead. `fetch()` stops that server-side request forgery:
 
 ```python
+from cheema import HTTPError
 from cheema.outbound import OutboundBlocked, afetch
 
 try:
     resp = await afetch(user_url, allowed_hosts=["*.example.com"], timeout=5, max_bytes=1_000_000)
 except OutboundBlocked as exc:
     raise HTTPError(400, f"That address can't be fetched: {exc.reason}")
+except OSError:                       # not reachable, or too slow
+    raise HTTPError(502, "That address didn't answer")
 ```
 
 It resolves the host once, refuses the request if any address is private, loopback, link-local,
-multicast or reserved (IPv4, IPv6 and IPv4-mapped), and connects to the address it checked, so
-DNS can't swap in a private one in between. Each redirect is checked the same way, and
-`Authorization` and cookies aren't sent on to another host, port or scheme (the usual upgrade from `http` to `https` keeps them). URLs with user names are refused and
-replies are cut at `max_bytes`. `schemes=("https",)` requires TLS; `allow_private=True` turns
-the address check off for trusted internal services. `fetch()` is the same without `await`.
+multicast or reserved (IPv4, IPv6 and IPv4-mapped), and connects to the address it checked, so DNS
+can't swap in a private one in between. Each redirect is checked the same way, and `Authorization`
+and cookies aren't sent on to another host, port or scheme (the usual upgrade from `http` to `https`
+keeps them).
+
+URLs with user names, replies over `max_bytes` and replies that end too early raise
+`OutboundBlocked`. `timeout` is for each wait. `total_timeout` is for the whole call, redirects
+included: 30 seconds, or more with a longer `timeout` or a larger `max_bytes`, unless you set it.
+Both raise `TimeoutError`, and a host that can't be reached raises another `OSError`.
+`schemes=("https",)` requires TLS; `allow_private=True` turns the address check off for trusted
+internal services. `fetch()` is the same without `await`.
 
 ### Secrets in logs and error replies: `Cheema(redact_secrets=True)`
 
-Hides tokens, API keys, private keys, JWTs, bearer tokens, `password=...` values and card numbers
-(13 to 19 digits that pass the Luhn check) in log lines and in `HTTPError` replies. It adds
-`cheema.logs.RedactingFilter` to the handlers of the root, `cheema` and `uvicorn` loggers when the
-app is built and again at startup. It rewrites the message, exception text and fields added with
-`extra=` or `log_event()`. Use `install_log_redaction("my.logger")` or
-`handler.addFilter(RedactingFilter())` for other handlers. The patterns are the ones in
-`cheema.llm.redact_secrets`, so they narrow a leak rather than rule one out.
+Hides tokens, API keys, private keys, JWTs, bearer tokens, `password=...` and `"password": "..."`
+values, passwords in URLs and card numbers (13 to 19 digits that pass the Luhn check) in log lines
+and in `HTTPError` replies. It adds `cheema.logs.RedactingFilter` to the handlers of the root,
+`cheema` and `uvicorn` loggers when the app is built and again at startup. It rewrites the message,
+exception text and fields added with `extra=` or `log_event()`, and hides a field whose name says it
+is one, such as `password` or `api_key`. Use
+`install_log_redaction("my.logger")` or `handler.addFilter(RedactingFilter())` for other handlers.
+The patterns are the ones in `cheema.llm.redact_secrets`, so they narrow a leak rather than rule one
+out.
 
 ### Incoming webhooks: `cheema.webhooks`
 
 ```python
+import json
+
 from cheema.webhooks import verify_webhook
 
 stripe = verify_webhook(os.environ["STRIPE_WEBHOOK_SECRET"], scheme="stripe")
@@ -212,19 +247,25 @@ async def stripe_hook(body: bytes = Depends(stripe)):
 ```
 
 The dependency reads the raw body, checks the signature in constant time and returns the body.
-Schemes: `"stripe"`, `"github"`, `"slack"`, `"standard"` (Standard Webhooks, sent by Svix,
-Resend, Clerk and others) and `"hmac-sha256"` for your own senders (`X-Signature` over
+Schemes: `"stripe"`, `"github"`, `"slack"`, `"standard"` (Standard Webhooks, sent by Svix, Resend,
+Clerk and others) and `"hmac-sha256"` for your own senders (`X-Signature` over
 `"<X-Timestamp>.<body>"`; `sign_webhook()` makes the headers). Pass a list of secrets while you
-rotate. Missing headers get 400, a bad signature or a timestamp more than `tolerance` seconds
-(300) away gets 401, and a delivery already seen in that window gets 409, so a captured request
-can't be replayed. Seen deliveries are kept in memory per process; pass `replay_cache=app.cache`
-or another cache backend to share them between workers. GitHub sends no timestamp, so its
-deliveries are told apart by `X-GitHub-Delivery`, and a redelivery within the window gets 409.
-The dependency counts as the route's auth for `deny_by_default`.
+rotate. Missing headers get 400, a bad signature or a timestamp more than `tolerance` seconds (300)
+away gets 401, and a delivery already seen in that window gets 409.
+
+Seen deliveries are kept in memory per process. Pass `replay_cache=` a cache backend that the
+workers share, such as one on Redis (`app.cache` is in memory unless you gave the app another). Give
+it an `add(key, value, ttl=...)` that stores only a new key and returns whether it did, so two
+workers can't both take one delivery. GitHub sends no timestamp: a repeat of the same
+`X-GitHub-Delivery` or the same signed body within the window gets 409, but one sent again later
+can't be told apart, so make the work safe to repeat. The dependency counts as the route's auth for
+`deny_by_default`. For your own senders, `id_header=` names a header with an id for each delivery;
+without a signed time (`timestamp_header=""`) that id alone tells deliveries apart.
 
 ### Uploaded files: `cheema.uploads`
 
 ```python
+from cheema import File, UploadFile
 from cheema.uploads import check_upload, safe_filename
 
 @app.post("/avatars")
@@ -235,34 +276,41 @@ async def avatar(file: UploadFile = File()):
 
 - `detect_type()` finds the real type from the file's first bytes (images, PDF, archives, Office
   files, audio and video, executables, HTML, SVG and XML, text), never from its name or
-  `Content-Type`, so a script sent as `photo.jpg` comes back as `text/html`.
+  `Content-Type`, so a script sent as `photo.jpg` comes back as `text/html`. Text that starts with
+  an HTML tag counts as HTML, so allow `text/html` as well if you accept Markdown.
 - `check_upload()` refuses types outside `allowed` (415; `"image/*"` works) and files over
   `max_bytes` (413), and runs `check_archive()` on ZIP-based files.
-- `check_archive()` refuses zip bombs (more than `max_ratio` 100 times smaller than they unpack,
-  for the whole archive and each file), archives over `max_total_size` or `max_files`, paths that
-  leave the folder, encrypted members and archives inside archives (422). It also reads each
+- `check_archive()` refuses zip bombs (more than `max_ratio` 100 times smaller than they unpack, for
+  the whole archive and each file), archives over `max_total_size` or `max_files`, paths that leave
+  the folder, encrypted members, damaged archives and archives inside archives (422), by their name
+  or their contents. Documents inside (`.docx`, `.xlsx`, `.jar`...) are fine. It also reads each
   member with a cap, because an archive's directory can understate its sizes.
 - `safe_filename()` drops folders and control characters, replaces unusual characters, removes a
-  leading dot and prefixes Windows device names. Store files under a name you generate where you
-  can, and keep this one for display.
+  leading dot, prefixes Windows device names and keeps the name within 255 bytes. Store files under
+  a name you generate where you can, and keep this one for display.
 
 ### Tamper-evident audit log: `AuditLog(chain=True)`
 
 ```python
+from cheema import SQLiteAuditSink
+
 app.use_audit(sinks=[SQLiteAuditSink("audit.db")], chain_key=os.environ["AUDIT_CHAIN_KEY"])
 problems = app.audit.verify()   # [] while the log is intact
 ```
 
-Each event gets `details["_chain"]` with its `seq`, the previous event's hash and its own hash,
-so an edited event, a removed one (a gap) or a reordered one shows up in `verify()` or
+Each event gets `details["_chain"]` with its `seq`, the previous event's hash and its own hash, so
+an edited event, a removed one (a gap) or a reordered one shows up in `verify()` or
 `cheema.audit.verify_audit_chain(events, key=...)`, which also takes events read back from a
-JSON-lines file. `chain_key` uses HMAC-SHA256, so someone who can edit the store but doesn't
-have the key can't recompute the chain; `chain=True` alone uses SHA-256. After a restart the
-chain carries on from the newest event in a `SQLiteAuditSink` or `JSONLinesAuditSink` (the
-in-memory sink starts over, so keep one of those two when you chain). `verify()` reads the
-SQLite table or, failing that, the JSON-lines file. Removing
-the newest events leaves no gap, so copy the latest hash somewhere else from time to time (a log
-line, another system) and compare.
+JSON-lines file. `chain_key` uses HMAC-SHA256, so someone who can edit the store but doesn't have
+the key can't recompute the chain; `chain=True` alone uses SHA-256. After a restart the chain
+carries on from the newest event in a `SQLiteAuditSink` or `JSONLinesAuditSink` (the in-memory sink
+starts over, so keep one of those two when you chain).
+
+`verify()` reads the SQLite table, else the JSON-lines file, else memory. Worker processes can share
+one chain in a `SQLiteAuditSink`; give each its own `JSONLinesAuditSink` file. `prune()` notes where
+the log now starts, so the rest still verifies; with a `chain_key`, call it on the sink you gave to
+the `AuditLog`. Removing the newest events leaves no gap, so copy the latest hash somewhere else
+from time to time (a log line, another system) and compare.
 
 ## Apps that call a language model: `cheema.llm`
 
@@ -289,11 +337,13 @@ log_line = redact_secrets(model_reply)                        # keys and tokens 
   early. Put `UNTRUSTED_NOTICE` in the system prompt.
 - `check_sql(sql, tables=...)` allows one `SELECT` or `WITH ... SELECT` and refuses comments, a
   second statement, writes (including data-changing CTEs, `SELECT INTO` and `FOR UPDATE`) and
-  functions that read files, reach the network or sleep. With `tables`, every table the query
-  reads must be listed, whether it is named after `FROM`, `JOIN`, `APPLY` or `IN`, quoted,
-  bracketed or in parentheses. It also refuses dollar quoting and text that SQL dialects read
-  differently; `strict=False` leaves those checks out. It is a check, not a full SQL parser, so
-  give the query's database user read-only rights to those tables alone.
+  functions that read files, reach the network or sleep. With `tables`, every table the query reads
+  must be listed, whether it is named after `FROM`, `JOIN`, `APPLY` or `IN`, quoted, bracketed or in
+  parentheses. It also refuses dollar quoting, text that SQL dialects read differently, unusual
+  characters outside quotes, files named after `FROM`, and a `WITH` name read in another spelling
+  than it was defined in; `strict=False` leaves those checks out, and part of the list of functions.
+  It is a check, not a full SQL parser, so give the query's database user read-only rights to those
+  tables alone.
 - `safe_argv(text, allowed_programs=...)` refuses shell syntax and programs you didn't list, and
   options unless `allow_options=True`, since an option like `--upload-pack=...` can run another
   program.
@@ -301,8 +351,9 @@ log_line = redact_secrets(model_reply)                        # keys and tokens 
   `file:`), user names in the address, `localhost` and local names, and private, loopback,
   link-local and reserved addresses, including the cloud metadata address.
 - `safe_html(text)` escapes text for a page. `redact_secrets(text)` hides private keys, cloud and
-  API keys, GitHub, Slack and Stripe tokens, JWTs, bearer tokens, `password=...` values and card
-  numbers; `redact_value()` does the same inside dicts and lists.
+  API keys, GitHub, Slack and Stripe tokens, JWTs, bearer tokens, `password=...` and
+  `"password": "..."` values, passwords in URLs and card numbers; `redact_value()` does the same
+  inside dicts and lists.
 
 Each check raises `LLMOutputError` with a reason you can log or send back to the model. They
 narrow the damage; they don't make a model trustworthy. Give the model's database user read-only

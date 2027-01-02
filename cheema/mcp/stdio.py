@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
-from typing import Any, Callable, Optional, TextIO
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional, TextIO
 
+from ..logs import error_logger
 from . import protocol as p
 
 MAX_TOOLS = 40
@@ -43,8 +46,9 @@ async def post(app: Any, path: str, body: bytes, headers: dict[str, str], *, on_
     When the reply is a stream of events, ``on_message`` gets each message before the last and
     the body returned is the last one. ``reply_headers`` is filled with the reply's headers.
     """
-    raw_headers = [(b"content-type", b"application/json"), (b"accept", b"application/json, text/event-stream"), (b"host", b"localhost"), (b"content-length", str(len(body)).encode("ascii"))]
-    raw_headers.extend((k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items())
+    given = {k.lower(): v for k, v in headers.items()}
+    raw_headers = [(b"content-type", b"application/json"), (b"accept", b"application/json, text/event-stream"), (b"host", given.pop("host", "localhost").encode("latin-1")), (b"content-length", str(len(body)).encode("ascii"))]
+    raw_headers.extend((k.encode("latin-1"), v.encode("latin-1")) for k, v in given.items())
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -125,10 +129,36 @@ async def handle_line(app: Any, server: Any, line: str, token: Optional[str], *,
     text = line.strip()
     if not text:
         return None
-    try:
-        message = json.loads(text)
-    except json.JSONDecodeError:
+    message = _parse(text)
+    if message is _BAD_LINE:
         return json.dumps(p.error_body(None, p.PARSE_ERROR, "Parse error: the line isn't JSON"))
+    try:
+        return await _handle_message(app, server, text, message, token, session=session, write=write)
+    except BaseException as exc:
+        # one bad message must not end the server; a cancelled call and Ctrl-C still end it
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit)):
+            raise
+        error_logger.error("a message on standard input failed with %s", type(exc).__name__, exc_info=(type(exc), exc, exc.__traceback__))
+        return json.dumps(p.error_body(_request_id(message), p.INVALID_REQUEST if isinstance(exc, UnicodeError) else p.INTERNAL_ERROR, "The message couldn't be handled"))
+
+
+_BAD_LINE = object()
+
+
+def _parse(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):  # ValueError: not JSON, or a number too long
+        return _BAD_LINE
+
+
+def _request_id(message: Any) -> Any:
+    """The id to answer with; ``None`` for a message without a proper one."""
+    found = message.get("id") if isinstance(message, dict) else None
+    return found if isinstance(found, (str, int, float)) else None
+
+
+async def _handle_message(app: Any, server: Any, text: str, message: Any, token: Optional[str], *, session: Optional[dict[str, str]], write: Optional[Callable[[str], None]]) -> Optional[str]:
     headers = p.request_headers(message) if isinstance(message, dict) else {}
     if token:
         headers["authorization"] = f"Bearer {token}"
@@ -145,14 +175,17 @@ async def handle_line(app: Any, server: Any, line: str, token: Optional[str], *,
         session["id"] = replied["mcp-session-id"]
     if status == 202 or not body:
         return None
-    try:
-        answer = json.loads(body)
-    except json.JSONDecodeError:
-        request_id = message.get("id") if isinstance(message, dict) else None
+    request_id = _request_id(message)
+    answer = _parse(body.decode("utf-8", "replace"))
+    if answer is _BAD_LINE:
         return json.dumps(p.error_body(request_id, p.INTERNAL_ERROR, f"The endpoint answered HTTP {status} without JSON"))
+    if isinstance(answer, dict) and "error" in answer and "jsonrpc" in answer:
+        if request_id is not None:
+            answer.setdefault("id", request_id)  # without it the client waits for its answer
+        if status == 401 and not token and isinstance(answer["error"], dict):
+            answer["error"]["message"] = f"{answer['error'].get('message')}: the endpoint needs a token; name the environment variable that holds one with --token-env"
     if isinstance(answer, dict) and "jsonrpc" not in answer:
         # an answer from the app rather than the endpoint, such as a 401 from auth
-        request_id = message.get("id") if isinstance(message, dict) else None
         detail = answer.get("error") or answer.get("detail") or f"HTTP {status}"
         return json.dumps(p.error_body(request_id, p.INTERNAL_ERROR, f"HTTP {status}: {detail}"))
     return json.dumps(answer, separators=(",", ":"), ensure_ascii=False)
@@ -164,7 +197,7 @@ async def serve_stdio(app: Any, server: Any, *, token: Optional[str] = None, std
 
     Requests are answered one at a time, in order. Input is still read while a tool runs, so the
     reply to a question it asked, or a ``notifications/cancelled``, reaches it."""
-    reader = stdin if stdin is not None else sys.stdin
+    reader = stdin if stdin is not None else _utf8(sys.stdin)
     writer = stdout if stdout is not None else sys.stdout
     for name in getattr(app, "_job_queues", {}):
         app._job_queue_workers[name] = False
@@ -186,21 +219,19 @@ async def serve_stdio(app: Any, server: Any, *, token: Optional[str] = None, std
     cancelled: set[str] = set()
 
     def write(line: str) -> None:
-        writer.write(line + "\n")
+        writer.write(line.encode("utf-8", "replace").decode("utf-8") + "\n")
         writer.flush()
 
     async def take(line: str) -> None:
         nonlocal running
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            message = None
-        if isinstance(message, dict) and "method" not in message and message.get("id") in server._waiting:
+        message = _parse(line)
+        if isinstance(message, dict) and "method" not in message and _request_id(message) in server._waiting:
             await handle_line(app, server, line, token, session=session)  # an answer to a question
             return
         if isinstance(message, dict) and message.get("method") == "notifications/cancelled":
             params = message.get("params")
             target = params.get("requestId") if isinstance(params, dict) else None
+            target = target if isinstance(target, (str, int, float)) else None
             if running is not None and running[0] == target:
                 running[1].cancel()
             elif target is not None:
@@ -227,10 +258,7 @@ async def serve_stdio(app: Any, server: Any, *, token: Optional[str] = None, std
             line = await requests.get()
             if line is None:
                 break
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                message = None
+            message = _parse(line)
             request_id = message.get("id") if isinstance(message, dict) else None
             if request_id is not None and json.dumps(request_id) in cancelled:
                 cancelled.discard(json.dumps(request_id))
@@ -255,6 +283,48 @@ async def serve_stdio(app: Any, server: Any, *, token: Optional[str] = None, std
     if failed:
         raise failed
     return 0
+
+
+def _utf8(stream: TextIO) -> TextIO:
+    """MCP messages are UTF-8 whatever the system's own encoding is."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace")
+    return stream
+
+
+@contextmanager
+def message_streams() -> Iterator[tuple[TextIO, TextIO]]:
+    """Standard input and output, kept for the MCP messages alone.
+
+    Meanwhile everything else the process prints goes to standard error, and its input is
+    empty. That covers the programs it starts and C code too, which write to the file
+    descriptor rather than to ``sys.stdout``.
+    """
+    real = sys.stdin, sys.stdout
+    kept: list[tuple[int, int]] = []  # the descriptor and the copy of what it was
+    sys.stdout.flush()
+    try:
+        reader, writer = real
+        try:
+            if (sys.stdin.fileno(), sys.stdout.fileno(), sys.stderr.fileno()) == (0, 1, 2):
+                kept = [(0, os.dup(0)), (1, os.dup(1))]
+                nothing = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(nothing, 0)
+                os.close(nothing)
+                os.dup2(2, 1)
+                reader = open(kept[0][1], encoding="utf-8", errors="replace", closefd=False)
+                writer = open(kept[1][1], "w", encoding="utf-8", errors="replace", newline="\n", closefd=False)
+                sys.stdin = open(0, closefd=False)
+        except (OSError, ValueError, AttributeError):  # streams that a test or a host program replaced
+            pass
+        sys.stdout = sys.stderr
+        yield _utf8(reader), _utf8(writer)
+    finally:
+        for number, copy in kept:
+            os.dup2(copy, number)
+            os.close(copy)
+        sys.stdin, sys.stdout = real
 
 
 def check_report(server: Any) -> tuple[list[str], list[str]]:

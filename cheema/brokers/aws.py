@@ -1,11 +1,14 @@
 """Amazon SQS and SNS with aioboto3 (``pip install 'py-cheema-api[sqs]'`` or ``[sns]``)."""
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from contextlib import AsyncExitStack
 from typing import Any, Optional
 
 from ..databases.extras import _need
+from ..logs import log_event
 from .base import Broker, BrokerMessage, Subscription, encode_payload
 
 __all__ = ["SQSBroker", "SNSBroker"]
@@ -23,11 +26,16 @@ def _attributes(headers: Optional[dict[str, Any]], content_type: str) -> dict[st
     return attrs
 
 
-def _from_attributes(attrs: Optional[dict[str, Any]]) -> dict[str, Any]:
+def _from_attributes(attrs: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for key, value in (attrs or {}).items():
+    if not isinstance(attrs, dict):
+        return out
+    for key, value in attrs.items():
+        if not isinstance(value, dict):  # text in a body that only looks like an SNS message
+            out[key] = value
+            continue
         kind = str(value.get("DataType") or value.get("Type") or "String")
-        text = value.get("StringValue", value.get("Value"))
+        text: Any = value.get("StringValue", value.get("Value"))
         if kind.startswith("Number"):
             try:
                 out[key] = int(text) if str(text).lstrip("-").isdigit() else float(text)
@@ -41,8 +49,8 @@ def _from_attributes(attrs: Optional[dict[str, Any]]) -> dict[str, Any]:
 class _AWSBroker(Broker):
     service = ""
 
-    def __init__(self, *, name: Optional[str] = None, region_name: Optional[str] = None, endpoint_url: Optional[str] = None, session_kwargs: Optional[dict[str, Any]] = None, **client_kwargs: Any):
-        super().__init__(name=name)
+    def __init__(self, *, name: Optional[str] = None, region_name: Optional[str] = None, endpoint_url: Optional[str] = None, session_kwargs: Optional[dict[str, Any]] = None, stop_timeout: float = 30.0, **client_kwargs: Any):
+        super().__init__(name=name, stop_timeout=stop_timeout)
         self.region_name = region_name
         self.endpoint_url = endpoint_url
         self.session_kwargs = dict(session_kwargs or {})
@@ -83,19 +91,26 @@ class SQSBroker(_AWSBroker):
     A handler that finishes deletes the message; one that raises leaves it, so SQS hands it out again
     after the visibility timeout and moves it to the dead-letter queue set in the queue's redrive
     policy. Messages that came from an SNS topic are unwrapped, so handlers get what was published
-    (``unwrap_sns=False`` turns that off). FIFO queues need ``message_group_id`` when publishing.
+    (``unwrap_sns=False`` turns that off). FIFO queues need ``message_group_id`` when publishing; after
+    a failure the group's later messages wait for the failed one.
+
+    While a batch is handled, the visibility timeout of its messages is renewed, so a second worker
+    doesn't get one that is still waiting its turn. That needs the ``sqs:ChangeMessageVisibility``
+    permission, and ``sqs:GetQueueAttributes`` unless ``visibility_timeout`` is set; without them it
+    is logged and the queue's timeout applies to the batch as a whole.
     """
 
     kind = "sqs"
     service = "sqs"
 
-    def __init__(self, *, name: Optional[str] = None, region_name: Optional[str] = None, endpoint_url: Optional[str] = None, wait_seconds: int = 20, batch_size: int = 10, visibility_timeout: Optional[int] = None, unwrap_sns: bool = True, session_kwargs: Optional[dict[str, Any]] = None, **client_kwargs: Any):
-        super().__init__(name=name, region_name=region_name, endpoint_url=endpoint_url, session_kwargs=session_kwargs, **client_kwargs)
+    def __init__(self, *, name: Optional[str] = None, region_name: Optional[str] = None, endpoint_url: Optional[str] = None, wait_seconds: int = 20, batch_size: int = 10, visibility_timeout: Optional[int] = None, unwrap_sns: bool = True, session_kwargs: Optional[dict[str, Any]] = None, stop_timeout: float = 30.0, **client_kwargs: Any):
+        super().__init__(name=name, region_name=region_name, endpoint_url=endpoint_url, session_kwargs=session_kwargs, stop_timeout=stop_timeout, **client_kwargs)
         self.wait_seconds = max(0, min(20, int(wait_seconds)))
         self.batch_size = max(1, min(10, int(batch_size)))
         self.visibility_timeout = visibility_timeout
         self.unwrap_sns = bool(unwrap_sns)
         self._urls: dict[str, str] = {}
+        self._visibility: dict[str, tuple[Optional[int], float]] = {}  # queue url -> its timeout, when to ask again
 
     async def queue_url(self, target: str) -> str:
         if target.startswith(("https://", "http://")):
@@ -127,7 +142,7 @@ class SQSBroker(_AWSBroker):
         if self.unwrap_sns and sub.options.get("unwrap_sns", True):
             try:
                 envelope = json.loads(body)
-            except ValueError:
+            except (ValueError, RecursionError):
                 envelope = None
             if isinstance(envelope, dict) and envelope.get("Type") == "Notification" and "Message" in envelope and "TopicArn" in envelope:
                 body = str(envelope["Message"])
@@ -148,20 +163,89 @@ class SQSBroker(_AWSBroker):
     async def _consume(self, sub: Subscription, worker: int) -> None:
         client = self._require()
         url = await self.queue_url(sub.source)
+        fifo = url.endswith(".fifo")
         kwargs: dict[str, Any] = {
             "QueueUrl": url,
             "MaxNumberOfMessages": self.batch_size,
             "WaitTimeSeconds": self.wait_seconds,
             "MessageAttributeNames": ["All"],
-            "AttributeNames": ["ApproximateReceiveCount"],
+            "AttributeNames": ["ApproximateReceiveCount", "MessageGroupId"] if fifo else ["ApproximateReceiveCount"],
         }
         visibility = sub.options.get("visibility_timeout", self.visibility_timeout)
         if visibility is not None:
             kwargs["VisibilityTimeout"] = int(visibility)
+        else:
+            visibility = await self._queue_visibility(client, url)
         response = await client.receive_message(**kwargs)
-        for raw in response.get("Messages") or []:
-            if await self._handle(sub, self._message(sub, raw)):
-                await client.delete_message(QueueUrl=url, ReceiptHandle=raw["ReceiptHandle"])
+        batch = list(response.get("Messages") or [])
+        if not batch:
+            return
+        with self._holding():
+            held = [raw["ReceiptHandle"] for raw in batch]  # not settled yet
+            keeper = asyncio.ensure_future(self._keep_hidden(client, url, held, int(visibility or 0)))
+            failed_groups: set[Any] = set()
+            try:
+                for raw in batch:
+                    handle = raw["ReceiptHandle"]
+                    if not self._consuming:
+                        await self._hand_back(client, url, held)
+                        return
+                    group = (raw.get("Attributes") or {}).get("MessageGroupId")
+                    if fifo and group in failed_groups:
+                        continue
+                    done = await self._handle_raw(sub, raw)
+                    held.remove(handle)
+                    if done:
+                        await client.delete_message(QueueUrl=url, ReceiptHandle=handle)
+                    elif fifo:
+                        # Later messages of the group must wait for this one. All of them come back together.
+                        failed_groups.add(group)
+                        held[:] = [r["ReceiptHandle"] for r in batch if r["ReceiptHandle"] in held and (r.get("Attributes") or {}).get("MessageGroupId") != group]
+            finally:
+                keeper.cancel()
+
+    async def _handle_raw(self, sub: Subscription, raw: dict[str, Any]) -> bool:
+        try:
+            message = self._message(sub, raw)
+        except Exception as exc:  # one message that can't be read fails alone
+            self.received += 1
+            self._failed(sub, exc, raw.get("MessageId"))
+            return False
+        return await self._handle(sub, message)
+
+    async def _queue_visibility(self, client: Any, url: str) -> Optional[int]:
+        """The queue's own visibility timeout, or None when it can't be read."""
+        known, ask_again = self._visibility.get(url, (None, 0.0))
+        if time.monotonic() < ask_again:
+            return known
+        try:
+            answer = await client.get_queue_attributes(QueueUrl=url, AttributeNames=["VisibilityTimeout"])
+            known = int(answer["Attributes"]["VisibilityTimeout"])
+        except Exception as exc:
+            known = None
+            log_event("broker.visibility_unknown", level=30, broker=self.name, backend=self.kind, source=url, error_kind=type(exc).__name__, error_message=str(exc))
+        self._visibility[url] = (known, time.monotonic() + (300.0 if known is not None else 3600.0))
+        return known
+
+    async def _keep_hidden(self, client: Any, url: str, held: list[str], visibility: int) -> None:
+        """Renew the visibility timeout of every message in ``held`` until they are settled."""
+        while visibility > 0:
+            await asyncio.sleep(visibility / 3.0)
+            entries = [{"Id": str(i), "ReceiptHandle": handle, "VisibilityTimeout": visibility} for i, handle in enumerate(held)]
+            if not entries:
+                return
+            try:
+                await client.change_message_visibility_batch(QueueUrl=url, Entries=entries)
+            except Exception as exc:
+                log_event("broker.extend_failed", level=30, broker=self.name, backend=self.kind, source=url, error_kind=type(exc).__name__, error_message=str(exc))
+                return
+
+    async def _hand_back(self, client: Any, url: str, handles: list[str]) -> None:
+        """Let other workers have messages this one took but won't get to."""
+        try:
+            await client.change_message_visibility_batch(QueueUrl=url, Entries=[{"Id": str(i), "ReceiptHandle": handle, "VisibilityTimeout": 0} for i, handle in enumerate(handles)])
+        except Exception:
+            pass  # they come back by themselves after the visibility timeout
 
 
 class SNSBroker(_AWSBroker):

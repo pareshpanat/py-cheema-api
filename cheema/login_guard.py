@@ -56,6 +56,7 @@ that many times the allowance; pass ``store=`` an object with the same methods a
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import re
@@ -86,7 +87,8 @@ class MemoryAttemptStore:
     failures; ``locked_until(key, now)`` returns the unlock time or ``0.0``; ``reset(key)``
     forgets a key.
 
-    ``max_keys`` bounds memory: a flood of made-up usernames can't grow it without limit.
+    ``max_keys`` bounds memory: a flood of made-up usernames can't grow it without limit. When
+    it is reached, the keys that have been quiet longest and the locks that end first are dropped.
     """
 
     def __init__(self, max_keys: int = 100_000):
@@ -97,10 +99,11 @@ class MemoryAttemptStore:
 
     def hit(self, key: str, window: float, now: float) -> int:
         with self._lock:
-            q = self._hits.get(key)
+            q = self._hits.pop(key, None)
             if q is None:
                 self._make_room(now)
-                q = self._hits[key] = deque()
+                q = deque()
+            self._hits[key] = q  # put last: the first ones are the quietest
             q.append(now)
             cutoff = now - window
             while q and q[0] <= cutoff:
@@ -122,6 +125,10 @@ class MemoryAttemptStore:
     def lock(self, key: str, until: float) -> None:
         with self._lock:
             self._hits.pop(key, None)
+            if key not in self._locks and len(self._locks) >= self.max_keys:
+                ending_first = sorted(self._locks.items(), key=lambda item: item[1])
+                for name, _until in ending_first[: max(1, self.max_keys // 10)]:
+                    del self._locks[name]
             self._locks[key] = until
 
     def locked_until(self, key: str, now: float) -> float:
@@ -139,6 +146,11 @@ class MemoryAttemptStore:
 
     def _make_room(self, now: float) -> None:
         if len(self._hits) < self.max_keys:
+            # Look at a few locks each time, so those that ended don't pile up.
+            for key in list(itertools.islice(self._locks, 2)):
+                until = self._locks.pop(key)
+                if until > now:
+                    self._locks[key] = until
             return
         for key in [k for k, until in self._locks.items() if until <= now]:
             del self._locks[key]

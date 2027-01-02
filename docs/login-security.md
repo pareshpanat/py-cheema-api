@@ -181,7 +181,8 @@ audit flag on, `failures` is `0`.
 
 ## Limits
 
-- None of this replaces rate limiting for the whole API (`RateLimitMiddleware`), strong passwords
-  or two-factor sign-in.
+- None of this replaces rate limiting for the whole API, strong passwords or two-factor sign-in.
+  `RateLimitMiddleware` counts each address and path by default; pass `key_func=` for one count per
+  caller (see [Production mode](production.md#security-headers-opt-in)).
 - A lock tells an attacker the account exists and was tried. Your 401 message should be the same
   for a wrong password and an unknown user, as above.

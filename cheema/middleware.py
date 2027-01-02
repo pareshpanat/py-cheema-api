@@ -7,16 +7,19 @@ import hmac
 import inspect
 import ipaddress
 import json
+import math
 import re
 import secrets
 import time
 import zlib
 from typing import Any, Awaitable, Callable, Iterable, Optional
+from urllib.parse import quote, unquote
 
 from .annotations import signature
 from .cache import MemoryCache
 from .logs import log_event
 from .problem import raw_error_body
+from .request import session_as_text, session_state, share_session
 from .security import api_key_headers
 
 HTTPMiddleware = Callable[..., Awaitable[Any]]
@@ -67,6 +70,33 @@ async def _call_maybe_await(fn, *args, **kwargs):
 
 
 _HOST_HEADER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$")
+# A name or an address, with an optional port, and nothing that could make it another host in a URL.
+_HOST_NAME = re.compile(r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]*)?")
+
+
+def _host_patterns(hosts: Iterable[str]) -> list[str]:
+    """Lower case, and an IPv6 address in the brackets that a ``Host`` header has around it."""
+    lowered = [h.lower() for h in hosts]
+    return [f"[{h}]" if h.count(":") > 1 and not h.startswith("[") else h for h in lowered]
+
+
+# What a path may hold unquoted in a URL.
+_PATH_SAFE = "/:@!$&'()*+,;=-._~"
+
+
+def _full_path(scope: dict) -> str:
+    """The quoted path of the URL that was asked for, with the ``root_path`` in front."""
+    root, path = scope.get("root_path") or "", scope.get("path", "")
+    raw = scope.get("raw_path")
+    if raw:
+        # As it was sent, when it is for this path: a middleware may have changed ``path`` alone.
+        sent = unquote(raw.decode("latin1"), errors="replace")
+        if sent == root + path or (sent == path and (path + "/").startswith(root + "/")):
+            return quote(raw, safe=_PATH_SAFE + "%")
+    # Some servers put the root path in front of ``path`` themselves.
+    if root and not (path + "/").startswith(root.rstrip("/") + "/"):
+        path = root + path
+    return quote(path, safe=_PATH_SAFE, errors="replace")
 
 
 class HTTPSRedirectMiddleware:
@@ -81,7 +111,7 @@ class HTTPSRedirectMiddleware:
 
     def __init__(self, *, redirect_status_code: int = 307, allowed_hosts: Optional[list[str]] = None):
         self.redirect_status_code = int(redirect_status_code)
-        self.allowed_hosts = None if allowed_hosts is None else [h.lower() for h in allowed_hosts]
+        self.allowed_hosts = None if allowed_hosts is None else _host_patterns(allowed_hosts)
 
     def _host_ok(self, host: str) -> bool:
         if not host or not _HOST_HEADER.match(host):
@@ -114,9 +144,8 @@ class HTTPSRedirectMiddleware:
                 await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", content_type)]})
                 await send({"type": "http.response.body", "body": error_body})
                 return
-            path = scope.get("root_path", "") + scope.get("path", "")
             qs = scope.get("query_string", b"")
-            location = f"https://{host}{path}"
+            location = f"https://{host}{_full_path(scope)}"
             if qs:
                 location += "?" + qs.decode("latin1")
             await send(
@@ -131,6 +160,21 @@ class HTTPSRedirectMiddleware:
         return wrapped
 
 
+def _hop_address(hop: str) -> str:
+    """The bare address in one ``X-Forwarded-For`` entry: no port, no brackets, IPv4 as IPv4."""
+    if ":" not in hop:
+        return hop
+    if hop.startswith("["):
+        host = hop[1:].split("]", 1)[0]
+    else:
+        host = hop.split(":", 1)[0] if hop.count(":") == 1 else hop
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return hop  # "unknown" or some other name: as it was sent
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
 class ProxyHeadersMiddleware:
     def __init__(
         self,
@@ -142,19 +186,22 @@ class ProxyHeadersMiddleware:
         forwarded_host_header: str = "x-forwarded-host",
     ):
         self.trusted_hosts = set((trusted_hosts or ["127.0.0.1", "::1"]))
+        self.trusted_hosts |= {_hop_address(h) for h in self.trusted_hosts}
         self.trusted_cidrs = [ipaddress.ip_network(c) for c in (trusted_cidrs or ["127.0.0.0/8", "::1/128"])]
         self.forwarded_proto_header = forwarded_proto_header.lower()
         self.forwarded_for_header = forwarded_for_header.lower()
         self.forwarded_host_header = forwarded_host_header.lower()
 
     def _is_trusted(self, client_ip: str) -> bool:
-        if client_ip in self.trusted_hosts:
+        # A server that listens on IPv6 for both sees 10.0.0.1 as ::ffff:10.0.0.1. Either form may be listed.
+        address = _hop_address(client_ip)
+        if client_ip in self.trusted_hosts or address in self.trusted_hosts:
             return True
         try:
-            ip = ipaddress.ip_address(client_ip)
+            ips = [ipaddress.ip_address(a) for a in {client_ip, address}]
         except ValueError:
             return False
-        return any(ip in net for net in self.trusted_cidrs)
+        return any(ip in net for net in self.trusted_cidrs for ip in ips)
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -177,11 +224,11 @@ class ProxyHeadersMiddleware:
             if host:
                 _upsert_header(child_headers, b"host", host.encode("latin1"))
                 child_scope["headers"] = child_headers
-            xff = (headers.get(self.forwarded_for_header) or [""])[-1]
+            xff = ",".join(headers.get(self.forwarded_for_header) or [])  # a proxy may add a line of its own
             if xff:
                 # Each proxy appends the address it saw, so only the right end is trustworthy:
                 # walk from the right past our own proxies. The left end is whatever the client sent.
-                hops = [h.strip() for h in xff.split(",") if h.strip()]
+                hops = [_hop_address(h.strip()) for h in xff.split(",") if h.strip()]
                 chosen = ""
                 for hop in reversed(hops):
                     chosen = hop
@@ -256,13 +303,15 @@ class CORSMiddleware:
             req_headers = (headers.get("access-control-request-headers") or [""])[-1]
             is_preflight = method == "OPTIONS" and bool(origin) and bool(req_method)
 
+            any_origin = self._allow_origin_value("") == "*"
+
             def cors_headers() -> list[tuple[bytes, bytes]]:
-                out: list[tuple[bytes, bytes]] = []
-                if not origin or not self._origin_allowed(origin):
+                # A cache may keep this reply and give it to a page of another origin, so it says
+                # that it depends on the origin, or allows any, whatever this request came with.
+                out: list[tuple[bytes, bytes]] = [] if any_origin else [(b"vary", b"Origin")]
+                if not any_origin and not (origin and self._origin_allowed(origin)):
                     return out
                 out.append((b"access-control-allow-origin", self._allow_origin_value(origin).encode("latin1")))
-                if "*" not in self.allow_origins or self.allow_credentials or self.allow_origin_regex is not None:
-                    out.append((b"vary", b"Origin"))
                 if self.allow_credentials:
                     out.append((b"access-control-allow-credentials", b"true"))
                 if self.expose_headers:
@@ -291,12 +340,14 @@ class CORSMiddleware:
             async def send_wrapper(msg):
                 if msg.get("type") == "http.response.start":
                     headers0 = list(msg.get("headers", []))
-                    extras = cors_headers()
-                    for k, v in extras:
-                        if k.lower() == b"vary":
+                    present = {k.lower(): v for k, v in headers0}
+                    for k, v in cors_headers():
+                        if k == b"vary":
                             _append_vary(headers0, v.decode("latin1"))
-                        else:
+                        elif k not in present or k == b"access-control-expose-headers":  # a list may be spread
                             headers0.append((k, v))
+                        elif origin and present[k] != origin.encode("latin1"):  # two values would make the browser refuse the reply
+                            _upsert_header(headers0, k, v)
                     msg = dict(msg)
                     msg["headers"] = headers0
                 await send(msg)
@@ -311,6 +362,17 @@ def _is_event_stream(start: Any) -> bool:
     return any(k.lower() == b"content-type" and v.lower().startswith(b"text/event-stream") for k, v in start.get("headers", []))
 
 
+_REFUSED_ENCODING = re.compile(r";\s*q=0(?:\.0*)?\s*(?:;|$)")
+
+
+def _accepted_encodings(values: list[str]) -> str:
+    """The ``Accept-Encoding`` lines as one lower-case list, without what they refuse with ``q=0``."""
+    accepted = ",".join(values).lower()
+    if "q=0" in accepted:
+        accepted = ",".join(x for x in accepted.split(",") if not _REFUSED_ENCODING.search(x))
+    return accepted
+
+
 class GZipMiddleware:
     def __init__(self, minimum_size: int = 500):
         self.minimum_size = int(minimum_size)
@@ -322,13 +384,12 @@ class GZipMiddleware:
                 return
 
             req_headers = _headers_to_map(scope.get("headers"))
-            accepted_encodings = ",".join(req_headers.get("accept-encoding") or []).lower()
+            accepted_encodings = _accepted_encodings(req_headers.get("accept-encoding") or [])
             if "gzip" not in accepted_encodings:
                 await app(scope, receive, send)
                 return
 
             start_msg: Optional[dict[str, Any]] = None
-            body_chunks: list[bytes] = []
             passthrough = False
 
             async def capture_send(msg):
@@ -350,15 +411,17 @@ class GZipMiddleware:
                         await send(start_msg)
                         await send(msg)
                         return
-                    body_chunks.append(bytes(msg.get("body", b"")))
+                    # The whole reply: send it now, since background tasks may still run before the app returns.
+                    passthrough = True
+                    await send_whole(send, start_msg, bytes(msg.get("body", b"")))
                     return
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if passthrough or start_msg is None:
-                return
+            if not passthrough and start_msg is not None:
+                await send_whole(send, start_msg, b"")
 
-            raw = b"".join(body_chunks)
+        async def send_whole(send, start_msg: dict[str, Any], raw: bytes):
             status = int(start_msg.get("status", 200))
             headers0 = list(start_msg.get("headers", []))
             header_map = {k.lower(): v for k, v in headers0}
@@ -418,14 +481,13 @@ class CompressionMiddleware:
                 return
 
             req_headers = _headers_to_map(scope.get("headers"))
-            accepted_encodings = ",".join(req_headers.get("accept-encoding") or [])
+            accepted_encodings = _accepted_encodings(req_headers.get("accept-encoding") or [])
             encoding = self._select_encoding(accepted_encodings)
             if encoding is None:
                 await app(scope, receive, send)
                 return
 
             start_msg: Optional[dict[str, Any]] = None
-            body_chunks: list[bytes] = []
             passthrough = False
 
             async def capture_send(msg):
@@ -447,15 +509,17 @@ class CompressionMiddleware:
                         await send(start_msg)
                         await send(msg)
                         return
-                    body_chunks.append(bytes(msg.get("body", b"")))
+                    # The whole reply: send it now, since background tasks may still run before the app returns.
+                    passthrough = True
+                    await send_whole(send, encoding, start_msg, bytes(msg.get("body", b"")))
                     return
                 await send(msg)
 
             await app(scope, receive, capture_send)
-            if passthrough or start_msg is None:
-                return
+            if not passthrough and start_msg is not None:
+                await send_whole(send, encoding, start_msg, b"")
 
-            raw = b"".join(body_chunks)
+        async def send_whole(send, encoding: str, start_msg: dict[str, Any], raw: bytes):
             status = int(start_msg.get("status", 200))
             headers0 = list(start_msg.get("headers", []))
             header_map = {k.lower(): v for k, v in headers0}
@@ -519,6 +583,8 @@ class RateLimitMiddleware:
         client = scope.get("client")
         ip = client[0] if isinstance(client, (tuple, list)) and client else "unknown"
         path = scope.get("path", "")
+        if "//" in path or path.endswith("/"):  # routes with parameters answer these spellings too
+            path = "/" + "/".join(seg for seg in path.split("/") if seg)
         return f"{ip}:{path}"
 
     def _evict(self, now: float) -> None:
@@ -542,7 +608,7 @@ class RateLimitMiddleware:
                 count = 0
                 reset_at = now + self.window_seconds
             if count >= self.max_requests:
-                retry_after = max(0, int(reset_at - now))
+                retry_after = max(1, math.ceil(reset_at - now))  # rounded down, the next try would be refused too
                 log_event("rate_limit.exceeded", level=30, key=key, path=scope.get("path", ""), limit=self.max_requests, window_seconds=self.window_seconds, retry_after=retry_after)
                 content_type, error_body = raw_error_body(scope, 429, "Too Many Requests")
                 headers = [(b"content-type", content_type)]
@@ -552,7 +618,7 @@ class RateLimitMiddleware:
                             (b"retry-after", str(retry_after).encode("ascii")),
                             (b"x-ratelimit-limit", str(self.max_requests).encode("ascii")),
                             (b"x-ratelimit-remaining", b"0"),
-                            (b"x-ratelimit-reset", str(int(reset_at)).encode("ascii")),
+                            (b"x-ratelimit-reset", str(math.ceil(reset_at)).encode("ascii")),
                         ]
                     )
                 await send({"type": "http.response.start", "status": 429, "headers": headers})
@@ -571,7 +637,7 @@ class RateLimitMiddleware:
                         [
                             (b"x-ratelimit-limit", str(self.max_requests).encode("ascii")),
                             (b"x-ratelimit-remaining", str(remaining).encode("ascii")),
-                            (b"x-ratelimit-reset", str(int(reset_at)).encode("ascii")),
+                            (b"x-ratelimit-reset", str(math.ceil(reset_at)).encode("ascii")),
                         ]
                     )
                     msg = dict(msg)
@@ -581,6 +647,11 @@ class RateLimitMiddleware:
             await app(scope, receive, send_wrapper)
 
         return wrapped
+
+
+def _session_changes(scope: dict) -> int:
+    state = session_state(scope)
+    return state["changes"] if state is not None else 0
 
 
 class ResponseCacheMiddleware:
@@ -602,27 +673,38 @@ class ResponseCacheMiddleware:
         self.key_func = key_func
         self.cache_statuses = set(cache_statuses or {200})
         self.cache = cache if cache is not None else MemoryCache(max_entries=max_entries)
+        self._warned_key = False
 
-    def _key(self, scope: dict):
+    def _key(self, scope: dict) -> Optional[str]:
         # No NUL: it marks the key of a copy kept for a Vary header, which no request may name.
-        return self._request_key(scope).replace("\x00", "%00")
+        key = self._request_key(scope)
+        return None if key is None else key.replace("\x00", "%00")
 
-    def _request_key(self, scope: dict):
+    def _request_key(self, scope: dict) -> Optional[str]:
         if self.key_func is not None:
             try:
                 return str(self.key_func(scope))
-            except Exception:
-                return "__cache_key_error__"
+            except Exception as exc:
+                # Without a key there is no telling whose reply it is, so it isn't cached.
+                if not self._warned_key:
+                    self._warned_key = True
+                    log_event("response_cache.key_failed", level=30, path=scope.get("path", ""), error_kind=type(exc).__name__, error_message=str(exc))
+                return None
         method = scope.get("method", "GET")
-        path = scope.get("path", "")
-        query = scope.get("query_string", b"")
+        # Quoted, so that a "?" in it can't pass for the start of the query.
+        path = quote(scope.get("path", ""), safe=_PATH_SAFE, errors="surrogatepass")
+        query = scope.get("query_string", b"").decode("latin1")
         headers = _headers_to_map(scope.get("headers"))
         accept = (headers.get("accept") or [""])[-1]
         # The host, for apps that answer by host name, and the encodings, so that a client that
         # takes no gzip isn't sent a compressed copy.
         host = (headers.get("host") or [""])[-1].lower()
         encoding = ",".join(headers.get("accept-encoding") or []).lower()
-        return f"{method}:{path}?{query.decode('latin1')}|accept={accept}|host={host}|accept-encoding={encoding}"
+        root = scope.get("root_path") or ""
+        if "|" in query or "|" in accept or "|" in host or "|" in encoding:  # it separates them
+            query, accept, host, encoding = (part.replace("|", "%7C") for part in (query, accept, host, encoding))
+        key = f"{method}:{path}?{query}|accept={accept}|host={host}|accept-encoding={encoding}"
+        return f"{key}|root={root}" if root else key  # mounted apps may share one cache
 
     @staticmethod
     def _variant(key: str, names, headers_map: dict) -> str:
@@ -640,13 +722,26 @@ class ResponseCacheMiddleware:
                 return
             headers_map = _headers_to_map(scope.get("headers"))
             private = api_key_headers() if self.private_headers is None else self.private_headers
+            agent_call = scope.get("cheema.mcp_call") or {}
+            if agent_call.get("borrowed_path") or (agent_call.get("signed_in") and self.private_headers != ()):
+                await app(scope, receive, send)
+                return
+            left_out: dict[str, Any] = agent_call.get("left_out", {})  # headers that the tool call doesn't pass on
             if "authorization" in headers_map or "cookie" in headers_map or any(h in headers_map for h in private):
                 # A response to a signed-in request may be personal: don't serve it to others.
                 await app(scope, receive, send)
                 return
             cache_key = self._key(scope)
+            if left_out and self.key_func is not None and self._key({**scope, "headers": [*scope["headers"], *left_out.values()]}) != cache_key:
+                cache_key = None
+            if cache_key is None:
+                await app(scope, receive, send)
+                return
             cached = await self.cache.get(cache_key)
             if cached is not None and cached[0] == "vary":  # this address has a copy per header value
+                if not left_out.keys().isdisjoint(cached[1]):
+                    await app(scope, receive, send)
+                    return
                 cached = await self.cache.get(self._variant(cache_key, cached[1], headers_map))
             if cached is not None:
                 status, headers, body = cached
@@ -655,67 +750,79 @@ class ResponseCacheMiddleware:
                 return
 
             start_msg: Optional[dict[str, Any]] = None
-            body_chunks: list[bytes] = []
             streaming = False
-            complete = False
+            session_before = _session_changes(scope)
 
             async def capture_send(msg):
-                nonlocal start_msg, streaming, complete
+                nonlocal start_msg, streaming
                 typ = msg.get("type")
                 if typ == "http.response.start":
                     start_msg = dict(msg)
                     return
                 if typ == "http.response.body":
                     if not streaming and not msg.get("more_body"):
-                        body_chunks.append(bytes(msg.get("body", b"")))
-                        complete = True
+                        # The whole reply: send it now, since background tasks may still run before the app returns.
+                        streaming = True
+                        body = bytes(msg.get("body", b""))
+                        await store(start_msg, body)
+                        await send(start_msg)
+                        await send({"type": "http.response.body", "body": body, "more_body": False})
                         return
                     if not streaming:  # a stream isn't stored, so don't hold it back
                         streaming = True
                         await send(start_msg)
                 await send(msg)
 
+            async def store(start_msg: dict[str, Any], body: bytes):
+                status = int(start_msg.get("status", 200))
+                headers = list(start_msg.get("headers", []))
+                header_map = {k.lower(): v for k, v in headers}
+                # A header may be repeated, so read every copy of these two.
+                cache_control = b",".join(v for k, v in headers if k.lower() == b"cache-control").decode("latin1").lower()
+                vary = sorted({
+                    name.strip().lower()
+                    for k, v in headers if k.lower() == b"vary"
+                    for name in v.decode("latin1").split(",") if name.strip()
+                })
+                should_cache = (
+                    status in self.cache_statuses
+                    and "no-store" not in cache_control
+                    and "private" not in cache_control
+                    and "no-cache" not in cache_control  # would have to be checked again before reuse
+                    and "*" not in vary
+                    and left_out.keys().isdisjoint(vary)
+                    and b"set-cookie" not in header_map
+                    # A SessionMiddleware or CSRFMiddleware around this one adds its cookie later.
+                    and _session_changes(scope) == session_before
+                    and not (scope.get("cheema.session_state") or {}).get("csrf_read")
+                )
+                if should_cache:
+                    key = cache_key
+                    if vary:
+                        await self.cache.set(cache_key, ("vary", vary), ttl=self.ttl_seconds)
+                        key = self._variant(cache_key, vary, headers_map)
+                    await self.cache.set(key, (status, headers, body), ttl=self.ttl_seconds)
+
             await app(scope, receive, capture_send)
-            if streaming or start_msg is None:
-                return
-
-            status = int(start_msg.get("status", 200))
-            headers = list(start_msg.get("headers", []))
-            body = b"".join(body_chunks)
-            header_map = {k.lower(): v for k, v in headers}
-            # A header may be repeated, so read every copy of these two.
-            cache_control = b",".join(v for k, v in headers if k.lower() == b"cache-control").decode("latin1").lower()
-            vary = sorted({
-                name.strip().lower()
-                for k, v in headers if k.lower() == b"vary"
-                for name in v.decode("latin1").split(",") if name.strip()
-            })
-            set_cookie = b"set-cookie" in header_map
-            should_cache = (
-                complete
-                and status in self.cache_statuses
-                and "no-store" not in cache_control
-                and "private" not in cache_control
-                and "no-cache" not in cache_control  # would have to be checked again before reuse
-                and "*" not in vary
-                and not set_cookie
-            )
-            if should_cache:
-                key = cache_key
-                if vary:
-                    await self.cache.set(cache_key, ("vary", vary), ttl=self.ttl_seconds)
-                    key = self._variant(cache_key, vary, headers_map)
-                await self.cache.set(key, (status, headers, body), ttl=self.ttl_seconds)
-
-            await send(start_msg)
-            await send({"type": "http.response.body", "body": body, "more_body": False})
+            if not streaming and start_msg is not None:  # the app sent no body at all
+                await send(start_msg)
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
         return wrapped
 
 
 class TrustedHostMiddleware:
     def __init__(self, allowed_hosts: list[str]):
-        self.allowed_hosts = [h.lower() for h in allowed_hosts]
+        self.allowed_hosts = _host_patterns(allowed_hosts)
+
+    def _host_ok(self, host: str) -> bool:
+        if "*" in self.allowed_hosts:
+            return True
+        m = _HOST_NAME.fullmatch(host)  # all of it: url_for() builds links from the whole header
+        if m is None and host:
+            return False
+        name = m.group(1).lower() if m else ""
+        return any(_match_host(pattern, name) for pattern in self.allowed_hosts)
 
     def __call__(self, app: ASGIApp):
         async def wrapped(scope, receive, send):
@@ -724,8 +831,7 @@ class TrustedHostMiddleware:
                 return
 
             headers = _headers_to_map(scope.get("headers"))
-            host = ((headers.get("host") or [""])[-1]).split(":", 1)[0].strip().lower()
-            if not any(_match_host(pattern, host) for pattern in self.allowed_hosts):
+            if not self._host_ok((headers.get("host") or [""])[-1].strip()):
                 if scope.get("type") == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
@@ -823,20 +929,26 @@ class SecurityHeadersMiddleware:
 class MemorySessionBackend:
     def __init__(self):
         self._store: dict[str, tuple[dict[str, Any], Optional[float]]] = {}
+        self._next_sweep = 0.0
 
     def get(self, session_id: str):
         item = self._store.get(session_id)
         if item is None:
             return None
         data, exp = item
-        if exp is not None and exp <= __import__("time").time():
+        if exp is not None and exp <= time.time():
             self._store.pop(session_id, None)
             return None
         return dict(data)
 
     def set(self, session_id: str, data: dict[str, Any], max_age: int):
-        exp = __import__("time").time() + int(max_age) if max_age > 0 else None
+        now = time.time()
+        exp = now + int(max_age) if max_age > 0 else None
         self._store[session_id] = (dict(data), exp)
+        # Most visitors never come back with their cookie, so their expired sessions are looked for, once a minute at most.
+        if now >= self._next_sweep:
+            self._store = {k: v for k, v in self._store.items() if v[1] is None or v[1] > now}
+            self._next_sweep = now + (min(60, int(max_age)) if max_age > 0 else 60)
 
     def delete(self, session_id: str):
         self._store.pop(session_id, None)
@@ -882,13 +994,17 @@ class SessionMiddleware:
         self.backend = backend
         self.session_id_bytes = int(session_id_bytes)
         self._keys = [secret_key.encode("utf-8")] + [k.encode("utf-8") for k in (secret_key_fallbacks or [])]
+        try:
+            self._sign("", self._keys[0])
+        except (TypeError, ValueError) as exc:  # known by name, but it can't sign here, such as shake_128
+            raise ValueError(f"unsupported signer_digest: {signer_digest}") from exc
         from .production import _note_secret
 
         _note_secret(self, secret_key, "SessionMiddleware secret_key")
 
     def _sign(self, value: str, key: bytes) -> str:
         msg = f"{self.signer_salt}.{value}".encode("utf-8")
-        return hmac.new(key, msg, getattr(hashlib, self.signer_digest)).hexdigest()
+        return hmac.new(key, msg, getattr(hashlib, self.signer_digest, self.signer_digest)).hexdigest()
 
     def _encode_token(self, value: str) -> str:
         signed = f"{value}.{int(time.time()):x}"
@@ -914,7 +1030,10 @@ class SessionMiddleware:
         return value
 
     def _encode_payload(self, data: dict[str, Any]) -> str:
-        payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        try:
+            payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:  # half of a surrogate pair: only its JSON escape can be stored
+            payload = json.dumps(data, separators=(",", ":")).encode("ascii")
         b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
         return self._encode_token(b64)
 
@@ -931,7 +1050,7 @@ class SessionMiddleware:
 
     def _cookie_value(self, scope_headers: list[tuple[bytes, bytes]] | None) -> str:
         headers = _headers_to_map(scope_headers)
-        raw = (headers.get("cookie") or [""])[-1]
+        raw = "; ".join(headers.get("cookie") or [])  # HTTP/2 clients may send several lines
         for item in raw.split(";"):
             item = item.strip()
             if not item or "=" not in item:
@@ -949,7 +1068,7 @@ class SessionMiddleware:
             bits.append(f"Domain={self.domain}")
         if clear:
             bits.append("Max-Age=0")
-        else:
+        elif self.max_age > 0:  # otherwise the cookie lasts until the browser is closed
             bits.append(f"Max-Age={self.max_age}")
         if self.https_only:
             bits.append("Secure")
@@ -958,21 +1077,46 @@ class SessionMiddleware:
         return "; ".join(bits).encode("latin1")
 
     def __call__(self, app: ASGIApp):
-        async def load(scope):
+        # How many more sessions to check for a change that is lost, which is said once. Checking takes
+        # time that grows with the session, so it ends after a while, and after one that is large.
+        looks = 1000
+
+        async def load(scope) -> bool:
+            """Put the session into the scope. Says whether the backend had one for the cookie."""
             token = self._cookie_value(scope.get("headers"))
-            scope["cheema.session_dirty"] = False
-            scope["cheema.session_clear"] = False
-            scope["cheema.session_rotate"] = False
+            loaded = None
             if self.backend is None:
-                scope["cheema.session"] = self._decode_payload(token) if token else {}
+                data = self._decode_payload(token) if token else {}
             else:
                 session_id = self._decode_token(token) if token else None
                 scope["cheema.session_id"] = session_id
                 if session_id:
                     loaded = await _call_maybe_await(self.backend.get, session_id)
-                    scope["cheema.session"] = dict(loaded or {})
-                else:
-                    scope["cheema.session"] = {}
+                data = dict(loaded or {})
+            state = scope.get("cheema.session_state")
+            if state is None or "data" in state:  # CSRFMiddleware makes an empty one, when it runs first
+                state = scope["cheema.session_state"] = {}
+            state.update(data=data, dirty=False, clear=False, rotate=False, csrf_new=False, changes=0, look_for_changes=looks > 0)
+            share_session(scope, state)
+            return bool(loaded)
+
+        async def save(scope, state, had_data: bool) -> Optional[str]:
+            """Save a changed session and return the cookie value to send, or ``None`` to send none."""
+            if self.backend is None:
+                return self._encode_payload(state["data"])
+            sid = scope.get("cheema.session_id")
+            if sid and state["rotate"]:
+                await _call_maybe_await(self.backend.delete, sid)
+                sid = None
+            elif sid and had_data and not await _call_maybe_await(self.backend.get, sid):
+                # Signed out, or moved to a new id, by another request while this one ran: saving
+                # would make the old cookie work again.
+                return None
+            if not sid:
+                sid = secrets.token_urlsafe(self.session_id_bytes)
+                scope["cheema.session_id"] = sid
+            await _call_maybe_await(self.backend.set, sid, state["data"], self.max_age)
+            return self._encode_token(sid)
 
         async def wrapped(scope, receive, send):
             scope_type = scope.get("type")
@@ -986,31 +1130,30 @@ class SessionMiddleware:
                 await app(scope, receive, send)
                 return
 
-            await load(scope)
+            had_data = await load(scope)
 
             async def send_wrapper(msg):
+                nonlocal looks
                 if msg.get("type") == "http.response.start":
                     headers = list(msg.get("headers", []))
-                    if scope.get("cheema.session_clear"):
+                    state = session_state(scope)
+                    if state["clear"]:
                         sid = scope.get("cheema.session_id")
                         if self.backend is not None and sid:
                             await _call_maybe_await(self.backend.delete, sid)
                         headers.append((b"set-cookie", self._build_set_cookie("", clear=True)))
-                    elif scope.get("cheema.session_dirty"):
-                        session_data = scope.get("cheema.session") or {}
-                        if self.backend is None:
-                            cookie_val = self._encode_payload(session_data)
-                        else:
-                            sid = scope.get("cheema.session_id")
-                            if sid and scope.get("cheema.session_rotate"):
-                                await _call_maybe_await(self.backend.delete, sid)
-                                sid = None
-                            if not sid:
-                                sid = secrets.token_urlsafe(self.session_id_bytes)
-                                scope["cheema.session_id"] = sid
-                            await _call_maybe_await(self.backend.set, sid, session_data, self.max_age)
-                            cookie_val = self._encode_token(sid)
-                        headers.append((b"set-cookie", self._build_set_cookie(cookie_val, clear=False)))
+                    elif state["dirty"] or state["csrf_new"]:
+                        cookie_val = await save(scope, state, had_data)
+                        if cookie_val is not None:
+                            headers.append((b"set-cookie", self._build_set_cookie(cookie_val, clear=False)))
+                    elif looks > 0 and "before" in state:
+                        looks = looks - 1 if len(state["before"] or "") < 20_000 else 0
+                        if session_as_text(state["data"]) != state["before"]:
+                            looks = 0
+                            log_event(
+                                "session.change_lost", level=30, route=scope.get("cheema.route"),
+                                message="request.session was changed in place, which isn't saved: use set_session_value() or set_session()",
+                            )
                     msg = dict(msg)
                     msg["headers"] = headers
                 await send(msg)
@@ -1052,7 +1195,7 @@ class CSRFMiddleware:
 
     def _cookie_value(self, scope_headers: list[tuple[bytes, bytes]] | None) -> str:
         headers = _headers_to_map(scope_headers)
-        raw = (headers.get("cookie") or [""])[-1]
+        raw = "; ".join(headers.get("cookie") or [])  # HTTP/2 clients may send several lines
         for item in raw.split(";"):
             item = item.strip()
             if not item or "=" not in item:
@@ -1080,7 +1223,8 @@ class CSRFMiddleware:
             method = scope.get("method", "GET").upper()
             path = scope.get("path", "")
 
-            session = scope.get("cheema.session") if self.use_session else None
+            state = session_state(scope)
+            session = (state["data"] if state is not None else scope.get("cheema.session")) if self.use_session else None
             session_token = None
             if isinstance(session, dict):
                 raw = session.get(self.session_key)
@@ -1097,10 +1241,16 @@ class CSRFMiddleware:
             if isinstance(session, dict):
                 if session.get(self.session_key) != token:
                     session[self.session_key] = token
-                    scope["cheema.session"] = session
-                    scope["cheema.session_dirty"] = True
-                    scope["cheema.session_clear"] = False
+                    if state is not None:
+                        # Not "dirty": a cached reply is kept from others only when the app changed the session.
+                        state.update(csrf_new=True, clear=False)
+                        share_session(scope, state)
+                    else:
+                        scope["cheema.session"] = session
+                        scope["cheema.session_dirty"] = True
+                        scope["cheema.session_clear"] = False
             scope["cheema.csrf_token"] = token
+            scope.setdefault("cheema.session_state", {})["csrf_read"] = False
 
             # A tool call the app's MCP endpoint makes to itself carries "cheema.mcp_call" in its
             # scope, which no HTTP client can set; it was checked when it reached the endpoint.

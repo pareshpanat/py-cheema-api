@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import json
@@ -9,10 +10,12 @@ import os
 import re
 import sys
 import time
+import traceback
+import types
 import warnings
-from collections import abc
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, is_dataclass, replace
+from collections import abc, deque
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
 from html import escape
@@ -25,10 +28,12 @@ from typing import (
     Mapping,
     Optional,
     TypedDict,
+    Union,
+    cast,
     get_args,
     get_origin,
 )
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 from .annotations import (
     has_later_names,
@@ -39,7 +44,15 @@ from .annotations import (
     resolved_return,
     signature,
 )
-from .cache import CacheBackend, RouteCache, default_cache, etag_matches, make_etag
+from .authz import _principal
+from .cache import (
+    CacheBackend,
+    MemoryCache,
+    RouteCache,
+    default_cache,
+    etag_matches,
+    make_etag,
+)
 from .coerce import is_body_type, strip_type
 from .data import (
     CSVResponse,
@@ -47,6 +60,7 @@ from .data import (
     NDJSONResponse,
     is_table,
     pick_format,
+    table_columns,
     table_response,
 )
 from .databases.base import check_database
@@ -58,6 +72,7 @@ from .deps import (
     _raise_collected,
     build_dependency_graph,
     check_content_type,
+    close_dependencies,
     compile_route_plan,
     format_dependency_graph,
     iter_dependency_markers,
@@ -69,16 +84,26 @@ from .deps import (
 from .errors import HTTPError, NoMatchFound, error_headers
 from .events.bus import Event, EventBus
 from .extensions import setup_extension
+from .gates import ask_gate, check_gate
 from .logs import (
+    _NO_NAME,
     LoggingMiddleware,
+    _redact_text,
     configure_logging,
     error_logger,
     install_log_redaction,
     log_event,
+    one_line,
 )
 from .middleware import MiddlewareStack
-from .models import _REPLY, Model, compile_model_validator, compile_type_validator
-from .mounts import MountedLifespan, is_starlette_app
+from .models import (
+    _REPLY,
+    FieldInfo,
+    Model,
+    compile_model_validator,
+    compile_type_validator,
+)
+from .mounts import PATH_ROOT, SENT_ROOT, MountedLifespan, is_starlette_app, public_path
 from .openapi import build_openapi
 from .problem import ProblemDetailsResponse, problem_from_error
 from .production import (
@@ -86,6 +111,7 @@ from .production import (
     SecurityFinding,
     SecurityPolicy,
     _mark_gate,
+    _reaches_a_handler,
     apply_production_defaults,
     is_production,
     security_findings,
@@ -97,18 +123,37 @@ from .pydantic_compat import (
     validate_pydantic_model,
 )
 from .request import Request, State, WebSocket
+from .resilience import holds_slot
 from .response import (
+    APP_ENCODERS,
+    ClientWatch,
     EventSourceResponse,
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
+    SSEEvent,
     StreamingResponse,
     TextResponse,
+    _find_encoder,
+    close_content,
     stream_until_disconnect,
 )
-from .response_filter import compile_response_filter, wraps_model
-from .routing import Router, _is_valid_converter_value, _segment_params, _segment_parts
+from .response_filter import (
+    _FilteredTable,
+    compile_response_filter,
+    compile_validated_filter,
+    field_aliases,
+    wraps_model,
+)
+from .routing import (
+    Match,
+    Router,
+    _is_valid_converter_value,
+    _segment_params,
+    _segment_parts,
+)
 from .security import api_key_headers
 from .utils import call_callable, is_async_callable, run_sync
 
@@ -116,6 +161,7 @@ if TYPE_CHECKING:
     from typing import Unpack
 
 Handler = Callable[..., Awaitable[Any]]
+_PATH_SAFE = "/:@!$&'()*+,;=-._~"  # what a URL path may hold as it is
 _STATE_MISSING = object()
 
 
@@ -214,17 +260,18 @@ class Route:
     subprotocols: list[str] | None = None
     dependencies: list[Depends] | None = None
     response_class: Optional[type] = None
+    app_response_class: bool = False  # ``response_class`` is the app's default, not the route's own
     response_headers: list[tuple[bytes, bytes]] | None = None
     cache: Optional[RouteCache] = None
     max_body_bytes: Optional[int] = None
     max_file_size: Optional[int] = None
-    reply_trim: Optional[tuple[Any, Any, bool, bool]] = None
+    reply_trim: Optional[_ReplyTrim] = None
     stream_item: Any = None
     async_handler: Optional[Handler] = None  # ``handler`` if it is async, so requests don't inspect it again
 
 
 # The parts of a Route worked out from types, which change once a later name can be looked up.
-_RESPONSE_ROUTE_FIELDS = ("response_model", "validate_response_fn", "response_filter_fn", "response_model_derived", "stream_item")
+_RESPONSE_ROUTE_FIELDS = ("response_model", "validate_response_fn", "response_filter_fn", "response_model_derived", "stream_item", "reply_trim")
 _TYPED_ROUTE_FIELDS = (
     "param_specs", "sig", "request_body_model", "request_body_type", "request_body_param_name",
     "request_body_param_names", "validate_body_fn", *_RESPONSE_ROUTE_FIELDS,
@@ -263,30 +310,70 @@ def _database_info(db: Any) -> dict[str, Any]:
     return {"backend": type(db).__name__}
 
 
+def _row_class(response_class: Optional[type]) -> bool:
+    return response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
+
+
 def _filter_response(shape: Callable[[Any], Any], result: Any, response_class: Optional[type]) -> Any:
-    """Apply a ``response_model`` filter without changing which kind of reply the client gets."""
+    """Apply a ``response_model`` filter to what a handler returned."""
     if isinstance(result, Response):
         return result
-    streams_rows = response_class is not None and issubclass(response_class, (CSVResponse, NDJSONResponse, JSONArrayResponse))
+    streams_rows = _row_class(response_class)
     if is_table(result):
         return result if response_class is not None and not streams_rows else shape(result)
-    if response_class is not None and issubclass(response_class, EventSourceResponse) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
-        return shape.events(result)
-    if (streams_rows or response_class is None) and (inspect.isgenerator(result) or inspect.isasyncgen(result)):
-        # A plain generator reply runs in a thread, so a slow one doesn't stop the server.
-        return shape.rows(_off_loop(result) if response_class is None and inspect.isgenerator(result) else result)
-    filtered = shape(result)
-    if filtered is result:
-        return result
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
+        if response_class is not None and issubclass(response_class, EventSourceResponse):
+            return shape.events(result)
+        if streams_rows or response_class is None:
+            # A plain generator reply runs in a thread, so a slow one doesn't stop the server.
+            return shape.rows(_off_loop(result) if response_class is None and inspect.isgenerator(result) else result)
+    return shape(result)
+
+
+def _same_envelope(result: Any, reply: Any, response_class: Optional[type]) -> Any:
+    """``reply``, made from ``result`` by a filter, without changing which kind of reply the client gets."""
+    if reply is result or response_class is not None or not isinstance(reply, (dict, list)):
+        return reply
     # _to_response sends anything that isn't a JSON value as {"ok": true, "result": ...}.
     plain = result is None or isinstance(result, (dict, list, int, float, str)) or is_pydantic_model_instance(result)
-    if response_class is None and not plain and isinstance(filtered, (dict, list)):
-        return {"ok": True, "result": filtered}
-    return filtered
+    return reply if plain else {"ok": True, "result": reply}
 
 
 def _finite_or_none(value: float) -> Optional[float]:
     return value if math.isfinite(value) else None
+
+
+def _named_type(tp: Any) -> Any:
+    """``Item`` for ``type X = Item``. An alias of ``Annotated[...]`` stays as it is."""
+    found = tp
+    while type(found).__name__ == "TypeAliasType":
+        found = found.__value__
+    return tp if get_origin(found) is Annotated else found
+
+
+def _body_validator(ann: Any) -> Callable[..., Any]:
+    """Checks a body parameter: ``Annotated[Item, "doc"]`` and ``type X = Item`` as ``Item`` itself is."""
+    info = None
+    while True:
+        if type(ann).__name__ == "TypeAliasType":
+            ann = ann.__value__
+        elif get_origin(ann) is Annotated:
+            ann, *meta = get_args(ann)
+            info = info or next((m for m in meta if isinstance(m, FieldInfo)), None)
+        else:
+            break
+    if any(type(a).__name__ == "TypeAliasType" for a in get_args(ann)) and get_origin(ann) in (Union, types.UnionType):  # ``Alias | None``
+        ann = Union[tuple(_named_type(a) for a in get_args(ann))]
+    if isinstance(ann, type) and issubclass(ann, Model):
+        return compile_model_validator(ann)
+    return compile_type_validator(ann if info is None else Annotated[ann, info])
+
+
+def _default_value(candidate: ParamSpec) -> Any:
+    """What a body parameter that wasn't sent gets: its default, and a copy of a list or dict."""
+    if candidate.copy_default is not None:
+        return candidate.copy_default()
+    return candidate.param.default if candidate.param is not None else candidate.default
 
 
 def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:
@@ -298,8 +385,73 @@ def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:
     return check
 
 
-async def _disconnected() -> dict[str, Any]:
-    return {"type": "http.disconnect"}
+# How long an exception handler may take, if ``request_timeout`` is less.
+_ERROR_HANDLER_TIMEOUT = 30.0
+# How long a stream runs before the app looks whether its client is still there.
+_LOOK_AFTER = 0.25
+# From what size on the app watches whether the client of a file is still there.
+_BIG_FILE = 1_000_000
+# How many streams may run on after their clients have left, if ``max_concurrency`` is less.
+_MIN_ABANDONED = 100
+# How long one may that keeps a database connection.
+_KEEPS_CONNECTION = 10.0
+
+
+class _Abandoned:
+    """A stream that runs on after its client has left."""
+
+    __slots__ = ("loop", "route", "stop", "timer")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, route: Any, stop: Callable[[], None]):
+        self.loop = loop
+        self.route = route
+        self.stop = stop
+        self.timer: Optional[asyncio.TimerHandle] = None
+
+
+class _Slot:
+    """One of the app's ``max_concurrency`` request slots, given back once."""
+
+    __slots__ = ("_sem",)
+
+    def __init__(self, sem: asyncio.Semaphore):
+        self._sem: Optional[asyncio.Semaphore] = sem
+
+    def release(self) -> None:
+        sem, self._sem = self._sem, None
+        if sem is not None:
+            sem.release()
+
+
+def _pace(running: Any, plain: bool) -> Callable[[], Any]:
+    """What a stream without a client waits on after each chunk. Nothing slows its sending any more,
+    so content that never waits would take all the time there is: together they get about a quarter.
+    Content that waits for something leaves the others their time, and isn't slowed. ``plain`` is
+    content that isn't async, which never lets anyone in."""
+    loop = asyncio.get_running_loop()
+    since = time.perf_counter()
+    owed = 0.0
+    turn = waited = 0  # equal once the loop has gone round twice: more than a sleep(0) in the content
+
+    def seen(number: int) -> None:
+        nonlocal waited
+        waited = number
+
+    async def pace() -> None:
+        nonlocal since, owed, turn
+        took = time.perf_counter() - since
+        owed = owed + 3 * took * max(len(running), 1) if plain or waited != turn else 0.0
+        if owed > 0.005:
+            pause, owed = owed, 0.0
+            await asyncio.sleep(pause)
+        else:
+            await asyncio.sleep(0)
+        since = time.perf_counter()
+        turn += 1
+        loop.call_soon(loop.call_soon, seen, turn)
+
+    return pace
+
 
 def _stream_item(annotation: Any) -> Any:
     """``Item`` from ``AsyncIterator[Item]`` and the like, else ``None``."""
@@ -370,43 +522,178 @@ def _unknown_value(value: Any, encoders: dict, seen: Optional[set[int]] = None) 
     return None
 
 
-def _trim_reply(returned: Any, reply: Any, include: Optional[frozenset], exclude: Optional[frozenset], unset: bool, none: bool) -> Any:
-    """Apply ``response_model_include``, ``exclude``, ``exclude_unset`` and ``exclude_none``.
+@dataclass(frozen=True, slots=True)
+class _ReplyTrim:
+    """``response_model_include``, ``exclude``, ``exclude_unset`` and ``exclude_none`` of a route."""
+    include: Optional[frozenset]
+    exclude: Optional[frozenset]
+    unset: bool
+    none: bool
+    aliases: dict[str, frozenset[str]]  # every key of a field that has an alias
+    encoders: dict[type, Callable[[Any], Any]]
+
+
+def _reply_trim(model: Any, include: Any, exclude: Any, unset: bool, none: bool, encoders: dict) -> Optional[_ReplyTrim]:
+    if include is None and exclude is None and not unset and not none:
+        return None
+    top, every = field_aliases(model) if model is not None else ({}, {})
+
+    def keys(names: Any) -> Optional[frozenset]:
+        # A reply may hold a field under its name or its alias, and either may be given here.
+        return None if names is None else frozenset(k for name in names for k in top.get(name, (name,)))
+
+    return _ReplyTrim(keys(include), keys(exclude), bool(unset), bool(none), every, encoders)
+
+
+def _trim_reply(returned: Any, reply: Any, trim: _ReplyTrim, top: bool = True) -> Any:
+    """Apply a route's trim options to one reply, or to one row of a stream.
 
     ``include`` and ``exclude`` name top-level fields; the other two apply at every depth.
     """
-    if isinstance(reply, list):
-        sources = returned if isinstance(returned, (list, tuple)) and len(returned) == len(reply) else reply
-        return [_trim_reply(a, b, include, exclude, unset, none) for a, b in zip(sources, reply)]
     if not isinstance(reply, dict):
-        return reply
+        if is_pydantic_model_instance(reply) or (is_dataclass(reply) and not isinstance(reply, type)):
+            encoder = _find_encoder(reply, trim.encoders)
+            reply = encoder(reply) if encoder is not None else dump_pydantic_model(reply) if is_pydantic_model_instance(reply) else asdict(reply)
+        if isinstance(reply, (list, tuple, set, frozenset, deque)):
+            sources = returned if isinstance(returned, (list, tuple, set, frozenset, deque)) and len(returned) == len(reply) else reply
+            return [_trim_reply(a, b, trim, top) for a, b in zip(sources, reply)]
+        if not isinstance(reply, dict):
+            return reply
+    include, exclude = (trim.include, trim.exclude) if top else (None, None)
     present = None
-    if unset:
+    if trim.unset:
         if is_pydantic_model_instance(returned):
             present = returned.model_fields_set
         elif isinstance(returned, dict):
-            present = set(returned)
+            present = returned
     out = {}
     for key, value in reply.items():
         if (include is not None and key not in include) or (exclude is not None and key in exclude):
             continue
-        if (present is not None and key not in present) or (none and value is None):
+        name = key
+        if present is not None and key not in present:
+            # The handler may have set it under its alias.
+            name = next((k for k in trim.aliases.get(key, ()) if k in present), None)
+            if name is None:
+                continue
+        if trim.none and value is None:
             continue
-        if (unset or none) and isinstance(value, (dict, list)):
-            source = returned.get(key, value) if isinstance(returned, dict) else getattr(returned, str(key), value)
-            value = _trim_reply(source, value, None, None, unset, none)
+        if (trim.unset or trim.none) and not isinstance(value, (str, int, float, bytes, type(None))):
+            source = returned.get(name, value) if isinstance(returned, dict) else getattr(returned, str(name), value)
+            value = _trim_reply(source, value, trim, False)
         out[key] = value
     return out
 
 
-def _head_only(response: Response) -> Response:
-    """The status and headers of a GET reply, for an automatic HEAD."""
-    if isinstance(response, FileResponse):
+def _trim_result(returned: Any, reply: Any, trim: _ReplyTrim, response_class: Optional[type]) -> Any:
+    """``_trim_reply`` for whatever a handler gave: a table or a generator is trimmed row by row."""
+    streams_rows = _row_class(response_class)
+    if is_table(reply):
+        columns = table_columns(reply)
+        if columns is None or (response_class is not None and not streams_rows):
+            return reply
+        kept = [c for c in columns if (trim.include is None or c in trim.include) and (trim.exclude is None or c not in trim.exclude)]
+        return _FilteredTable(reply, columns, kept, lambda row: _trim_reply(row, row, trim))
+    if not (inspect.isgenerator(reply) or inspect.isasyncgen(reply)):
+        return _trim_reply(returned, reply, trim)
+    events = response_class is not None and issubclass(response_class, EventSourceResponse)
+    if response_class is not None and not events and not streams_rows:
+        return reply
+
+    if response_class is not None and issubclass(response_class, CSVResponse):
+        # The first row names the columns: one that is empty there would be lost for every row.
+        trim = replace(trim, unset=False, none=False)
+
+    def one(row: Any) -> Any:
+        if isinstance(row, SSEEvent):  # a dataclass too, so this comes first
+            return replace(row, data=one(row.data))
+        return _trim_reply(row, row, trim)
+
+    if inspect.isgenerator(reply) and response_class is not None:
+        return (one(row) for row in reply)
+
+    async def rows():
+        async for row in _off_loop(reply):
+            yield one(row)
+
+    return rows()
+
+
+_OWN_CLASSES = frozenset({Response, JSONResponse, TextResponse, HTMLResponse, RedirectResponse, FileResponse, StreamingResponse, EventSourceResponse})
+
+
+def _own_response(response: Response) -> Response:
+    """A copy for one request: a handler may return the same object each time, and the cookies,
+    headers and tasks that a request adds must not reach the next visitor."""
+    try:
+        if type(response) in _OWN_CLASSES:  # the same as copy.copy(), in a quarter of the time
+            own = object.__new__(type(response))
+            own.__dict__.update(response.__dict__)
+        else:
+            own = copy.copy(response)
+        headers = response.headers
+        own.headers = headers[:] if type(headers) is list else copy.copy(headers)
+    except Exception:  # a class of the app's own that can't be copied
         return response
+    return own
+
+
+def _default_class_for(response_class: Any, result: Any) -> Optional[type]:
+    """``default_response_class``, or ``None`` for a result it can't send and the app can without it."""
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
+        return None if getattr(response_class, "send", None) is Response.send else response_class
+    if response_class.__init__ in _ONE_VALUE_INITS and (isinstance(result, (bytes, bytearray, memoryview)) or is_table(result)):
+        return None
+    return response_class
+
+
+# A class with a constructor of its own may know what to do with bytes or a table.
+_ONE_VALUE_INITS = (JSONResponse.__init__, TextResponse.__init__, HTMLResponse.__init__)
+
+
+@functools.lru_cache(maxsize=256)
+def _response_class_options(response_class: type) -> tuple[bool, int]:
+    """Whether a class takes the app's ``encoders``, and the status it has when the route sets none."""
+    try:
+        params = signature(response_class).parameters
+    except (TypeError, ValueError):
+        params = {}
+    encoders, status = params.get("encoders"), params.get("status")
+    own_status = 200
+    if issubclass(response_class, RedirectResponse):
+        own_status = status.default if status is not None and isinstance(status.default, int) else 307
+    # An ``encoders`` with a default of its own is the class's choice.
+    return encoders is not None and encoders.default is None, own_status
+
+
+def _head_only(response: Response) -> Response:
+    """The status and headers of a GET reply, for a HEAD request."""
+    if isinstance(response, FileResponse):
+        if type(response).send is not FileResponse.send:  # a subclass that sends its own way
+            return response
+        if response.status not in (204, 304) and not any(k.lower() == b"content-length" for k, _ in response.headers or []):
+            response._set_base_headers()
+        return Response(status=response.status, headers=list(response.headers or []), body=b"", background=response.background)
     headers = list(response.headers or [])
     if type(response).send is Response.send and response.status not in (204, 304) and not any(k.lower() == b"content-length" for k, _ in headers):
         headers.append((b"content-length", str(len(bytes(response.body))).encode("ascii")))
     return Response(status=response.status, headers=headers, body=b"", background=response.background)
+
+
+def _private_state(scope: Any) -> tuple:
+    """What a handler may change that makes its reply one visitor's own: the session and the tasks to run."""
+    shared = scope.get("cheema.session_state") or {}
+    changed = tuple(bool(scope.get(f"cheema.session_{what}") or shared.get(what)) for what in ("dirty", "clear", "rotate"))
+    noted = (shared.get("changes"), shared.get("csrf_read"))
+    # Something ahead of the handler may have changed the session already, so its content counts too.
+    session = dict(scope.get("cheema.session") or {}) if any(changed) else None
+    tasks = scope.get("cheema.background")
+    return changed, noted, session, len(tasks.tasks) if tasks is not None else 0
+
+
+# What needs no quoting in a route cache key, which is most of it.
+_PLAIN_HOST = re.compile(r"[a-z0-9.:_\[\]-]*")
+_PLAIN_VARY = re.compile(r"[^%&|?]*", re.DOTALL)
 
 
 def _chain_background(first: Any, tasks: Any) -> Any:
@@ -540,7 +827,7 @@ def _wraps_an_app(mw: Any) -> bool:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: bool = False, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: Optional[bool] = None, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False, abandoned_stream_timeout: Optional[float] = 300.0):
         self.router=Router()
         # list[Out], Out | None and other shapes around a model send only the model's fields.
         self.filter_response_containers = bool(filter_response_containers)
@@ -552,8 +839,11 @@ class Cheema:
         #: ``response_model`` given as a name, or naming a class defined later, filters replies too.
         self.resolve_later_response_models = bool(resolve_later_response_models)
         self._unsettled: list[_Unsettled] = []
-        #: A streaming reply stops when its client leaves, instead of running on.
-        self.stop_streams_on_disconnect = bool(stop_streams_on_disconnect)
+        #: ``True``: a streaming reply stops as soon as its client leaves. ``None``: it may run on for
+        #: ``abandoned_stream_timeout`` seconds, without its request slot. ``False``: it runs on, in its slot.
+        self.stop_streams_on_disconnect = None if stop_streams_on_disconnect is None else bool(stop_streams_on_disconnect)
+        self.abandoned_stream_timeout = abandoned_stream_timeout
+        self._abandoned: dict[Any, _Abandoned] = {}  # streams that run on without a client, oldest first
         self.validate_dependency_bodies = bool(validate_dependency_bodies)
         self.reject_unknown_results = bool(reject_unknown_results)
         self.strict_json = bool(strict_json)
@@ -595,6 +885,7 @@ class Cheema:
         }
         self._static_mounts: list[StaticMount] = []
         self._warned_upload_limit = False
+        self._warned_streams: set[Any] = set()  # routes of which a stream was stopped
         self._subapps: list[tuple[str, Any]] = []
         self._host_mounts: list[tuple[str, Any]] = []
         self.redirect_slashes = bool(redirect_slashes)
@@ -605,6 +896,7 @@ class Cheema:
         self._swagger_js_url = swagger_js_url
         self._swagger_css_url = swagger_css_url
         self._redoc_js_url = redoc_js_url
+        check_gate(docs_auth, "docs_auth=")
         self._docs_auth = docs_auth
         self._operation_id_strategy = operation_id_strategy
         self._operation_id_generator = operation_id_generator
@@ -685,8 +977,10 @@ class Cheema:
         self._security_checked = False
         self._security_refusal: Optional[InsecureSettingsError] = None
         self._actuators: list[Any] = []
-        # Set when a parent app mounts this one with auth=, which gates every route here.
-        self._gated_by_parent = False
+        # Where parent apps mount this one: (parent, key in its _mount_auth).
+        self._mounted_at: list[tuple[Cheema, tuple[str, str]]] = []
+        self._root_routes: dict[str, tuple[int, Router]] = {}
+        self._self_hosted_assets: set[str] = set()
         # Hide tokens, keys, passwords and card numbers in logs and HTTPError replies (opt-in).
         self._redact_secrets = bool(redact_secrets)
         self.log_format = log_format
@@ -736,18 +1030,22 @@ class Cheema:
         if self._openapi_url:
             @self.get(self._openapi_url, internal=True, include_in_schema=False)
             async def _openapi(req: Request):
-                await self._authorize_docs(req)
+                refused = await self._authorize_docs(req)
+                if refused is not None:
+                    return refused
                 return self.openapi()
 
         if self._docs_url:
             @self.get(self._docs_url, internal=True, include_in_schema=False)
             async def _docs(req: Request):
-                await self._authorize_docs(req)
+                refused = await self._authorize_docs(req)
+                if refused is not None:
+                    return refused
                 spec_url = json.dumps(self._spec_url(req)).replace("<", "\\u003c")
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{escape(self._title)} - Docs</title>
-<link rel="stylesheet" href="{escape(self._swagger_css_url)}"{_sri_attrs(self._swagger_css_url)}/></head>
+<link rel="stylesheet" href="{escape(self._asset_url(req, self._swagger_css_url))}"{_sri_attrs(self._swagger_css_url)}/></head>
 <body><div id="swagger-ui"></div>
-<script src="{escape(self._swagger_js_url)}"{_sri_attrs(self._swagger_js_url)}></script>
+<script src="{escape(self._asset_url(req, self._swagger_js_url))}"{_sri_attrs(self._swagger_js_url)}></script>
 <script>window.onload=()=>{{SwaggerUIBundle({{url:{spec_url},dom_id:"#swagger-ui"}});}};</script>
 </body></html>'''
                 return HTMLResponse(html)
@@ -755,27 +1053,34 @@ class Cheema:
         if self._redoc_url:
             @self.get(self._redoc_url, internal=True, include_in_schema=False)
             async def _redoc(req: Request):
-                await self._authorize_docs(req)
+                refused = await self._authorize_docs(req)
+                if refused is not None:
+                    return refused
                 html=f'''<!doctype html><html><head><meta charset="utf-8"/><title>{escape(self._title)} - ReDoc</title></head>
-<body><redoc spec-url="{escape(self._spec_url(req))}"></redoc><script src="{escape(self._redoc_js_url)}"{_sri_attrs(self._redoc_js_url)}></script></body></html>'''
+<body><redoc spec-url="{escape(self._spec_url(req))}"></redoc><script src="{escape(self._asset_url(req, self._redoc_js_url))}"{_sri_attrs(self._redoc_js_url)}></script></body></html>'''
                 return HTMLResponse(html)
 
     def _spec_url(self, req: Request) -> str:
         """Where the docs page loads the schema from, behind a proxy path too."""
         url = self._openapi_url or "/openapi.json"
-        root = str(req.scope.get("root_path") or "").rstrip("/")
-        return root + url if url.startswith("/") else url
+        return public_path(req.scope, url) if url.startswith("/") else url
 
-    async def _authorize_docs(self, req: Request):
+    def _asset_url(self, req: Request, url: str) -> str:
+        """A file the docs page loads. One that ``enable_docs_self_host()`` serves is in this app, so it
+        needs the proxy path or mount prefix; a URL you gave yourself stays as it is."""
+        return public_path(req.scope, url) if url in self._self_hosted_assets else url
+
+    async def _authorize_docs(self, req: Request) -> Optional[Response]:
+        """``None`` lets the request through; a ``Response`` (from ``docs_auth``) is sent instead."""
         if self._docs_auth is None:
-            return
-        result = self._docs_auth(req)
-        if inspect.isawaitable(result):
-            result = await result
+            return None
+        result = await ask_gate(self._docs_auth, req, on_loop=True)
         if result is False:
             raise HTTPError(401, "Unauthorized docs access")
+        return result if isinstance(result, Response) else None
 
     def set_docs_auth(self, fn: Optional[Callable[..., Any]]):
+        check_gate(fn, "docs_auth=")
         self._docs_auth = fn
         return fn
 
@@ -957,6 +1262,7 @@ class Cheema:
         self._swagger_js_url = f"{pfx}/swagger-ui-bundle.js"
         self._swagger_css_url = f"{pfx}/swagger-ui.css"
         self._redoc_js_url = f"{pfx}/redoc.standalone.js"
+        self._self_hosted_assets = {self._swagger_js_url, self._swagger_css_url, self._redoc_js_url}
         self._openapi_cache = None
 
     def route(self, method:str, path:str, *, name:Optional[str]=None, operation_id: Optional[str] = None, response_model:Optional[Any]=None, status_code: Optional[int] = None, include_in_schema: bool = True, internal:bool=False, tags: Optional[list[str]] = None, summary: Optional[str] = None, description: Optional[str] = None, responses: Optional[dict[Any, Any]] = None, security: Optional[list[dict[str, list[str]]]] = None, deprecated: bool = False, callbacks: Optional[dict[str, Any]] = None, webhooks: Optional[dict[str, Any]] = None, examples: Optional[dict[str, Any]] = None, response_description: Optional[str] = None, openapi_extra: Optional[dict[str, Any]] = None, dependencies: Optional[list[Any]] = None, response_class: Optional[type] = None, cache: Any = None, max_body_bytes: Optional[int] = None, max_file_size: Optional[int] = None, response_model_include: Optional[Any] = None, response_model_exclude: Optional[Any] = None, response_model_exclude_unset: bool = False, response_model_exclude_none: bool = False):
@@ -1002,7 +1308,7 @@ class Cheema:
                 compiled_body = []
                 for candidate in body_candidates:
                     ann = candidate.annotation
-                    validator = compile_model_validator(ann) if (isinstance(ann, type) and issubclass(ann, Model)) else compile_type_validator(ann)
+                    validator = _body_validator(ann)
                     if candidate.name in complex_body:
                         base = strip_type(ann)
                         if base is dict or get_origin(base) is dict:
@@ -1024,6 +1330,7 @@ class Cheema:
                         body_model = request_body_type
 
                 body_param_names = {x[0] for x in compiled_body}
+                body_specs = {p.name: p for p in body_candidates}
                 # Before 1.3.0 these were read from the query string; a request that still sends one there gets that.
                 query_compatible = {p.name for p in body_candidates if p.name in complex_body and not _is_body_candidate(p)}
                 async def _vb(req:Request, receive):
@@ -1045,6 +1352,8 @@ class Cheema:
                         declared = {entry[6] for entry in in_body if entry[6]}  # several parameters may name one type
                         await check_content_type(req, receive, declared.pop() if len(declared) == 1 else None)
                     raw = await req.parse_payload(receive, media_type=primary_media)
+                    if raw is None and not any(entry[4] for entry in in_body) and not await req.body(receive):
+                        return {**out, **{entry[0]: _default_value(body_specs[entry[0]]) for entry in in_body}}
                     multi = len(in_body) > 1
                     errors: list = []
                     for name, alias, ann, validator, required, embed, _media_type in in_body:
@@ -1057,7 +1366,7 @@ class Cheema:
                                 if required:
                                     errors.append({"loc": ["body", key], "msg": "Field required", "type": "value_error.missing"})
                                 else:
-                                    out[name] = None
+                                    out[name] = _default_value(body_specs[name])
                                 continue
                             value = raw.get(key)
                             loc_prefix = ("body", key)
@@ -1087,14 +1396,16 @@ class Cheema:
                 response_filter = compile_response_filter(list[model], self._json_encoders)
             elif model is not None and isinstance(model,type) and issubclass(model,Model):
                 rv=compile_model_validator(model)
+                drop_undeclared = compile_validated_filter(model, self._json_encoders) if self.filter_response_containers else None
                 def _vr(obj:Any):
                     if obj is None or not isinstance(obj,dict):
                         raise HTTPError(500,"Response must be a JSON object for response_model")
                     token = _REPLY.set(True)
                     try:
-                        return rv(obj)
+                        reply = rv(obj)
                     finally:
                         _REPLY.reset(token)
+                    return reply if drop_undeclared is None else drop_undeclared(reply)
                 validate_resp=_vr
             elif model is not None and is_pydantic_model_class(model):
                 def _vr_pyd(obj: Any):
@@ -1106,14 +1417,7 @@ class Cheema:
                 validate_resp = _vr_pyd
             elif model is not None and (self.filter_response_containers or derived):
                 response_filter = compile_response_filter(model, self._json_encoders)
-            reply_trim = None
-            if response_model_include is not None or response_model_exclude is not None or response_model_exclude_unset or response_model_exclude_none:
-                reply_trim = (
-                    None if response_model_include is None else frozenset(response_model_include),
-                    None if response_model_exclude is None else frozenset(response_model_exclude),
-                    bool(response_model_exclude_unset),
-                    bool(response_model_exclude_none),
-                )
+            reply_trim = _reply_trim(model, response_model_include, response_model_exclude, response_model_exclude_unset, response_model_exclude_none, self._json_encoders)
             inferred_security, security_schemes = _extract_security(specs)
             effective_security = security if security is not None else inferred_security
             r = Route(
@@ -1152,6 +1456,7 @@ class Cheema:
                 subprotocols=None,
                 dependencies=explicit_dependencies or None,
                 response_class=response_class if internal or response_class is not None else self.default_response_class,
+                app_response_class=not internal and response_class is None and self.default_response_class is not None,
                 cache=route_cache,
                 max_body_bytes=max_body_bytes,
                 max_file_size=max_file_size,
@@ -1282,13 +1587,16 @@ class Cheema:
         self._rebuild_execution_chains()
         return mw
 
-    def log_event(self, name: str, *, level: int = 20, message: Optional[str] = None, **fields: Any) -> None:
+    def log_event(self, name: str = _NO_NAME, /, *, level: int = 20, message: Optional[str] = None, **fields: Any) -> None:
         """Write a named application event (``order.created``) on the ``cheema.events`` logger.
 
         See :func:`cheema.logs.log_event`. The line carries the request and trace IDs when
         written during a request.
         """
-        log_event(name, level=level, message=message, **fields)
+        if name is _NO_NAME:  # given as name=, which is then among the fields
+            log_event(level=level, message=message, **fields)
+        else:
+            log_event(name, level=level, message=message, **fields)
 
     def json_encoder(self, tp: type, fn: Callable[[Any], Any]):
         self._json_encoders[tp] = fn
@@ -1303,7 +1611,7 @@ class Cheema:
         """Serve another ASGI app under ``prefix``.
 
         ``lifespan`` forwards this app's startup and shutdown to the mounted app, so a
-        mounted FastAPI, NiceGUI or Cheema app runs its own startup code. The default,
+        mounted NiceGUI, other Starlette-based or Cheema app runs its own startup code. The default,
         ``None``, forwards it to Cheema apps and apps built on Starlette only; pass
         ``True`` for any other ASGI app that handles the lifespan scope. ``full_path``
         chooses how the prefix is passed on: ``True`` keeps it in ``scope["path"]`` and sets
@@ -1322,19 +1630,28 @@ class Cheema:
         """
         if not prefix.startswith("/"):
             raise ValueError("mount prefix must start with /")
-        self._subapps.append((prefix.rstrip("/"), app))
+        check_gate(auth, "mount(auth=)")
         key = ("path", prefix.rstrip("/"))
-        self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
-        if auth is not None:
-            self._mount_auth[key] = auth
-            if isinstance(app, Cheema):
-                app._gated_by_parent = True
-        else:
-            self._mount_auth.pop(key, None)
+        # The first app mounted at a prefix is the one that answers, so its kind stays.
+        if full_path is not None or key not in self._mount_full_path:
+            self._mount_full_path[key] = is_starlette_app(app) if full_path is None else bool(full_path)
+        self._gate_mount(key, app, auth, answers=all(used != key[1] for used, _ in self._subapps))
+        self._subapps.append((key[1], app))
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
         if name:
             self._mount_names[name] = (prefix.rstrip("/"), app)
+
+    def _gate_mount(self, key: tuple[str, str], app: Any, auth: Optional[Callable[..., Any]], *, answers: bool) -> None:
+        if auth is not None:  # a later mount without one leaves the gate of the app that answers
+            self._mount_auth[key] = auth
+        if answers and isinstance(app, Cheema):
+            app._mounted_at.append((self, key))
+
+    @property
+    def _gated_by_parent(self) -> bool:
+        """Whether every mount of this app has ``auth=``, which then gates every route here."""
+        return bool(self._mounted_at) and all(key in parent._mount_auth for parent, key in self._mounted_at)
 
     @staticmethod
     def _forwards_lifespan(app: Any, lifespan: Optional[bool]) -> bool:
@@ -1437,13 +1754,10 @@ class Cheema:
 
         ``auth`` works as it does for ``mount()``.
         """
-        self._host_mounts.append((host_pattern.lower(), app))
-        if auth is not None:
-            self._mount_auth[("host", host_pattern.lower())] = auth
-            if isinstance(app, Cheema):
-                app._gated_by_parent = True
-        else:
-            self._mount_auth.pop(("host", host_pattern.lower()), None)
+        check_gate(auth, "mount_host(auth=)")
+        key = ("host", host_pattern.lower())
+        self._gate_mount(key, app, auth, answers=all(used != key[1] for used, _ in self._host_mounts))
+        self._host_mounts.append((key[1], app))
         if self._forwards_lifespan(app, lifespan):
             self._register_mount_lifespan(app)
 
@@ -1590,6 +1904,8 @@ class Cheema:
             raise TypeError("pass a Migrations or its options, not both")
         migrations.bind(self)
         migrations.discover()
+        if self._migrations is not None and self._migrations is not migrations:
+            log_event("migrations.replaced", level=30, message="add_migrations() was called twice: only the last folder is used", directory=self._migrations.directory, replaced_by=migrations.directory)
         self._migrations = migrations
         self._migrate_at_startup = bool(run_at_startup)
         return migrations
@@ -1653,18 +1969,20 @@ class Cheema:
         self._state_resources = [r for r in self._state_resources if r.name != name]
 
     def add_status_route(self, path: str = "/admin/status", *, name: str = "status", include_in_schema: bool = False, auth: Optional[Callable[..., Any]] = None, extra: Optional[Callable[[], Any]] = None):
+        check_gate(auth, "add_status_route(auth=)")
+
         async def _status(req: Request):
             if auth is not None:
-                result = auth(req)
-                if inspect.isawaitable(result):
-                    result = await result
+                result = await ask_gate(auth, req, on_loop=True)
                 if result is False:
                     raise HTTPError(401, "Unauthorized status access")
+                if isinstance(result, Response):
+                    return result
             return await self._status_payload(extra)
 
         if auth is not None:
             _mark_gate(_status, "status")
-        self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"])(_status)
+        self.get(path, name=name, include_in_schema=include_in_schema, tags=["ops"], response_class=JSONResponse)(_status)
 
     async def _status_payload(self, extra: Optional[Callable[[], Any]] = None) -> dict[str, Any]:
         """What the status route (and the actuator's ``status`` endpoint) report."""
@@ -1831,8 +2149,10 @@ class Cheema:
         for ``admin_health_ttl`` seconds). Only ``health`` is on by default. Endpoints outside ``public`` need
         ``auth``, called with the ``Request`` like the status route's gate; ``loggers``,
         ``env``, ``threaddump``, ``features`` and ``admin`` are never public. Health details are shown per
-        ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``port`` serves
-        the endpoints on their own port (bound to ``host``) instead of the app's.
+        ``show_details`` (``"when_authorized"``, ``"always"`` or ``"never"``). ``health_checks`` run
+        side by side, each within ``health_timeout`` seconds, and plain functions in a thread of
+        their own. ``port`` serves the endpoints on their own port (bound to ``host``) instead of
+        the app's: ``auth`` still sees this app as ``req.app``, but no session.
         Returns the ``Actuator``. See ``docs/actuator.md``.
         """
         from .actuator import Actuator
@@ -1953,6 +2273,8 @@ class Cheema:
                 database.name = db_name
             except AttributeError:
                 pass
+        if self._databases.get(db_name, database) is not database:
+            log_event("db.replaced", level=30, message=f"two databases are named {db_name!r}: only the last one is used; give one a name=", database=db_name)
         database._cheema_readiness = bool(readiness)
         self._databases[db_name] = database
 
@@ -1996,6 +2318,10 @@ class Cheema:
         """Send an app event to its listeners, in the background unless ``wait=True``."""
         return await self._event_bus.emit(name, data, wait=wait)
 
+    def _warn_name_taken(self, what: str, known: dict[str, Any], name: str, new: Any, loss: str) -> None:
+        if known.get(name, new) is not new:
+            warnings.warn(f"a {what} named {name!r} was already added; the new one takes its place and the first {loss}. Give each a name of its own with name=.", stacklevel=3)
+
     def add_broadcast(self, broadcast: Any, *, name: str = "main"):
         """Connect ``broadcast`` at startup and disconnect it at shutdown. ``app.broadcasts[name]`` returns it.
 
@@ -2010,6 +2336,7 @@ class Cheema:
         async def _close(b, _app):
             await b.disconnect()
 
+        self._warn_name_taken("broadcast", self._broadcasts, name, broadcast, "is never connected")
         self._broadcasts[name] = broadcast
         self.add_state_resource(f"broadcast:{name}", _open, cleanup=_close)
         return broadcast
@@ -2026,6 +2353,7 @@ class Cheema:
         store reuses (``RedisJobStore(database=...)``) before it.
         """
         name = str(getattr(queue, "name", None) or "jobs")
+        self._warn_name_taken("job queue", self._job_queues, name, queue, "gets no workers")
         self._job_queues[name] = queue
         self._job_queue_workers[name] = workers
 
@@ -2058,11 +2386,15 @@ class Cheema:
         ``False`` only publishes from this process, for API processes when ``cheema worker`` consumes.
         """
         name = str(getattr(broker, "name", None) or getattr(broker, "kind", None) or "broker")
+        self._warn_name_taken("broker", self._brokers, name, broker, "is never connected and its subscribers never run")
         self._brokers[name] = broker
         self._broker_consume[name] = bool(consume)
 
         async def _open(_app):
             await broker.connect()
+            declare = getattr(broker, "_declare_all", None)
+            if declare is not None and not self._broker_consume.get(name, True):
+                await declare()
             log_event("broker.connected", broker=name, backend=getattr(broker, "kind", type(broker).__name__))
             return broker
 
@@ -2157,26 +2489,26 @@ class Cheema:
             raise first
 
     def add_readiness_route(self, path: str = "/ready", *, name: str = "readiness", include_in_schema: bool = False, timeout: float = 2.0, extra_checks: Optional[dict[str, Callable[[], Any]]] = None):
-        """A route that answers 200 when every database (and each extra check) is up, and 503 when one is not."""
+        """A route that answers 200 when every database (and each extra check) is up, and 503 when one is not.
+
+        A check is down when it returns ``False``, or a dict with ``"ok": False`` or ``"status": "DOWN"``,
+        raises, or takes longer than ``timeout`` seconds. Plain functions run in a thread of their own.
+        """
+        from .actuator import _HealthChecks
+
         checks = dict(extra_checks or {})
+        runner = _HealthChecks()
 
         async def _ready():
             results: dict[str, Any] = {"databases": await self.check_databases(timeout=timeout)}
             ok = all(r["ok"] for r in results["databases"].values())
             if checks:
                 results["checks"] = {}
-                for check_name, fn in checks.items():
-                    try:
-                        value = fn()
-                        if inspect.isawaitable(value):
-                            value = await asyncio.wait_for(value, timeout)
-                        passed = value is not False
-                    except Exception:
-                        passed = False
+                for check_name, (passed, _value) in (await runner.run(checks, timeout)).items():
                     results["checks"][check_name] = {"ok": passed}
                     ok = ok and passed
             results["status"] = "ok" if ok else "unavailable"
-            return JSONResponse(results, status=200 if ok else 503, headers=[(b"cache-control", b"no-store")])
+            return JSONResponse(results, status=200 if ok else 503, headers=[(b"cache-control", b"no-store")], encoders={})
 
         # A readiness probe answers load balancers, so it is open; it shows only up or down.
         _mark_gate(_ready, "public")
@@ -2203,7 +2535,8 @@ class Cheema:
         m = str(method).upper()
         for route in self._routes:
             if route.method == m and route.path == path:
-                return build_dependency_graph(route.handler)
+                own = [s.dep for s in route.param_specs if s.kind == "dep" and s.dep is not None and s.name not in route.sig.parameters]
+                return build_dependency_graph(route.handler, dependencies=own)
         raise KeyError(f"Route not found: {method} {path}")
 
     def format_dependency_graph(self, handler: Callable[..., Any]):
@@ -2344,8 +2677,10 @@ class Cheema:
             if self._migrations is not None and self._migrate_at_startup:
                 await timed("migrations", self._run_startup_migrations)
             await timed("lifespan", self._enter_lifespan)
+            handlers_ran = False
             try:
                 await timed("startup_handlers", lambda: self._run_event_handlers(self._startup_handlers))
+                handlers_ran = True
                 await timed("mounts", self._startup_mounts)
                 await timed("job_workers", self._start_job_workers)
                 if self._after_startup and self._run_after_startup:
@@ -2362,7 +2697,15 @@ class Cheema:
                 try:
                     await self._shutdown_mounts()
                 finally:
-                    await self._exit_lifespan()
+                    try:
+                        if handlers_ran:
+                            for fn in self._shutdown_handlers:
+                                try:
+                                    await call_callable(fn)
+                                except Exception:
+                                    pass  # the error that stopped the startup is the one to show
+                    finally:
+                        await self._exit_lifespan()
                 raise
         except BaseException:
             try:
@@ -2430,22 +2773,21 @@ class Cheema:
 
     async def _invoke_resource_factory(self, fn: Callable[..., Any]):
         try:
-            sig = signature(fn)
-            if len(sig.parameters) == 0:
-                return await call_callable(fn)
-            return await call_callable(fn, self)
-        except (TypeError, ValueError):
-            return await call_callable(fn, self)
+            takes_app = len(signature(fn).parameters) > 0
+        except (TypeError, ValueError):  # a builtin that can't be looked at
+            takes_app = True
+        return await (call_callable(fn, self) if takes_app else call_callable(fn))
 
     async def _invoke_resource_cleanup(self, fn: Callable[..., Any], value: Any):
         try:
             sig = signature(fn)
-            n = len(sig.parameters)
-            if n <= 1:
-                return await call_callable(fn, value)
-            return await call_callable(fn, value, self)
+            sig.bind(value, self)
+            # ``Pool.close(self, timeout=5.0)`` has an option there, which isn't a place for the app.
+            second = list(sig.parameters.values())[1:2]
+            takes_app = any(p.default is p.empty or (p.default is None and "timeout" not in p.name) for p in second)
         except (TypeError, ValueError):
-            return await call_callable(fn, value)
+            takes_app = False
+        return await (call_callable(fn, value, self) if takes_app else call_callable(fn, value))
 
     async def _startup_state_resources(self):
         self._state_resource_values = []
@@ -2489,21 +2831,78 @@ class Cheema:
             value = await call_callable(fn, req, exc)
             return self._to_response(value, req=req)
         if isinstance(exc, HTTPError):
-            extra = error_headers(exc)
-            message, detail = exc.message, exc.detail
-            if self._redact_secrets:
-                from .llm import redact_value
-
-                message, detail = redact_value(message), redact_value(detail)
-            if self._problem_details:
-                payload = problem_from_error(exc.status, message, detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
-                return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
-            return JSONResponse({"error":message,"detail":detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
+            return self._http_error_reply(req, exc)
+        status, message = 500, "Internal Server Error"
         if isinstance(exc, TimeoutError):
-            return self._error_response(408, "Request Timeout", req.path)
+            status, message = 408, "Request Timeout"
+        if status == 500 or not req.scope.get("cheema.timed_out"):  # the app's own timeout is an error too
+            self._log_unhandled(req, exc)
+        by_status = self._exception_handlers.get(status)
+        if by_status is not None:
+            value = await call_callable(by_status, req, exc)
+            return self._to_response(value, req=req, status_code_override=status)
+        return self._error_response(status, message, req.path)
+
+    def _http_error_reply(self, req: Request, exc: HTTPError) -> Response:
+        extra = error_headers(exc)
+        message, detail = exc.message, exc.detail
+        if self._redact_secrets:
+            from .llm import redact_value
+
+            message, detail = redact_value(message), redact_value(detail)
+        if self._problem_details:
+            payload = problem_from_error(exc.status, message, detail, instance=req.path, problem_type=getattr(exc, "problem_type", None))
+            return ProblemDetailsResponse.from_payload(payload, headers=extra, encoders=self._json_encoders)
+        return JSONResponse({"error":message,"detail":detail}, status=exc.status, headers=extra, encoders=self._json_encoders)
+
+    def _log_unhandled(self, req: Request | WebSocket, exc: BaseException) -> None:
         if error_logger.isEnabledFor(40):
-            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, req.method, req.path, exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
+            method = req.scope.get("method") or "WS"
+            error_logger.error("Unhandled %s in %s %s", type(exc).__name__, method, one_line(req.path), exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
+            if req.scope.get("cheema.show_error") and not _reaches_a_handler(error_logger):
+                # Nobody would see what is wrong with an ``auth=`` gate or an exception handler.
+                text = "".join(traceback.format_exception(exc))
+                with suppress(Exception):  # a closed or missing stderr
+                    sys.stderr.write(_redact_text(text) if self._redact_secrets else text)
+
+    async def _error_reply(self, req: Request, exc: Exception) -> Response:
+        """The reply to an error, also when the exception handler for it never ends: it would keep
+        its request slot, and enough such errors would take them all."""
+        limit = self.request_timeout
+        clock = asyncio.timeout(max(limit, _ERROR_HANDLER_TIMEOUT) if limit is not None and limit > 0 else None)
+        try:
+            async with clock:
+                return await self._handled_error(req, exc)
+        except TimeoutError as raised:
+            if not clock.expired():
+                raise
+            self._log_unhandled(req, raised)
+            return self._error_response(500, "Internal Server Error", req.path)
+
+    async def _handled_error(self, req: Request, exc: Exception) -> Response:
+        """The reply to an error. One that an exception handler raises itself is answered too."""
+        try:
+            return await self._handle_exception(req, exc)
+        except Exception as raised:
+            error = raised
+        try:
+            if isinstance(error, HTTPError):
+                if isinstance(exc, HTTPError):  # its handler passed the error on, or chose another
+                    return self._http_error_reply(req, error)
+                return await self._handle_exception(req, error)
+        except Exception as raised:
+            error = raised
+            if isinstance(error, HTTPError):
+                return self._http_error_reply(req, error)
+        req.scope["cheema.show_error"] = True
+        self._log_unhandled(req, error)
         return self._error_response(500, "Internal Server Error", req.path)
+
+    async def _refuse(self, req: Request, status: int, message: str) -> Response:
+        """An error the app itself answers with, through ``exception_handler(status)`` when there is one."""
+        if status in self._exception_handlers:
+            return await self._handle_exception(req, HTTPError(status, message))
+        return self._error_response(status, message, req.path)
 
     def _error_response(self, status: int, message: str, path: Optional[str] = None) -> Response:
         if self._problem_details:
@@ -2526,41 +2925,66 @@ class Cheema:
                 return True
         return False
 
+    def _slash_redirect(self, req: Request, path: str) -> Response:
+        location = quote(public_path(req.scope, path), safe=_PATH_SAFE)
+        query = req.scope.get("query_string", b"")
+        if query:
+            location += "?" + query.decode("latin1")
+        return Response(status=self.redirect_status_code, headers=[(b"location", location.encode("latin1")), (b"content-length", b"0")], body=b"")
+
+    def _agent_match(self, scope) -> Optional[Match]:
+        """The route an agent's tool call was made for. Its path isn't matched again: an argument
+        such as ``export`` must not turn ``/users/{id}`` into ``/users/export``."""
+        call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
+        pinned = call.get("route") if call else None
+        if pinned is None:
+            return None
+        app, path, match = pinned
+        # Only for the request as it was sent, not one a handler makes from a copy of the scope.
+        if app is not self or scope.get("method") != match.handler.method or scope.get("path") not in (path, scope.get("root_path", "") + path):
+            return None
+        return match
+
     async def _handle(self, req:Request, receive, send)->Response:
         method = req.method
-        alt = _alternate_slash_path(req.path) if self.redirect_slashes else None
+        agent_match = self._agent_match(req.scope)
+        alt = _alternate_slash_path(req.path) if self.redirect_slashes and agent_match is None else None
         # A GET route also answers HEAD, unless HEAD has its own route.
         if method == "HEAD" and self.router.match("HEAD", req.path) is None and (alt is None or self.router.match("HEAD", alt) is None):
             method = "GET"
-        if self._static_mounts:
+        reads, file_methods = True, []
+        if self._static_mounts and agent_match is None:
             # Files win over routes; the fallback page and "no such file" don't.
-            static_res = self._serve_static(req.path, req=req, misses=False)
-            if static_res is None and not self._has_own_route(method, req.path, alt):
-                static_res = self._serve_static(req.path, req=req)
-            if static_res is not None:
-                req.scope["cheema.route"] = req.path
-                return static_res
+            reads = req.method in ("GET", "HEAD")
+            static = self._serve_static(req.path, req, misses=False)
+            if static is None and reads and not self._has_own_route(method, req.path, alt):
+                static = self._serve_static(req.path, req)
+            if static is not None and not reads and self.method_not_allowed and isinstance(static[1], Response):
+                static, file_methods = None, ["GET", "HEAD"]
+            if static is not None:
+                mount, static_res = static
+                # The pattern, not the path: each path asked for would be a route of its own in metrics.
+                req.scope["cheema.route"] = mount.prefix + "/{path}"
+                if isinstance(static_res, Response):
+                    return static_res
+                return await self._refuse(req, static_res, "Forbidden" if static_res == 403 else "Not Found")
         if self.redirect_slashes and req.path != "/":
             if alt:
                 keys = self._route_keys()
                 has_exact = (method, req.path) in keys
                 has_alt = (method, alt) in keys
                 if has_alt and not has_exact:
-                    q = req.scope.get("query_string", b"")
-                    loc = alt + (("?" + q.decode("latin1")) if q else "")
-                    return Response(status=self.redirect_status_code, headers=[(b"location", loc.encode("latin1")), (b"content-length", b"0")], body=b"")
-        m=self.router.match(method, req.path)
+                    return self._slash_redirect(req, alt)
+        m=agent_match or self.router.match(method, req.path)
         if m is None:
             if self.redirect_slashes:
                 if alt:
-                    target_exists = self.router.match(method, alt) is not None or self._serve_static(alt, req=req) is not None
+                    target_exists = self.router.match(method, alt) is not None or (reads and self._serve_static(alt, req) is not None)
                     if target_exists:
-                        q = req.scope.get("query_string", b"")
-                        loc = alt + (("?" + q.decode("latin1")) if q else "")
-                        return Response(status=self.redirect_status_code, headers=[(b"location", loc.encode("latin1")), (b"content-length", b"0")], body=b"")
+                        return self._slash_redirect(req, alt)
             req.scope["cheema.route"] = "__unmatched__"
             if self.method_not_allowed:
-                allowed = self.router.methods(req.path)
+                allowed = list(dict.fromkeys([*self.router.methods(req.path), *file_methods]))
                 if allowed:
                     if "GET" in allowed and "HEAD" not in allowed:
                         allowed.append("HEAD")
@@ -2569,40 +2993,43 @@ class Cheema:
                     if not any(k.lower() == b"allow" for k, _ in response.headers or []):
                         response.headers = [*list(response.headers or []), (b"allow", ", ".join(sorted(allowed)).encode("latin1"))]
                     return response
-            if 404 in self._exception_handlers:
-                return await self._handle_exception(req, HTTPError(404, "Not Found"))
-            return self._error_response(404, "Not Found", req.path)
+            return await self._refuse(req, 404, "Not Found")
         req.path_params=m.params
         route=m.handler
         if route is not None and not route.path_param_names and req.path != route.path:
             req.scope["cheema.route"] = "__unmatched__"
-            return self._error_response(404, "Not Found", req.path)
+            return await self._refuse(req, 404, "Not Found")
         req.scope["cheema.route"] = route.path if route is not None else req.path
         cache_state = None
+        response_class: Optional[type] = None
         total = 0
         if method != req.method:
             req.scope["cheema.head_only"] = True
         max_body_bytes = self.max_body_bytes
         if route is not None:
             if route.max_body_bytes is not None:
-                max_body_bytes = route.max_body_bytes
+                max_body_bytes = req.scope["cheema.max_body_bytes"] = route.max_body_bytes
             if route.max_file_size is not None:
                 size = int(route.max_file_size)
                 req.multipart_limits = {**(req.multipart_limits or {}), "max_file_size": size, "max_part_size": size}
                 # A file that size has to fit in the body, with the multipart lines around it,
                 # unless the route names its own body limit.
                 if route.max_body_bytes is None and (self._request_header(req, b"content-type") or "").lower().startswith("multipart/form-data"):
-                    max_body_bytes = max(max_body_bytes, size + 64 * 1024)
+                    max_body_bytes = req.scope["cheema.max_body_bytes"] = max(max_body_bytes, size + 64 * 1024)
 
         async def guarded_receive():
             nonlocal total
-            gone = req.scope.get("cheema.client_gone")
-            if gone is not None:
-                # A stream's watcher is reading now, and some servers tell of a disconnect only once.
-                await gone.wait()
-                return {"type": "http.disconnect"}
+            scope = req.scope
             while True:
-                event=await receive()
+                watch = scope.get("cheema.client_watch")
+                if watch is not None:  # a stream's watch is reading what the server has, and keeps the body for us
+                    event = await watch.receive()
+                else:
+                    scope["cheema.reading"] = True  # no watch may start now: it would take what we wait for
+                    try:
+                        event = await receive()
+                    finally:
+                        scope["cheema.reading"] = False
                 if event.get("type")=="http.request":
                     b = event.get("body", b"")
                     total += len(b)
@@ -2624,15 +3051,17 @@ class Cheema:
                     # Dependencies (auth checks, parameter validation) have run; only the handler is skipped.
                     cache_hit, cache_state = await self._route_cache_lookup(route.cache, req)
                     if cache_hit is not None:
-                        # Headers and cookies set by dependencies still apply to a cached answer.
+                        # Headers, cookies and background tasks of dependencies still apply to a cached answer.
                         hit_sub = req.scope.get("cheema.response")
                         if hit_sub is not None and hit_sub.headers:
                             cache_hit.headers = [*list(cache_hit.headers or []), *list(hit_sub.headers)]
+                        cache_hit.background = req.scope.get("cheema.background")
                         return cache_hit
                 call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
                 if cache_state is not None:
                     sub_response = req.scope.get("cheema.response")
                     before_handler = list(sub_response.headers or []) if sub_response is not None else []
+                    private_before = _private_state(req.scope)
                 if route.handler is route.async_handler:  # unless the handler was swapped since
                     res = await route.handler(**call_kwargs)
                 else:
@@ -2646,16 +3075,26 @@ class Cheema:
                             if pair in added:
                                 added.remove(pair)
                         req.scope["cheema.handler_headers"] = added
+                    if _private_state(req.scope) != private_before:
+                        # Its session cookie or background tasks belong to this one request.
+                        cache_state = None
                 returned = res
+                response_class = route.response_class
+                if route.app_response_class:
+                    response_class = _default_class_for(response_class, res)
+                # A dependency that is finishing can see what is sent, such as a stream still to be read.
+                req.scope["cheema.handler_result"] = res
                 if route.validate_response_fn is not None:
                     if not isinstance(res, Response):
                         res=route.validate_response_fn(res)
                     elif not route.response_model_derived:
                         raise HTTPError(500,"response_model cannot be used with raw Response objects")
                 elif route.response_filter_fn is not None:
-                    res = _filter_response(route.response_filter_fn, res, route.response_class)
+                    res = _filter_response(route.response_filter_fn, res, response_class)
                 if route.reply_trim is not None and not isinstance(res, Response):
-                    res = _trim_reply(returned, res, *route.reply_trim)
+                    res = _trim_result(returned, res, route.reply_trim, response_class)
+                if res is not returned and route.validate_response_fn is None:
+                    res = _same_envelope(returned, res, response_class)
             except BaseException as exc:
                 # Without dependency_cleanup, generator dependencies are closed, not thrown into;
                 # this lets them see the error.
@@ -2666,13 +3105,13 @@ class Cheema:
                 raise
             finally:
                 if not self.dependency_cleanup:
-                    for cb in reversed(cleanups):
-                        await call_callable(cb)
-                    cleanups = []
+                    if cleanups:
+                        pending, cleanups = cleanups, []
+                        await close_dependencies(pending, req.scope.get("cheema.handler_error"))
                 elif cache_hit is not None:
                     await run_cleanups(cleanups)
         try:
-            resp = self._finish_response(req, route, res)
+            resp = self._finish_response(req, route, res, response_class)
             if cache_state is not None:
                 resp = await self._route_cache_store(route.cache, req, resp, cache_state)
         except BaseException as exc:
@@ -2688,8 +3127,8 @@ class Cheema:
                 req.scope["cheema.deferred_cleanups"] = cleanups
         return resp
 
-    def _finish_response(self, req: Request, route: Optional[Route], res: Any) -> Response:
-        resp = self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=route.response_class if route is not None else None)
+    def _finish_response(self, req: Request, route: Optional[Route], res: Any, response_class: Optional[type] = None) -> Response:
+        resp = self._to_response(res, req=req, status_code_override=route.status_code if route is not None else None, response_class_override=response_class)
         if route is not None and route.response_headers:
             resp.headers = [*list(resp.headers or []), *route.response_headers]
         sub = req.scope.get("cheema.response")
@@ -2729,26 +3168,36 @@ class Cheema:
     def _route_cache_base_key(rc: RouteCache, req: Request) -> str:
         if rc.key is not None:
             return "cheema:route:" + str(rc.key(req))
-        from urllib.parse import parse_qsl, urlencode
-
         query = req.scope.get("query_string", b"").decode("latin1")
         if query:
-            query = urlencode(sorted(parse_qsl(query, keep_blank_values=True)))
+            # By name only: the order of a repeated parameter's values can matter to the handler.
+            query = urlencode(sorted(parse_qsl(query, keep_blank_values=True), key=lambda pair: pair[0]))
         full_path = (req.scope.get("root_path", "") or "") + req.path
-        host = (Cheema._request_header(req, b"host") or "").lower()
+        # A "/" in the host would let it pass for the start of another host's path.
+        hosts = [v.decode("latin1").lower() for k, v in req.scope.get("headers") or [] if k.lower() == b"host"]
+        host = ",".join(h if _PLAIN_HOST.fullmatch(h) else quote(h, safe=":[]") for h in hosts)
         return f"cheema:route:{req.method}:{host}{full_path}?{query}"
 
     def _route_cache_vary_key(self, base: str, names: tuple[str, ...], req: Request) -> str:
         if not names:
             return base
-        parts = [f"{n}={self._request_header(req, n.encode('latin1')) or ''}" for n in names]
+        # Every copy of a repeated header, since the handler may read another one than we do.
+        parts = []
+        for name in names:
+            wanted = name.encode("latin1")
+            copies = [v.decode("latin1") for k, v in req.scope.get("headers") or [] if k.lower() == wanted]
+            parts += [f"{name}={v if _PLAIN_VARY.fullmatch(v) else quote(v, safe='')}" for v in copies] or [name]
         return base + "|" + "&".join(parts)
 
     async def _route_cache_lookup(self, rc: RouteCache, req: Request):
         if req.method not in ("GET", "HEAD"):
             return None, None
+        agent_call = req.scope.get("cheema.mcp_call") or {}
+        if agent_call.get("borrowed_path"):  # the reply belongs to another address
+            return None, None
         if rc.skip_authorized and (
-            self._request_header(req, b"authorization") is not None
+            agent_call.get("signed_in")
+            or self._request_header(req, b"authorization") is not None
             or self._request_header(req, b"cookie") is not None
             # An API key header too, unless ``vary`` already keeps one key's replies from another's.
             or any(self._request_header(req, h.encode("latin1")) is not None for h in api_key_headers() if h not in rc.vary)
@@ -2756,19 +3205,25 @@ class Cheema:
             return None, None
         backend = rc.backend if rc.backend is not None else self.cache
         base = self._route_cache_base_key(rc, req)
+        if agent_call and rc.key is not None:  # does the key come from a header that a tool call doesn't pass on?
+            asked = Request({**req.scope, "headers": [*req.scope["headers"], *agent_call["left_out"].values()]})
+            if self._route_cache_base_key(rc, asked) != base:
+                return None, None
         names = await backend.get("cheema:vary:" + base)
         names = tuple(names) if names else rc.vary
+        if agent_call and not agent_call["left_out"].keys().isdisjoint(names):
+            return None, None
         entry = await backend.get(self._route_cache_vary_key(base, names, req))
         if entry is None:
-            return None, (backend, base)
+            return None, (backend, base, backend._begin_load() if isinstance(backend, MemoryCache) else None)
         status, headers, body, etag = entry
-        if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
+        if etag is not None and 200 <= int(status) < 300 and etag_matches(self._request_header(req, b"if-none-match"), etag):
             kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
             return Response(status=304, headers=kept, body=b""), None
         return Response(status=status, headers=list(headers), body=body), None
 
     async def _route_cache_store(self, rc: RouteCache, req: Request, resp: Response, state):
-        backend, base = state
+        backend, base, load = state
         if type(resp).send is not Response.send or resp.background is not None:
             return resp
         if int(resp.status) not in rc.statuses:
@@ -2796,6 +3251,9 @@ class Cheema:
                     headers.remove(pair)
         except (TypeError, ValueError, UnicodeEncodeError):
             return resp
+        csrf_token = req.scope.get("cheema.csrf_token")
+        if csrf_token and (str(csrf_token).encode("utf-8", "replace") in bytes(resp.body) or any(str(csrf_token).encode("utf-8", "replace") in v for _k, v in all_headers)):
+            return resp  # a form with this visitor's token is no use to the next one
         vary_names = list(rc.vary)
         sent_vary: set[str] = set()
         for k, v in all_headers:
@@ -2814,6 +3272,9 @@ class Cheema:
                     sent_vary.add(name)
                     if name and name not in vary_names:
                         vary_names.append(name)
+        agent_call = req.scope.get("cheema.mcp_call")
+        if agent_call and not agent_call["left_out"].keys().isdisjoint(vary_names):
+            return resp
         missing_vary = [name for name in rc.vary if name not in sent_vary]
         if missing_vary:
             headers.append((b"vary", ", ".join(missing_vary).encode("latin1")))
@@ -2830,17 +3291,20 @@ class Cheema:
         if cache_control and not any(k.lower() == b"cache-control" for k, _ in headers):
             headers.append((b"cache-control", cache_control.encode("latin1")))
         names = tuple(vary_names)
-        if names != rc.vary:
-            await backend.set("cheema:vary:" + base, list(names), ttl=rc.ttl)
         tags = rc.tags_for(req)
-        await backend.set(self._route_cache_vary_key(base, names, req), (int(resp.status), headers, body, etag), ttl=rc.ttl, tags=tags or None)
+        entry_key = self._route_cache_vary_key(base, names, req)
+        if load is None or not load.outdated(entry_key, tags):  # else it was cleared while the handler ran
+            if names != rc.vary:
+                await backend.set("cheema:vary:" + base, list(names), ttl=rc.ttl)
+            await backend.set(entry_key, (int(resp.status), headers, body, etag), ttl=rc.ttl, tags=tags or None)
         resp.headers = [*headers, *per_request]
-        if etag is not None and etag_matches(self._request_header(req, b"if-none-match"), etag):
+        if etag is not None and 200 <= int(resp.status) < 300 and etag_matches(self._request_header(req, b"if-none-match"), etag):
             kept = [(k, v) for k, v in headers if k.lower() in (b"etag", b"cache-control", b"vary", b"content-location", b"expires", b"last-modified")]
             return Response(status=304, headers=[*kept, *per_request], body=b"")
         return resp
 
-    def _serve_static(self, path: str, req: Optional[Request] = None, *, misses: bool = True):
+    def _serve_static(self, path: str, req: Request, *, misses: bool = True) -> Optional[tuple[StaticMount, Response | int]]:
+        """The static mount that answers ``path``, with the file or the status to refuse with."""
         for mount in self._static_mounts:
             prefix, root = mount.prefix, mount.root
             if path == prefix or path.startswith(prefix + "/"):
@@ -2848,30 +3312,27 @@ class Cheema:
                 if "\x00" in rel:  # no file has such a name, and the file system raises on it
                     if not misses:
                         continue
-                    return self._error_response(404, "Not Found", path)
+                    return mount, 404
                 target = os.path.realpath(os.path.join(root, rel))
                 if not _within_root(target, root):
-                    return self._error_response(403, "Forbidden", path)
+                    return mount, 403
                 if not os.path.isfile(target):
                     if not misses:
                         continue
                     last_segment = rel.rsplit("/", 1)[-1]
-                    if mount.spa_fallback and "." not in last_segment:
-                        index_target = os.path.realpath(os.path.join(root, mount.index_file))
-                        if _within_root(index_target, root) and os.path.isfile(index_target):
-                            target = index_target
-                        else:
-                            return self._error_response(404, "Not Found", path)
-                    else:
-                        return self._error_response(404, "Not Found", path)
+                    if not mount.spa_fallback or "." in last_segment:
+                        return mount, 404
+                    target = os.path.realpath(os.path.join(root, mount.index_file))
+                    if not _within_root(target, root) or not os.path.isfile(target):
+                        return mount, 404
                 fr = FileResponse(target)
-                if req is not None:
-                    fr.prepare_for_request(req.headers, method=req.method)
-                return fr
+                fr.prepare_for_request(req.headers, method=req.method)
+                return mount, fr
         return None
 
     def _to_response(self, result:Any, req: Optional[Request]=None, status_code_override: Optional[int]=None, response_class_override: Optional[type]=None)->Response:
         if isinstance(result, Response):
+            result = _own_response(result)
             if isinstance(result, FileResponse) and req is not None:
                 result.prepare_for_request(req.headers, method=req.method)
             return result
@@ -2896,7 +3357,18 @@ class Cheema:
         if response_class_override is not None:
             if response_class_override is JSONResponse:
                 return JSONResponse(result, status=status, encoders=self._json_encoders)
-            return response_class_override(result, status=status)
+            takes_encoders, own_status = _response_class_options(response_class_override)
+            if status_code_override is None:
+                status = own_status
+            if takes_encoders and self._json_encoders:
+                resp = response_class_override(result, status=status, encoders=self._json_encoders)
+            else:
+                resp = response_class_override(result, status=status)
+            if isinstance(resp, CSVResponse):
+                resp._own_encoders = None  # the app's, which CSV dates and numbers don't follow
+            if isinstance(resp, FileResponse) and req is not None:
+                resp.prepare_for_request(req.headers, method=req.method)
+            return resp
         if isinstance(result, (dict,list,int,float,bool)) or result is None:
             return JSONResponse(result, status=status, encoders=self._json_encoders)
         if isinstance(result, str):
@@ -2909,7 +3381,10 @@ class Cheema:
         """Stream a DataFrame, Arrow table, DuckDB relation or cursor in the format the
         ``Accept`` header asks for (JSON, CSV or NDJSON), JSON when it names none of them."""
         fmt = pick_format(req, query_param=None) or "json"
-        return table_response(req, table, format=fmt, status=status, encoders=self._json_encoders)
+        resp = table_response(req, table, format=fmt, status=status, encoders=self._json_encoders)
+        if isinstance(resp, CSVResponse):
+            resp._own_encoders = None  # the app's, which CSV dates and numbers don't follow
+        return resp
 
     async def __call__(self, scope, receive, send):
         if self._unsettled:
@@ -2931,10 +3406,91 @@ class Cheema:
                         pass
             else:
                 self._security_checked = True
-        if self._security_refusal is not None and scope.get("type") in ("http", "websocket"):
+        if scope.get("type") not in ("http", "websocket"):
+            await self._asgi_app(scope, receive, send)
+            return
+        if self._security_refusal is not None:
             await self._send_refusal(scope, send)
             return
-        await self._asgi_app(scope, receive, send)
+        if scope.get("root_path"):
+            scope = self._without_root_path(scope)
+        nested = "cheema.mcp_call" in scope
+        principal = _principal.get()
+        if not nested and "cheema.entered" not in scope:
+            # Servers can start a request in the context of the one before it on the connection.
+            scope["cheema.entered"] = True
+            if principal is not None:
+                _principal.set(None)
+        encoders, outer_encoders = self._json_encoders or None, APP_ENCODERS.get()
+        if encoders is not outer_encoders:
+            APP_ENCODERS.set(encoders)
+        try:
+            await self._asgi_app(scope, receive, send)
+        finally:
+            if encoders is not outer_encoders:
+                APP_ENCODERS.set(outer_encoders)
+            if nested and principal is not None:  # with none, the audit log names the user of the tool call
+                _principal.set(principal)
+
+    def _without_root_path(self, scope):
+        """The scope with ``root_path`` taken off the front of ``path``, where ASGI servers and
+        Starlette-based apps put it. Everything in the app works on the path that is left."""
+        root = str(scope["root_path"])
+        if scope.get(PATH_ROOT) == root or "cheema.mcp_call" in scope:
+            return scope  # taken off already
+        path = scope.get("path", "")
+        bare = root.rstrip("/")
+        if root != bare and path.startswith(root + "/"):  # the server put "/api/" in front of "/items"
+            head = root
+        elif bare and (path == bare or path.startswith(bare + "/")):
+            head = bare
+        else:
+            return scope  # an older server, or a test, that leaves it out
+        rest = path[len(head):] or "/"
+        # A route that spells the root path out is matched as sent, and only so: a second address,
+        # "/api/api/x", would be one that the proxy's own rules for "/api/x" don't cover.
+        if bare and (self._spells_out(bare, path, scope) or self._spells_out(bare, rest, scope)):
+            return scope
+        out = dict(scope)
+        out["path"] = rest
+        out["root_path"] = out[PATH_ROOT] = out[SENT_ROOT] = bare
+        raw = scope.get("raw_path")
+        if raw is not None:
+            raw_head = quote(head, safe=_PATH_SAFE + "%").encode("ascii")
+            cut = raw.startswith(raw_head + b"/") or raw == raw_head
+            out["raw_path"] = (raw[len(raw_head):] or b"/") if cut else quote(rest, safe=_PATH_SAFE).encode("ascii")
+        return out
+
+    def _spells_out(self, root: str, path: str, scope: dict) -> bool:
+        """Whether something added to this app has ``root`` written in its own path and answers ``path``.
+
+        Apps did that when the root path wasn't taken off for them, and they must keep working.
+        """
+        def under(prefix: str) -> bool:
+            return prefix == root or prefix.startswith(root + "/")
+
+        known = self._root_routes.get(root)
+        if known is None or known[0] != len(self._routes):
+            router = Router()
+            for r in self._routes:
+                if under(r.path):
+                    router.add(r.method, r.path, r)
+            if len(self._root_routes) >= 16:
+                self._root_routes.clear()
+            known = self._root_routes[root] = (len(self._routes), router)
+        if known[1]._trees:
+            for candidate in (path, _alternate_slash_path(path) if self.redirect_slashes else None):
+                if candidate is not None and any(known[1].match(method, candidate) for method in known[1]._trees):
+                    return True
+        prefixes = [m.prefix for m in self._static_mounts] + [prefix for prefix, _ in self._subapps]
+        if any(under(p) and (path == p or path.startswith(p + "/")) for p in prefixes):
+            return True
+        if any(getattr(mw, "endpoint", None) == path for mw in self.middleware._asgi_mws):  # such as the metrics page
+            return True
+        host = _scope_host(scope) if self._host_mounts else ""
+        inner = [app for pattern, app in self._host_mounts if _host_matches(pattern, host)]
+        inner += [app for prefix, app in self._subapps if not prefix]
+        return any(app is not self and isinstance(app, Cheema) and app._spells_out(root, path, scope) for app in inner)
 
     async def _security_startup(self) -> None:
         self._security_checked = True
@@ -2998,15 +3554,23 @@ class Cheema:
                     return
             return
         mounted = self._select_mounted_app(scope)
-        if mounted is not None:
+        if mounted is not None and self._agent_match(scope) is None:
             app, child_scope, mount_key = mounted
+            # What logs and metrics show as the route: the mounted app's own one where it gives it.
+            prefix = mount_key[1] if mount_key[0] == "path" else ""
+            scope["cheema.route"] = prefix + "/{path}"
             gate = self._mount_auth.get(mount_key)
             if gate is not None:
                 allowed, result = await self._check_mount_auth(gate, scope, receive, send)
                 if not allowed:
                     return
                 child_scope["cheema.mount_auth"] = result
-            await app(child_scope, receive, send)
+            try:
+                await app(child_scope, receive, send)
+            finally:
+                route = child_scope.get("cheema.route") if isinstance(app, Cheema) else None
+                if route is not None:
+                    scope["cheema.route"] = route if route == "__unmatched__" else prefix + route
             return
         if scope_type=="websocket":
             await self._handle_websocket(scope, receive, send)
@@ -3016,98 +3580,199 @@ class Cheema:
         req=Request(scope, multipart_limits=self._multipart_limits)
         self._inflight_http += 1
         self._drain_event.clear()
-        # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
-        async with (nullcontext() if "cheema.mcp_call" in scope else self._sem):
+        try:
+            # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
+            slot = None if "cheema.mcp_call" in scope else _Slot(self._sem)
+            if slot is not None:
+                await self._sem.acquire()
             try:
-                limit = self.request_timeout
-                if self._path_timeouts:
-                    path = scope.get("path", "")
-                    root = scope.get("root_path", "")
-                    if root and path.startswith(root):
-                        path = path[len(root):] or "/"
-                    longer = self._path_timeouts.get(path)
-                    if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
-                        limit = max(limit, longer)
-                agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
-                if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
-                    limit = max(limit, agent_call["timeout"])
-                if limit is None or limit <= 0:
-                    resp=await self._http_handler(req, receive, send)
-                else:
-                    async with asyncio.timeout(limit):  # without the cost of a wrapping context manager
-                        resp=await self._http_handler(req, receive, send)
-            except Exception as exc:
-                resp=await self._handle_exception(req, exc)
-            except BaseException:
-                # An agent's tool call stopped to ask its user something; the MCP endpoint
-                # reads the question and ignores this reply.
-                call = scope.get("cheema.mcp_call")
-                state = call.get("state") if isinstance(call, dict) else None
-                if state is not None and state.stopped:
-                    resp = Response(status=409, headers=[(b"content-length", b"0")], body=b"")
-                else:
-                    # A cancelled request (a tool call that timed out or was abandoned) is no
-                    # longer in flight; shutdown must not wait for it.
-                    self._inflight_http -= 1
-                    if self._inflight_http <= 0:
-                        self._drain_event.set()
+                failed: Optional[BaseException] = None
+                clock = None
+                try:
+                    try:
+                        limit = self.request_timeout
+                        if self._path_timeouts:
+                            longer = self._path_timeouts.get(scope.get("path", ""))
+                            if longer is not None and limit is not None and limit > 0:  # 0 or None: no limit at all
+                                limit = max(limit, longer)
+                        agent_call = scope.get("cheema.mcp_call")  # set only by the app's own MCP endpoint
+                        if agent_call and agent_call.get("timeout") and limit is not None and limit > 0:
+                            limit = max(limit, agent_call["timeout"])
+                        if limit is None or limit <= 0:
+                            resp=await self._http_handler(req, receive, send)
+                        else:
+                            async with asyncio.timeout(limit) as clock:  # without the cost of a wrapping context manager
+                                resp=await self._http_handler(req, receive, send)
+                    except Exception as exc:
+                        if clock is not None and clock.expired():
+                            scope["cheema.timed_out"] = True
+                        resp=await self._error_reply(req, exc)
+                    except BaseException:
+                        # An agent's tool call stopped to ask its user something; the MCP endpoint
+                        # reads the question and ignores this reply.
+                        call = scope.get("cheema.mcp_call")
+                        state = call.get("state") if isinstance(call, dict) else None
+                        if state is None or not state.stopped:
+                            raise
+                        resp = Response(status=409, headers=[(b"content-length", b"0")], body=b"")
+                    if scope.get("cheema.head_only") or (isinstance(resp, FileResponse) and req.method == "HEAD"):
+                        resp = _head_only(resp)
+                    if isinstance(resp, StreamingResponse):
+                        await self._send_stream(resp, req, receive, send, slot)
+                    elif type(resp) is FileResponse and resp.file_size > _BIG_FILE:
+                        # Nobody gets the rest once the client has left, and reading it takes time from others.
+                        await self._send_abandonable(resp, req, receive, send, slot, at_once=True)
+                    else:
+                        await resp.send(send)
+                except BaseException as exc:
+                    failed = exc
                     raise
-            failed: Optional[BaseException] = None
-            try:
-                if req.scope.get("cheema.head_only"):
-                    resp = _head_only(resp)
-                stop = await self._stops_with_client(resp, req, receive) if isinstance(resp, StreamingResponse) else None
-                if stop is None:
-                    await resp.send(send)
-                else:
-                    watch, quiet, linger = stop
-                    gone = None
-                    if watch is not None:
-                        gone = req.scope["cheema.client_gone"] = asyncio.Event()
-                    await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger, gone=gone)
-            except BaseException as exc:
-                failed = exc
-                raise
+                finally:
+                    deferred = scope.pop("cheema.deferred_cleanups", None)
+                    if deferred:
+                        await run_cleanups(deferred, failed)
+                    # It holds on to the request, and so would keep its uploaded files on disk until the next garbage collection.
+                    scope.pop("cheema.receive", None)
+                    scope.pop("cheema.client_watch", None)
             finally:
-                deferred = req.scope.pop("cheema.deferred_cleanups", None)
-                if deferred:
-                    await run_cleanups(deferred, failed)
-                self._inflight_http -= 1
-                if self._inflight_http <= 0:
-                    self._drain_event.set()
+                if slot is not None:
+                    slot.release()
+        finally:
+            # Also for a request cancelled while it waits for a slot: shutdown must not wait for it.
+            self._inflight_http -= 1
+            if self._inflight_http <= 0:
+                self._drain_event.set()
 
-    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> Optional[tuple[Any, float, float]]:
-        """Whether to stop ``resp`` when its client leaves. ``None`` is no. Else what to watch the
-        client with (``None`` if it can't be), how long the content must also have been quiet, and how
-        long a quiet event stream stays once the server is told to stop (0: not ended for that)."""
-        if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
-            return None
+    async def _send_stream(self, resp: StreamingResponse, req: Request, receive, send, slot: Optional["_Slot"]) -> None:
+        """Send a streaming reply, and see to it when its client leaves.
+
+        It is stopped at once if the reply or the app says so, or if it holds something that others
+        wait for. Else it may run on, but without its request slot and not for good: clients that
+        open endless streams and leave would otherwise take every slot."""
         wanted = resp.stop_on_disconnect
+        whole = type(resp).send is StreamingResponse.send  # not a subclass that sends its own way
+        if wanted is None and whole:
+            rows = getattr(getattr(resp, "_rows", None), "source", None)  # what a CSV or NDJSON reply reads
+            if req.scope.get("cheema.reply_holds_connection") or any(holds_slot(s) for s in (resp.content, rows, req.scope.get("cheema.handler_result"))):
+                wanted = True
+        if wanted is None:
+            wanted = self.stop_streams_on_disconnect
+        runs_on = wanted is None or (wanted and not whole)
         # A quiet event stream sends only pings, so nothing else would ever end it once its client
-        # has gone, and it would hold its request slot for good.
+        # has gone. It is also ended, quiet that long, once the server is told to stop.
         pings = 0.0
-        if wanted is not False and isinstance(resp, EventSourceResponse) and hasattr(resp.content, "__aiter__"):
+        if whole and resp.stop_on_disconnect is not False and isinstance(resp, EventSourceResponse) and hasattr(resp.content, "__aiter__"):
             pings = max(float(resp.ping_interval or 0), 0.0)
-        quiet = 0.0
-        if not (self.stop_streams_on_disconnect if wanted is None else wanted):
-            if not pings:
-                return None
-            quiet = pings
-        # Watching reads from the client, so the body has to be read first. One that the handler
-        # left unread may still be wanted by the content, and then the stream is left alone.
-        if req._body is None and req._form_multi is None:
-            length = self._request_header(req, b"content-length")
-            if self._request_header(req, b"transfer-encoding") or (length or "0") != "0":
-                return (None, pings, pings) if pings else None
-            # HTTP/2 and later can send a body without saying how long it is.
-            if length is None and not str(req.scope.get("http_version", "1.1")).startswith("1") and req.method not in ("GET", "HEAD"):
-                return (None, pings, pings) if pings else None
+        if runs_on and not pings:
+            await self._send_abandonable(resp, req, receive, send, slot)
+        elif whole and (wanted or pings):
+            watch = self._watch_client(req, receive)
+            entry = object()
             try:
-                await req.body(receive)  # nothing to read: keeps a later read from waiting on us
-            except HTTPError:  # the client has left already
-                receive = _disconnected
+                await stream_until_disconnect(
+                    resp, send, watch, quiet=0.0 if wanted else pings, linger=pings,
+                    abandoned=(lambda stop: self._abandon(entry, resp, req, slot, stop)) if runs_on else None,
+                )
+            finally:
+                self._not_abandoned(entry)
+        else:
+            await resp.send(send)
+
+    def _watch_client(self, req: Request, receive) -> ClientWatch:
+        watch = ClientWatch(req, receive, req.scope.get("cheema.max_body_bytes", self.max_body_bytes))
+        req.scope["cheema.client_watch"] = watch
         req.scope["cheema.wait_for_disconnect"] = True  # for the test client, as a server behaves
-        return receive, quiet, pings
+        return watch
+
+    async def _send_abandonable(self, resp: Response, req: Request, receive, send, slot: Optional["_Slot"], *, at_once: bool = False) -> None:
+        """Send ``resp`` and watch its client, which the reply may outlive for a while unless ``at_once``."""
+        loop = asyncio.get_running_loop()
+        whole = isinstance(resp, StreamingResponse) and type(resp).send is StreamingResponse.send
+        watch: Optional[ClientWatch] = None
+        sent = cut = False
+
+        async def last_seen(message):
+            # What follows isn't the stream: a middleware's work after the last message, or the
+            # background task that a subclass runs in send(). A server says "disconnect" then too.
+            nonlocal sent
+            if message.get("type") == "http.response.body" and not message.get("more_body"):
+                sent = True
+                self._not_abandoned(entry)
+            await send(message)
+
+        def stop() -> None:
+            if not sent:
+                clock.reschedule(loop.time())
+
+        def left(task: "asyncio.Task[None]") -> None:
+            if task.cancelled() or task.exception() is not None or sent:
+                return
+            # A middleware that hands on a body it has read may say "disconnect" straight after it,
+            # with the client still there. A file isn't cut off for that.
+            if at_once and watch is not None and watch.waited:
+                stop()
+            else:
+                self._abandon(entry, resp, req, slot, stop)
+
+        def look() -> None:
+            nonlocal watch
+            watch = self._watch_client(req, receive)
+            watch.start().add_done_callback(left)
+
+        entry = object()
+        # Most streams have ended by then, and cost no more than this timer.
+        timer = loop.call_later(_LOOK_AFTER, look)
+        clock = asyncio.timeout(None)
+        try:
+            async with clock:
+                if whole:
+                    await cast(StreamingResponse, resp)._stream(send)
+                else:
+                    await resp.send(last_seen)
+                sent = True
+        except TimeoutError:
+            if not clock.expired():
+                raise
+            cut = True
+            await close_content(getattr(resp, "content", None))
+        finally:
+            timer.cancel()
+            self._not_abandoned(entry)
+            if watch is not None:
+                await watch.stop()
+        if whole or cut:
+            await resp._run_background()
+
+    def _abandon(self, entry: Any, resp: Any, req: Request, slot: Optional["_Slot"], stop: Callable[[], None]) -> None:
+        """The client of ``resp`` has left: give its slot back, and let it run on for a while."""
+        if slot is not None:
+            slot.release()
+        loop = asyncio.get_running_loop()
+        self._abandoned[entry] = run = _Abandoned(loop, req.scope.get("cheema.route"), stop)
+        resp._pace = _pace(self._abandoned, not hasattr(getattr(resp, "content", None), "__aiter__"))
+        limit = self.abandoned_stream_timeout
+        if limit is not None and limit > 0:
+            if req.scope.get("cheema.reply_keeps_connection"):  # others may be waiting for it
+                limit = min(limit, _KEEPS_CONNECTION)
+            run.timer = loop.call_later(limit, self._stop_abandoned, entry, f"its client left {limit:g} seconds ago")
+        if len(self._abandoned) > max(self._max_concurrency, _MIN_ABANDONED):
+            self._stop_abandoned(next(iter(self._abandoned)), "too many streams run on without a client")
+
+    def _stop_abandoned(self, entry: Any, why: str) -> None:
+        run = self._not_abandoned(entry)
+        if run is None:
+            return
+        if run.route not in self._warned_streams:
+            self._warned_streams.add(run.route)
+            log_event("stream.stopped", level=30, route=run.route, reason=why)
+        with suppress(RuntimeError):  # its event loop, if not this one, is closed
+            run.loop.call_soon_threadsafe(run.stop)
+
+    def _not_abandoned(self, entry: Any) -> Optional[_Abandoned]:
+        run = self._abandoned.pop(entry, None)
+        if run is not None and run.timer is not None:
+            run.timer.cancel()
+        return run
 
     async def _final_handler(self, req:Request, receive, send)->Response:
         return await self._handle(req, receive, send)
@@ -3134,21 +3799,35 @@ class Cheema:
             ws.scope["cheema.handler_error"] = exc
             await ws.close(1008)
             return
+        finished = False
         try:
             call_kwargs = {k: v for k, v in kwargs.items() if k in route.sig.parameters}
             await call_callable(route.handler, **call_kwargs)
+            finished = True
         except HTTPError as exc:
             ws.scope["cheema.handler_error"] = exc
             await ws.close(1008)
         except Exception as exc:
             ws.scope["cheema.handler_error"] = exc
+            finished = _client_left(ws, exc)
+            if not finished:
+                self._log_unhandled(ws, exc)
             await ws.close(1011)
         finally:
-            if self.dependency_cleanup:
-                await run_cleanups(cleanups, ws.scope.get("cheema.handler_error"))
-            else:
-                for cb in reversed(cleanups):
-                    await call_callable(cb)
+            try:
+                if self.dependency_cleanup:
+                    await run_cleanups(cleanups, ws.scope.get("cheema.handler_error"))
+                else:
+                    await close_dependencies(cleanups, ws.scope.get("cheema.handler_error"))
+            finally:
+                tasks = ws.scope.get("cheema.background")
+                if finished and tasks is not None and tasks.tasks:
+                    # The client has left, or is told so first: a task may take long.
+                    try:
+                        if not ws.closed:
+                            await ws.close(1000)
+                    finally:
+                        await tasks()
         if not ws.closed:
             await ws.close(1000)
 
@@ -3157,11 +3836,16 @@ class Cheema:
         if kind not in ("http", "websocket"):
             return True, None
         req = Request(scope, multipart_limits=self._multipart_limits)
+        result: Any = False
+        error: Optional[Exception] = None
         try:
-            result = await call_callable(gate, req)
-        except HTTPError as exc:
-            result = exc
-        if result is not False and not isinstance(result, (HTTPError, Response)):
+            result = await ask_gate(gate, req)
+        except Exception as exc:
+            if kind != "http" and not isinstance(exc, HTTPError):
+                raise
+            scope["cheema.show_error"] = True
+            error = exc
+        if error is None and result is not False and not isinstance(result, Response):
             return True, result
         if kind == "websocket":
             message = await receive()
@@ -3170,8 +3854,8 @@ class Cheema:
             return False, None
         if isinstance(result, Response):
             resp = self._to_response(result, req=req)
-        elif isinstance(result, HTTPError):
-            resp = await self._handle_exception(req, result)
+        elif error is not None or 401 in self._exception_handlers:
+            resp = await self._error_reply(req, error or HTTPError(401, "Unauthorized"))
         else:
             resp = self._error_response(401, "Unauthorized", req.path)
         await resp.send(send)
@@ -3182,6 +3866,8 @@ class Cheema:
         for pattern, app in self._host_mounts:
             if _host_matches(pattern, host):
                 child_scope = dict(scope)
+                if not isinstance(app, Cheema):
+                    _restore_root_path(child_scope)
                 handle = self._mount_lifespans.get(id(app))
                 if handle is not None and handle.state:
                     child_scope["state"] = dict(handle.state)
@@ -3192,10 +3878,14 @@ class Cheema:
                 child_scope = dict(scope)
                 root_path = scope.get("root_path", "")
                 if self._mount_full_path.get(("path", prefix)):
+                    _restore_root_path(child_scope)
                     child_scope["path"] = root_path + path
+                    child_scope["root_path"] = root_path + prefix
+                elif not prefix and not isinstance(app, Cheema):
+                    _restore_root_path(child_scope)
                 else:
                     child_scope["path"] = path[len(prefix):] or "/"
-                child_scope["root_path"] = root_path + prefix
+                    child_scope["root_path"] = child_scope[PATH_ROOT] = root_path + prefix
                 handle = self._mount_lifespans.get(id(app))
                 if handle is not None and handle.state:
                     child_scope["state"] = dict(handle.state)
@@ -3207,8 +3897,13 @@ def _extract_security(specs: list[ParamSpec]):
     schemes: dict[str, dict[str, Any]] = {}
     seen_calls: set[Callable[..., Any]] = set()
 
+    found: dict[Callable[..., Any], dict[str, list[str]]] = {}
+
     def collect_from_call(dep: Callable[..., Any], scope_override: Optional[list[str]] = None):
         if dep in seen_calls:
+            # Used again, with other scopes: the route needs them all.
+            for needed in found.get(dep, {}).values():
+                needed.extend(s for s in scope_override or () if s not in needed)
             return
         seen_calls.add(dep)
         req = getattr(dep, "__cheema_security_requirement__", None)
@@ -3218,6 +3913,7 @@ def _extract_security(specs: list[ParamSpec]):
             for name, scopes in req.items():
                 r[name] = list(scope_override if scope_override is not None else scopes)
             requirements.append(r)
+            found[dep] = r
         if isinstance(sch, tuple) and len(sch) == 2:
             name, scheme = sch
             if isinstance(name, str) and isinstance(scheme, dict):
@@ -3256,9 +3952,33 @@ def _is_body_candidate(spec: ParamSpec):
 def _scope_host(scope: dict) -> str:
     for k, v in scope.get("headers", []):
         if k.decode("latin1").lower() == "host":
-            host = v.decode("latin1").split(":", 1)[0].strip().lower()
-            return host
+            host = v.decode("latin1").strip().lower()
+            # An IPv6 address holds colons itself: "[::1]:8000".
+            return host.partition("]")[0] + "]" if host.startswith("[") else host.split(":", 1)[0].strip()
     return ""
+
+def _restore_root_path(scope: dict) -> None:
+    """Put the root path back in front of ``path``, for a mounted app that takes what the server sent."""
+    scope.pop(PATH_ROOT, None)
+    sent = scope.pop(SENT_ROOT, None)
+    if sent is None:
+        return
+    if scope.get("root_path") == sent:
+        scope["path"] = sent + scope.get("path", "")
+    if scope.get("raw_path") is not None:
+        scope["raw_path"] = quote(sent, safe=_PATH_SAFE + "%").encode("ascii") + scope["raw_path"]
+
+
+def _client_left(ws: WebSocket, exc: Exception) -> bool:
+    """Whether a WebSocket handler stopped because the connection ended, which is no error."""
+    if type(exc).__name__ == "ClientDisconnected":  # what uvicorn raises from a send
+        return True
+    if not ws.closed:
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError)):  # receive_with_idle_timeout() closes and raises
+        return True
+    return isinstance(exc, RuntimeError) and ("WebSocket disconnected" in str(exc) or "websocket.close" in str(exc))
+
 
 def _host_matches(pattern: str, host: str) -> bool:
     if not pattern:

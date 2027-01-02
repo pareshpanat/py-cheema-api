@@ -24,6 +24,7 @@ import importlib.util
 import inspect
 import os
 import re
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
@@ -38,7 +39,8 @@ _FILE = re.compile(r"^(?P<kind>[VU])(?P<version>\d+)__(?P<name>[A-Za-z0-9_]+)\.(
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _DOWN = re.compile(r"(?im)^\s*--\s*cheema:down\s*$")
 _NO_TX = re.compile(r"(?im)^\s*--\s*cheema:no-transaction\s*$")
-_DOLLAR = re.compile(r"\$[A-Za-z_]*\$")
+_DOLLAR = re.compile(r"\$(?:[^\W\d]\w*)?\$")
+_TRIGGER = re.compile(r"(?i)^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b.*(?<!\.)\bBEGIN\b(?!\s*=)", re.S)  # not a column named "begin"
 # A fixed key so every app process using pg_advisory_lock agrees on the lock.
 _LOCK_NAME = "cheema_migrations"
 _PG_LOCK_KEY = 7253810441
@@ -48,56 +50,84 @@ class MigrationError(RuntimeError):
     """A migration failed, or the files and the database disagree."""
 
 
-def split_statements(sql: str) -> list[str]:
-    """Split a script on ``;``, leaving alone quotes, comments and ``$tag$ ... $tag$`` bodies."""
+def split_statements(sql: str, kind: str = "") -> list[str]:
+    """Split a script on ``;``, leaving alone quotes, comments and ``$tag$ ... $tag$`` bodies.
+
+    The body of a SQLite or MySQL trigger (``BEGIN ...; END``) stays whole too. ``kind`` is the
+    database's (``"mysql"``, ``"sqlite"``...): MySQL has backslashes in strings, ``#`` comments and
+    ``/*! ... */`` comments that it runs.
+    """
+    mysql = kind == "mysql"
     out: list[str] = []
     buf: list[str] = []
+    code: list[str] = []  # the statement without its comments and quoted text
     i, n = 0, len(sql)
+
+    def end_statement() -> None:
+        if "".join(code).strip():
+            out.append("".join(buf).strip())
+        buf.clear()
+        code.clear()
+
     while i < n:
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
-        if ch == "-" and nxt == "-":
+        end = 0  # where a comment ends
+        if (ch == "-" and nxt == "-") or (mysql and ch == "#"):
             end = sql.find("\n", i)
             end = n if end == -1 else end
-            buf.append(sql[i:end])
-            i = end
         elif ch == "/" and nxt == "*":
             end = sql.find("*/", i + 2)
             end = n if end == -1 else end + 2
-            buf.append(sql[i:end])
-            i = end
+            if mysql and sql.startswith(("/*!", "/*M!"), i):
+                code.append("!")
         elif ch in ("'", '"', "`"):
+            # Postgres has backslashes in E'...' only.
+            escapes = (mysql and ch != "`") or (ch == "'" and not mysql and sql[i - 1 : i] in ("E", "e") and not _word(sql[i - 2 : i - 1]))
             j = i + 1
             while j < n:
+                if escapes and sql[j] == "\\":
+                    j += 2
+                    continue
                 if sql[j] == ch:
                     if j + 1 < n and sql[j + 1] == ch:
                         j += 2
                         continue
                     break
                 j += 1
-            buf.append(sql[i : j + 1])
-            i = j + 1
-        elif ch == "$" and (m := _DOLLAR.match(sql, i)):
+            end = j + 1
+            code.append("''")
+        elif ch == "$" and (m := _DOLLAR.match(sql, i)) and (m.group(0) == "$$" or not _word(sql[i - 1 : i])):
             tag = m.group(0)
             end = sql.find(tag, m.end())
             end = n if end == -1 else end + len(tag)
+            code.append("$")
+        if end:
             buf.append(sql[i:end])
             i = end
-        elif ch == ";":
-            out.append("".join(buf))
-            buf = []
+            continue
+        if ch == ";" and _is_whole("".join(code), kind):
+            end_statement()
             i += 1
-        else:
-            buf.append(ch)
-            i += 1
-    out.append("".join(buf))
-    return [s.strip() for s in out if _has_code(s)]
+            continue
+        buf.append(ch)
+        code.append(ch)
+        i += 1
+    end_statement()
+    return out
 
 
-def _has_code(statement: str) -> bool:
-    text = re.sub(r"--[^\n]*", "", statement)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return bool(text.strip())
+def _is_whole(code: str, kind: str) -> bool:
+    """Whether a statement ends at this ``;``, or it belongs to the body of a trigger."""
+    if kind not in ("", "sqlite", "mysql") or not _TRIGGER.match(code):
+        return True
+    if not kind and re.search(r"(?i)\bAS\s+BEGIN\b", code):
+        return True  # SQL Server's, whose body may have no ";"
+    return sqlite3.complete_statement(code + ";")
+
+
+def _word(ch: str) -> bool:
+    return bool(ch) and (ch.isalnum() or ch in "_$")
 
 
 @dataclass
@@ -114,6 +144,7 @@ class Migration:
     undo_path: Optional[str] = None
     transactional: bool = True
     _module: Any = field(default=None, repr=False)
+    undo_transactional: Optional[bool] = None  # None: as ``transactional``
 
     @property
     def description(self) -> str:
@@ -124,6 +155,11 @@ class Migration:
         if self.kind == "python":
             return callable(getattr(self._load(), "down", None))
         return self.down_sql is not None
+
+    @property
+    def _undo_in_transaction(self) -> bool:
+        # The line at the top of a V file is about the whole file, and its U file has always followed it.
+        return self.transactional and self.undo_transactional is not False
 
     def _load(self) -> Any:
         if self._module is None:
@@ -141,7 +177,7 @@ class Migration:
         if self.kind == "python":
             await _call(self._load().up, conn)
         else:
-            for statement in split_statements(self.up_sql):
+            for statement in split_statements(self.up_sql, _kind_of(conn)):
                 await conn.execute(statement)
 
     async def run_down(self, conn: Any) -> None:
@@ -153,14 +189,26 @@ class Migration:
             return
         if self.down_sql is None:
             raise MigrationError(f"V{self.version} has no undo: add U{self.version:03d}__{self.name}.sql or a '-- cheema:down' section")
-        for statement in split_statements(self.down_sql):
+        for statement in split_statements(self.down_sql, _kind_of(conn)):
             await conn.execute(statement)
+
+
+def _kind_of(conn: Any) -> str:
+    return str(getattr(getattr(conn, "_db", None), "kind", "") or "")
 
 
 async def _call(fn: Callable[..., Any], conn: Any) -> None:
     result = fn(conn)
     if inspect.isawaitable(result):
         await result
+
+
+def _version_type(conn: Any) -> str:
+    """Versions may be timestamps (``V20270101120000__...``), which need more than 32 bits."""
+    driver = type(getattr(conn, "raw", None)).__module__
+    if _kind_of(conn) in ("sqlite", "oracle", "") or driver.startswith(("oracledb", "cx_Oracle")):
+        return "INTEGER"  # has room enough there, and Oracle has no BIGINT
+    return "BIGINT"
 
 
 def _now() -> str:
@@ -223,7 +271,7 @@ class Migrations:
             with open(path, "rb") as fh:
                 raw = fh.read()
             checksum = hashlib.sha256(raw).hexdigest()
-            text = raw.decode("utf-8")
+            text = raw.decode("utf-8-sig")  # some editors on Windows start a file with a byte order mark
             if m.group("ext") == "py":
                 found[version] = Migration(version, m.group("name"), path, checksum, kind="python", transactional=not _NO_TX.search(text))
                 continue
@@ -236,6 +284,7 @@ class Migrations:
                 up_sql=parts[0],
                 down_sql=parts[1] if len(parts) > 1 else None,
                 transactional=not _NO_TX.search(parts[0]),
+                undo_transactional=not _NO_TX.search(parts[1]) if len(parts) > 1 else None,
             )
         for version, path in undos.items():
             if version not in found:
@@ -243,8 +292,9 @@ class Migrations:
             mig = found[version]
             if mig.kind == "python" or mig.down_sql is not None:
                 raise MigrationError(f"V{version} has its undo both in the file and in {os.path.basename(path)}")
-            with open(path, encoding="utf-8") as fh:
+            with open(path, encoding="utf-8-sig") as fh:
                 mig.down_sql = fh.read()
+            mig.undo_transactional = not _NO_TX.search(mig.down_sql)
             mig.undo_path = path
         return [found[v] for v in sorted(found)]
 
@@ -273,7 +323,7 @@ class Migrations:
             pass
         await conn.execute(
             f"CREATE TABLE {self.table} ("
-            "version INTEGER NOT NULL PRIMARY KEY, "
+            f"version {_version_type(conn)} NOT NULL PRIMARY KEY, "
             "name VARCHAR(200) NOT NULL, "
             "checksum VARCHAR(64) NOT NULL, "
             "applied_at VARCHAR(40) NOT NULL, "
@@ -407,7 +457,7 @@ class Migrations:
             for version in targets:
                 mig = files[version]
                 try:
-                    if mig.transactional:
+                    if mig._undo_in_transaction:
                         async with conn.transaction():
                             await mig.run_down(conn)
                             await self._forget(conn, version)
@@ -471,16 +521,19 @@ async def _lock(db: Any, conn: Any) -> Callable[[], Any]:
     run migrations at startup take turns. Returns the function that gives it back."""
     kind = getattr(db, "kind", "")
     if kind == "postgres":
-        await conn.execute(f"SELECT pg_advisory_lock({_PG_LOCK_KEY})")
+        # Asking again and again, rather than waiting in pg_advisory_lock(): a statement that waits has a
+        # snapshot, which CREATE INDEX CONCURRENTLY in the migration we wait for would in turn wait for.
+        await _ask_for_lock(conn, f"SELECT pg_try_advisory_lock({_PG_LOCK_KEY}) AS got", lambda got: got)
         return lambda: conn.execute(f"SELECT pg_advisory_unlock({_PG_LOCK_KEY})")
     if kind == "mysql":
-        await conn.fetch_one(f"SELECT GET_LOCK('{_LOCK_NAME}', 600)")
+        await _ask_for_lock(conn, f"SELECT GET_LOCK('{_LOCK_NAME}', 0) AS got", lambda got: got == 1, limit=600.0)
         return lambda: conn.fetch_one(f"SELECT RELEASE_LOCK('{_LOCK_NAME}')")
     if kind == "sqlserver":
-        await conn.execute(f"EXEC sp_getapplock @Resource = '{_LOCK_NAME}', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 600000")
+        ask = f"SET NOCOUNT ON; DECLARE @got int; EXEC @got = sp_getapplock @Resource = '{_LOCK_NAME}', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @got AS got"
+        await _ask_for_lock(conn, ask, lambda got: got is not None and got >= 0, limit=600.0)
         return lambda: conn.execute(f"EXEC sp_releaseapplock @Resource = '{_LOCK_NAME}', @LockOwner = 'Session'")
     path = str(getattr(db, "path", "") or "") if kind == "sqlite" else ""
-    if path and path != ":memory:" and not path.startswith("file::memory:"):
+    if path and not getattr(db, "memory", False) and path != ":memory:" and not path.startswith("file::memory:"):
         handle = await asyncio.to_thread(_file_lock, path + ".migrate.lock")
 
         async def release() -> None:
@@ -492,6 +545,19 @@ async def _lock(db: Any, conn: Any) -> Callable[[], Any]:
         return None
 
     return nothing
+
+
+async def _ask_for_lock(conn: Any, sql: str, granted: Callable[[Any], Any], *, limit: Optional[float] = None) -> None:
+    deadline = None if limit is None else time.monotonic() + limit
+    pause = 0.05
+    while True:
+        row = await conn.fetch_one(sql)
+        if row and granted(next(iter(row.values()))):
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            raise MigrationError(f"another process has held the migration lock for {limit:.0f} seconds; nothing was migrated")
+        await asyncio.sleep(pause)
+        pause = min(pause * 1.5, 1.0)
 
 
 def _file_lock(path: str) -> Any:

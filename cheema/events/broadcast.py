@@ -7,11 +7,14 @@ extra) reach every worker and every server that uses the same Redis or Postgres.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Optional, Protocol
 
+from .._handlers import json_default
 from ..databases.extras import _maybe_await, _need
 from ..logs import log_event
 from ..response import SSEEvent
@@ -151,7 +154,11 @@ class RedisBroadcast:
 
     async def subscribe(self, channel: str) -> None:
         self._channels.add(channel)
-        await _maybe_await(self._pubsub.subscribe(self._remote(channel)))
+        try:
+            await _maybe_await(self._pubsub.subscribe(self._remote(channel)))
+        except BaseException:
+            self._channels.discard(channel)
+            raise
 
     async def unsubscribe(self, channel: str) -> None:
         self._channels.discard(channel)
@@ -191,11 +198,14 @@ class PostgresBroadcast:
     """Postgres LISTEN/NOTIFY (``pip install 'py-cheema-api[postgres]'``).
 
     Pass a ``dsn``, or a ``PostgresDatabase`` to reuse its URL. Listening needs a connection of its
-    own, so this opens one dedicated asyncpg connection. Postgres limits a message to 8000 bytes.
+    own, so this opens one dedicated asyncpg connection. When that is lost it connects again by itself
+    and listens to the same channels; what is published in between doesn't arrive. Postgres limits a
+    message to 8000 bytes. A channel name over 63 bytes is sent as a hash, since Postgres can't hold it.
     """
 
     kind = "postgres"
     MAX_PAYLOAD = 7999
+    MAX_CHANNEL = 63
 
     def __init__(self, dsn: Optional[str] = None, *, database: Any = None, connect_kwargs: Optional[dict[str, Any]] = None):
         if dsn is None and database is None:
@@ -206,38 +216,156 @@ class PostgresBroadcast:
         self._conn: Any = None
         self._lock = asyncio.Lock()
         self._deliver: Any = None
+        self._channels: dict[str, str] = {}  # the name Postgres listens to -> the channel's own name
+        self._restoring: Optional[asyncio.Task] = None
+        self._back = asyncio.Event()
+        self._hurry = asyncio.Event()
+        self._lost_at = 0.0
 
     def bind(self, deliver) -> None:
         self._deliver = deliver
 
-    def _on_notify(self, _connection: Any, _pid: Any, channel: str, payload: str) -> None:
-        self._deliver(channel, payload)
+    @property
+    def connected(self) -> bool:
+        """Whether the connection is up right now."""
+        return self._conn is not None and not _is_closed(self._conn)
 
-    async def connect(self) -> None:
+    def _remote(self, channel: str) -> str:
+        """The channel's name in Postgres. Raises ``ValueError`` for a name it can't have.
+
+        Checked here because the driver finds out while it writes to the shared connection, and closes it.
+        """
+        try:
+            raw = channel.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("a Postgres channel name must be valid text") from None
+        if not raw or b"\0" in raw:
+            raise ValueError("a Postgres channel name can't be empty or hold a null character")
+        if len(raw) <= self.MAX_CHANNEL:
+            return channel
+        return f"cheema:{hashlib.sha256(raw).hexdigest()[:48]}"
+
+    def _on_notify(self, _connection: Any, _pid: Any, channel: str, payload: str) -> None:
+        self._deliver(self._channels.get(channel, channel), payload)
+
+    async def _open(self) -> Any:
         asyncpg = _need("asyncpg", "postgres", "PostgresBroadcast")
         dsn = self.dsn or getattr(self._database, "url", None)
         if not dsn:
             raise RuntimeError("PostgresBroadcast couldn't find a connection URL on the database")
-        self._conn = await asyncpg.connect(dsn, **self.connect_kwargs)
+        conn = await asyncpg.connect(dsn, **self.connect_kwargs)
+        watch = getattr(conn, "add_termination_listener", None)
+        if watch is not None:
+            watch(self._on_lost)
+        return conn
+
+    async def connect(self) -> None:
+        self._back, self._hurry = asyncio.Event(), asyncio.Event()
+        self._conn = await self._open()
 
     async def disconnect(self) -> None:
+        restoring, self._restoring = self._restoring, None
+        if restoring is not None:
+            restoring.cancel()
+            try:
+                await restoring
+            except BaseException:
+                pass
         conn, self._conn = self._conn, None
+        self._channels.clear()
         if conn is not None:
             await _maybe_await(conn.close())
 
+    def _on_lost(self, connection: Any) -> None:
+        """The connection ended and not by our ``disconnect()``: get a new one in the background."""
+        if self._conn is None or connection is not self._conn or (self._restoring is not None and not self._restoring.done()):
+            return
+        self._lost_at = time.monotonic()
+        self._back.clear()
+        log_event("broadcast.connection_lost", level=30, backend=self.kind, channels=len(self._channels))
+        self._restoring = asyncio.ensure_future(self._restore())
+
+    async def _restore(self) -> None:
+        delay = 0.25
+        while True:
+            conn = None
+            try:
+                conn = await self._open()
+                async with self._lock:
+                    for remote in list(self._channels):
+                        await conn.add_listener(remote, self._on_notify)
+                    if _is_closed(conn):
+                        raise ConnectionError("the new connection was closed")
+                    self._conn = conn
+                self._back.set()
+                log_event("broadcast.reconnected", backend=self.kind, channels=len(self._channels), seconds=round(time.monotonic() - self._lost_at, 3))
+                return
+            except BaseException as exc:
+                if conn is not None and conn is not self._conn:
+                    _terminate(conn)
+                if not isinstance(exc, Exception):
+                    raise
+                log_event("broadcast.reconnect_failed", level=30, backend=self.kind, error_kind=type(exc).__name__, error_message=str(exc))
+            self._hurry.clear()
+            await asyncio.sleep(0.25)
+            try:  # somebody who publishes or subscribes doesn't wait out a long delay
+                await asyncio.wait_for(self._hurry.wait(), delay)
+            except TimeoutError:
+                pass
+            delay = min(delay * 2, 10.0)
+
+    async def _ready(self) -> None:
+        """Wait a moment for a lost connection to come back, and raise ``ConnectionError`` if it doesn't."""
+        if self._conn is None or not _is_closed(self._conn):
+            return
+        self._on_lost(self._conn)
+        self._hurry.set()
+        # Counted from the loss, so a longer outage fails fast rather than holding every caller.
+        remaining = self._lost_at + 2.0 - time.monotonic()
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(self._back.wait(), remaining)
+            except TimeoutError:
+                pass
+        if _is_closed(self._conn):
+            raise ConnectionError("PostgresBroadcast lost its connection to Postgres and is reconnecting")
+
     async def subscribe(self, channel: str) -> None:
+        remote = self._remote(channel)
+        await self._ready()
         async with self._lock:
-            await self._conn.add_listener(channel, self._on_notify)
+            self._channels[remote] = channel
+            try:
+                await self._conn.add_listener(remote, self._on_notify)
+            except BaseException:
+                self._channels.pop(remote, None)
+                raise
 
     async def unsubscribe(self, channel: str) -> None:
+        remote = self._remote(channel)
         async with self._lock:
-            await self._conn.remove_listener(channel, self._on_notify)
+            self._channels.pop(remote, None)
+            if self.connected:
+                await self._conn.remove_listener(remote, self._on_notify)
 
     async def publish(self, channel: str, message: str) -> None:
         if len(message.encode("utf-8")) > self.MAX_PAYLOAD:
             raise ValueError("Postgres NOTIFY messages must be under 8000 bytes")
+        remote = self._remote(channel)
+        await self._ready()
         async with self._lock:
-            await self._conn.execute("SELECT pg_notify($1, $2)", channel, message)
+            await self._conn.execute("SELECT pg_notify($1, $2)", remote, message)
+
+
+def _is_closed(conn: Any) -> bool:
+    check = getattr(conn, "is_closed", None)
+    return bool(check()) if check is not None else False
+
+
+def _terminate(conn: Any) -> None:
+    end = getattr(conn, "terminate", None)
+    if end is not None:
+        end()
 
 
 def _backend_from_url(url: str) -> Any:
@@ -323,7 +451,7 @@ class Broadcast:
 
     @property
     def connected(self) -> bool:
-        return self._connected
+        return self._connected and bool(getattr(self.backend, "connected", True))
 
     async def connect(self) -> None:
         if self._connected:
@@ -369,7 +497,7 @@ class Broadcast:
     async def publish(self, channel: str, message: Any) -> None:
         if not self._connected:
             raise RuntimeError("broadcast isn't connected: add it with app.add_broadcast() or call connect()")
-        text = message if isinstance(message, str) else json.dumps(message, separators=(",", ":"), ensure_ascii=False, default=str)
+        text = message if isinstance(message, str) else json.dumps(message, separators=(",", ":"), ensure_ascii=False, default=json_default)
         self.published += 1
         await self.backend.publish(channel, text)
 
@@ -379,9 +507,16 @@ class Broadcast:
         async with self._lock:
             members = self._subscribers.setdefault(channel, set())
             members.add(sub)
-            if self._connected and channel not in self._remote:
-                await self.backend.subscribe(channel)
-                self._remote.add(channel)
+            try:
+                if self._connected and channel not in self._remote:
+                    await self.backend.subscribe(channel)
+                    self._remote.add(channel)
+            except BaseException:
+                # Nobody will read this subscriber, so it mustn't stay behind and collect messages.
+                members.discard(sub)
+                if not members:
+                    self._subscribers.pop(channel, None)
+                raise
         try:
             yield sub
         finally:
@@ -429,7 +564,7 @@ class Broadcast:
     def info(self) -> dict[str, Any]:
         return {
             "backend": self.kind,
-            "connected": self._connected,
+            "connected": self.connected,
             "channels": sorted(self._subscribers),
             "subscribers": sum(len(v) for v in self._subscribers.values()),
             "published": self.published,

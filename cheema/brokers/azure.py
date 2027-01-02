@@ -1,9 +1,11 @@
 """Azure Service Bus with azure-servicebus (``pip install 'py-cheema-api[servicebus]'``)."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 from ..databases.extras import _need
+from ..logs import log_event
 from .base import Broker, BrokerMessage, Subscription, encode_payload
 
 __all__ = ["AzureServiceBusBroker"]
@@ -28,13 +30,14 @@ class AzureServiceBusBroker(Broker):
     azure-identity ``credential``. Publish to a queue, or to a topic with ``topic=True``. Subscribe to a
     queue, or to a topic with ``subscription="name"``. A handler that finishes completes the message; one
     that raises abandons it, so Service Bus delivers it again and moves it to the dead-letter queue after
-    the entity's max delivery count.
+    the entity's max delivery count. The locks of a batch's messages are renewed while it is handled,
+    for up to an hour.
     """
 
     kind = "servicebus"
 
-    def __init__(self, connection_string: Optional[str] = None, *, namespace: Optional[str] = None, credential: Any = None, name: Optional[str] = None, max_messages: int = 10, max_wait_time: float = 5.0, client_kwargs: Optional[dict[str, Any]] = None):
-        super().__init__(name=name)
+    def __init__(self, connection_string: Optional[str] = None, *, namespace: Optional[str] = None, credential: Any = None, name: Optional[str] = None, max_messages: int = 10, max_wait_time: float = 5.0, client_kwargs: Optional[dict[str, Any]] = None, stop_timeout: float = 30.0):
+        super().__init__(name=name, stop_timeout=stop_timeout)
         if not connection_string and not (namespace and credential is not None):
             raise ValueError("pass a connection string, or namespace= and credential=")
         self.connection_string = connection_string
@@ -45,12 +48,14 @@ class AzureServiceBusBroker(Broker):
         self.client_kwargs = dict(client_kwargs or {})
         self.client: Any = None
         self._senders: dict[tuple[str, bool], Any] = {}
+        self._sending: dict[tuple[str, bool], asyncio.Lock] = {}
         self._module: Any = None
+        self._aio: Any = None
 
     async def connect(self) -> None:
         if self._connected:
             return
-        aio = _need("azure.servicebus.aio", "servicebus", "AzureServiceBusBroker")
+        aio = self._aio = _need("azure.servicebus.aio", "servicebus", "AzureServiceBusBroker")
         self._module = _need("azure.servicebus", "servicebus", "AzureServiceBusBroker")
         if self.connection_string:
             self.client = aio.ServiceBusClient.from_connection_string(self.connection_string, **self.client_kwargs)
@@ -96,8 +101,9 @@ class AzureServiceBusBroker(Broker):
             session_id=session_id,
             **options,
         )
-        sender = self._sender(target, topic)
-        result = await sender.send_messages(msg)
+        # The driver's senders can't be used by two tasks at once.
+        async with self._sending.setdefault((target, topic), asyncio.Lock()):
+            result = await self._sender(target, topic).send_messages(msg)
         self.published += 1
         return result
 
@@ -108,22 +114,49 @@ class AzureServiceBusBroker(Broker):
             receiver = client.get_subscription_receiver(topic_name=sub.source, subscription_name=subscription)
         else:
             receiver = client.get_queue_receiver(queue_name=sub.source)
-        async with receiver:
-            while self._consuming:
-                batch = await receiver.receive_messages(max_message_count=int(sub.options.get("max_messages", self.max_messages)), max_wait_time=self.max_wait_time)
-                for incoming in batch:
-                    props = getattr(incoming, "application_properties", None) or {}
-                    headers = {(k.decode() if isinstance(k, bytes) else str(k)): (v.decode() if isinstance(v, bytes) else v) for k, v in props.items()}
-                    message = BrokerMessage(
-                        body=_body_bytes(incoming),
-                        source=sub.source,
-                        content_type=getattr(incoming, "content_type", None),
-                        headers=headers,
-                        id=getattr(incoming, "message_id", None),
-                        delivery_count=getattr(incoming, "delivery_count", None),
-                        raw=incoming,
-                    )
-                    if await self._handle(sub, message):
-                        await receiver.complete_message(incoming)
-                    else:
-                        await receiver.abandon_message(incoming)
+        renewer = self._renewer()
+        try:
+            async with receiver:
+                while self._consuming:
+                    batch = await receiver.receive_messages(max_message_count=int(sub.options.get("max_messages", self.max_messages)), max_wait_time=self.max_wait_time)
+                    with self._holding():
+                        for incoming in batch if renewer is not None else ():
+                            self._renew(renewer, receiver, incoming, sub)
+                        for incoming in batch:
+                            if self._consuming and await self._handle_raw(sub, incoming):
+                                await receiver.complete_message(incoming)
+                            else:
+                                await receiver.abandon_message(incoming)
+        finally:
+            if renewer is not None:
+                await renewer.close()
+
+    async def _handle_raw(self, sub: Subscription, incoming: Any) -> bool:
+        try:
+            props = getattr(incoming, "application_properties", None) or {}
+            headers = {(k.decode() if isinstance(k, bytes) else str(k)): (v.decode() if isinstance(v, bytes) else v) for k, v in props.items()}
+            message = BrokerMessage(
+                body=_body_bytes(incoming),
+                source=sub.source,
+                content_type=getattr(incoming, "content_type", None),
+                headers=headers,
+                id=getattr(incoming, "message_id", None),
+                delivery_count=getattr(incoming, "delivery_count", None),
+                raw=incoming,
+            )
+        except Exception as exc:  # one message that can't be read fails alone
+            self.received += 1
+            self._failed(sub, exc, getattr(incoming, "message_id", None))
+            return False
+        return await self._handle(sub, message)
+
+    def _renewer(self) -> Any:
+        """The driver's lock renewer: the last messages of a batch wait longer than their lock lasts."""
+        make = getattr(self._aio, "AutoLockRenewer", None)
+        return None if make is None else make(max_lock_renewal_duration=3600)
+
+    def _renew(self, renewer: Any, receiver: Any, incoming: Any, sub: Subscription) -> None:
+        try:
+            renewer.register(receiver, incoming)
+        except Exception as exc:
+            log_event("broker.extend_failed", level=30, broker=self.name, backend=self.kind, source=sub.source, error_kind=type(exc).__name__, error_message=str(exc))

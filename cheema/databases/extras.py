@@ -1,12 +1,14 @@
 """Backends for Postgres, Redis and MongoDB. Each driver is an optional extra, imported in ``connect()``."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any, AsyncIterator, Iterable, Optional, Sequence
 
-from .base import BaseDatabase
+from .base import BaseDatabase, db_logger
+from .pooled import CLOSE_TIMEOUT, PooledConnection
 
 
 def _need(module: str, extra: str, what: str):
@@ -30,66 +32,192 @@ def _rowcount(status: Any) -> int:
         return -1
 
 
-class PostgresConnection:
+class _PostgresLink:
+    """An asyncpg connection while one handle has it."""
+
+    __slots__ = ("raw", "lock", "turn", "raw_read", "open", "cancelled")
+
+    def __init__(self, raw: Any):
+        self.raw = raw
+        self.lock = asyncio.Lock()
+        self.turn = 0
+        self.raw_read = False
+        self.open: list[Any] = []  # transaction() blocks and iterate() loops, the innermost last
+        self.cancelled = False
+
+    def over(self) -> bool:
+        """Whether the innermost thing open is a loop that was left."""
+        return bool(self.open) and isinstance(self.open[-1], _Loop) and self.open[-1].left()
+
+    async def finish_loops(self) -> None:
+        """End the transactions of loops that were left early, so that what follows doesn't land in one.
+
+        The caller holds ``lock``.
+        """
+        while self.over():
+            await self.open.pop().finish()
+
+
+class _Loop:
+    """An ``iterate()`` loop, and the transaction Postgres needs for its cursor."""
+
+    __slots__ = ("tx", "ref", "closed", "error")
+
+    def __init__(self) -> None:
+        self.tx: Any = None
+        self.ref: Any = lambda: None
+        self.closed = False
+        self.error: Optional[BaseException] = None
+
+    def left(self) -> bool:
+        # Python closes an async generator some time after its loop was left, but clears this at once.
+        return self.closed or self.ref() is None
+
+    async def finish(self) -> None:
+        error = self.error
+        try:
+            if error is None:
+                await self.tx.__aexit__(None, None, None)
+            else:
+                await self.tx.__aexit__(type(error), error, error.__traceback__)
+        except Exception:
+            if error is None:  # otherwise the loop has raised already
+                db_logger.warning("the transaction of an iterate() loop that was left early could not be committed", exc_info=True)
+
+
+class PostgresConnection(PooledConnection):
     """One pooled asyncpg connection, with the same helpers as ``SQLiteConnection``.
 
     Placeholders are Postgres's own: ``$1``, ``$2``... ``raw`` is the asyncpg connection.
     """
 
-    __slots__ = ("raw", "_db")
+    __slots__ = ()
 
     def __init__(self, raw: Any, db: "PostgresDatabase"):
-        self.raw = raw
-        self._db = db
+        super().__init__(_PostgresLink(raw), db)
 
     async def _run(self, statement: str, call):
+        if not self._returned:
+            link, turn = self._link, self._link.turn
+            async with link.lock:
+                if link.turn == turn:
+                    return await self._run_on(link, statement, call)
+        async with self._on_loan():
+            async with self._link.lock:
+                return await self._run_on(self._link, statement, call)
+
+    async def _run_on(self, link: _PostgresLink, statement: str, call) -> Any:
+        if link.open:
+            await link.finish_loops()
         started = time.perf_counter()
         error: Optional[BaseException] = None
         try:
-            return await call
+            return await call(link.raw)
         except BaseException as exc:
             error = exc
+            if isinstance(exc, asyncio.CancelledError):
+                link.cancelled = True
             raise
         finally:
             self._db._record(statement, started, error)
 
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
-        return _rowcount(await self._run(sql, self.raw.execute(sql, *params)))
+        return _rowcount(await self._run(sql, lambda raw: raw.execute(sql, *params)))
 
     async def executemany(self, sql: str, seq_of_params: Iterable[Sequence[Any]]) -> None:
-        await self._run(sql, self.raw.executemany(sql, list(seq_of_params)))
+        await self._run(sql, lambda raw: raw.executemany(sql, list(seq_of_params)))
 
     async def fetch_all(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-        rows = await self._run(sql, self.raw.fetch(sql, *params))
+        rows = await self._run(sql, lambda raw: raw.fetch(sql, *params))
         return [dict(r) for r in rows]
 
     async def fetch_one(self, sql: str, params: Sequence[Any] = ()) -> Optional[dict[str, Any]]:
-        row = await self._run(sql, self.raw.fetchrow(sql, *params))
+        row = await self._run(sql, lambda raw: raw.fetchrow(sql, *params))
         return dict(row) if row is not None else None
 
     async def fetch_val(self, sql: str, params: Sequence[Any] = (), default: Any = None) -> Any:
-        value = await self._run(sql, self.raw.fetchval(sql, *params))
+        value = await self._run(sql, lambda raw: raw.fetchval(sql, *params))
         return default if value is None else value
 
-    async def iterate(self, sql: str, params: Sequence[Any] = (), *, batch_size: int = 500) -> AsyncIterator[dict[str, Any]]:
+    def iterate(self, sql: str, params: Sequence[Any] = (), *, batch_size: int = 500) -> AsyncIterator[dict[str, Any]]:
         """Stream rows with a server-side cursor (inside a transaction, as Postgres requires)."""
-        started = time.perf_counter()
-        error: Optional[BaseException] = None
-        try:
-            async with self.raw.transaction():
-                async for row in self.raw.cursor(sql, *params, prefetch=batch_size):
+        loop = _Loop()
+        rows = self._remember(self._rows(loop, sql, params, batch_size))
+        loop.ref = self._reads[-1]
+        return rows
+
+    async def _rows(self, loop: _Loop, sql: str, params: Sequence[Any], batch_size: int) -> AsyncIterator[dict[str, Any]]:
+        async with self._on_loan() if self._returned else nullcontext():
+            link = self._link
+            spent = 0.0  # without the time the reader takes between rows
+            try:
+                started = time.perf_counter()
+                async with link.lock:
+                    await link.finish_loops()
+                    loop.tx = link.raw.transaction()
+                    await loop.tx.__aenter__()
+                    link.open.append(loop)
+                    cursor = link.raw.cursor(sql, *params, prefetch=batch_size).__aiter__()
+                spent += time.perf_counter() - started
+                rows = 0
+                while True:
+                    try:
+                        if rows % batch_size:  # one of the batch that is here already
+                            row = await cursor.__anext__()
+                        else:
+                            started = time.perf_counter()
+                            async with link.lock:
+                                row = await cursor.__anext__()
+                            spent += time.perf_counter() - started
+                    except StopAsyncIteration:
+                        break
+                    rows += 1
                     yield dict(row)
-        except BaseException as exc:
-            error = exc
-            raise
-        finally:
-            self._db._record(sql, started, error)
+                async with link.lock:
+                    if link.open and link.open[-1] is loop:  # here a failing commit still reaches the caller
+                        link.open.pop()
+                        await loop.tx.__aexit__(None, None, None)
+            except GeneratorExit:  # the loop was left early, which is no error
+                raise
+            except BaseException as exc:
+                loop.error = exc
+                if isinstance(exc, asyncio.CancelledError):
+                    link.cancelled = True
+                raise
+            finally:
+                loop.closed = True
+                if loop in link.open:  # not if the block around it, or the connection, has ended
+                    async with link.lock:
+                        await link.finish_loops()
+                self._db._record(sql, time.perf_counter() - spent, loop.error)
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator["PostgresConnection"]:
         """Commit when the block ends, roll back on an error. Nested blocks use savepoints."""
-        async with self.raw.transaction():
-            yield self
+        async with self._on_loan() if self._returned else nullcontext():
+            link = self._link
+            tx = link.raw.transaction()
+            async with link.lock:
+                await link.finish_loops()
+                await tx.__aenter__()
+                link.open.append(tx)
+            self._blocks += 1
+            try:
+                try:
+                    yield self
+                except BaseException as exc:
+                    await self._end_block(link, tx, exc)
+                    raise
+                await self._end_block(link, tx, None)
+            finally:
+                self._blocks -= 1
+
+    async def _end_block(self, link: _PostgresLink, tx: Any, exc: Optional[BaseException]) -> None:
+        async with link.lock:
+            if tx in link.open:
+                del link.open[link.open.index(tx) :]  # loops inside it end with it
+            await tx.__aexit__(None if exc is None else type(exc), exc, None if exc is None else exc.__traceback__)
+            await link.finish_loops()
 
 
 class PostgresDatabase(BaseDatabase):
@@ -104,6 +232,7 @@ class PostgresDatabase(BaseDatabase):
         self.max_size = max_size
         self.pool_kwargs = pool_kwargs
         self.pool: Any = None
+        self._tasks: set[Any] = set()  # connections on their way back after a cancelled query
 
     async def _open(self) -> None:
         asyncpg = _need("asyncpg", "postgres", "PostgresDatabase")
@@ -112,17 +241,60 @@ class PostgresDatabase(BaseDatabase):
     async def _shutdown(self) -> None:
         pool, self.pool = self.pool, None
         if pool is not None:
-            await pool.close()
+            # close() waits for connections still in use, such as a listener's, and has no limit of its own.
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await pool.close()
+            except TimeoutError:
+                db_logger.warning("closing database %s with connections still in use", self.name)
+                pool.terminate()
+
+    def _limit(self) -> float:
+        return self.max_size
 
     async def _checkout(self) -> PostgresConnection:
-        return PostgresConnection(await self.pool.acquire(), self)
+        pool = self.pool
+        size, idle = getattr(pool, "get_size", None), getattr(pool, "get_idle_size", None)
+        if callable(size) and callable(idle) and idle() == 0 and size() >= self.max_size:
+            self.stats.waits += 1
+        return PostgresConnection(await pool.acquire(), self)
 
     async def _checkin(self, conn: PostgresConnection) -> None:
-        if self.pool is not None:
-            await self.pool.release(conn.raw)
+        link = conn._give_up()
+        try:
+            if link.open or link.lock.locked():  # a loop that was left may be ending its transaction right now
+                async with link.lock:
+                    while link.open and isinstance(link.open[-1], _Loop):
+                        await link.open.pop().finish()
+        finally:
+            link.open.clear()
+            if self.pool is not None:
+                if link.cancelled:  # asyncpg first waits until the server has cancelled the query, which it may never do
+                    task = asyncio.create_task(self._release_cancelled(self.pool, link.raw))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
+                else:
+                    await self.pool.release(link.raw)
+
+    async def _release_cancelled(self, pool: Any, raw: Any) -> None:
+        release = asyncio.ensure_future(pool.release(raw))
+        done, _pending = await asyncio.wait([release], timeout=CLOSE_TIMEOUT)
+        if not done:
+            raw.terminate()
+            await asyncio.wait([release])
+        if not release.cancelled() and release.exception() is not None:
+            db_logger.debug("a cancelled query cost database %s its connection", self.name)
 
     async def _ping(self) -> bool:
-        return (await self.pool.fetchval("SELECT 1")) == 1
+        if not hasattr(self.pool, "terminate"):  # a stand-in for the pool
+            return (await self.pool.fetchval("SELECT 1")) == 1
+        async with self.acquire() as conn:
+            link = conn._link
+            try:
+                return (await link.raw.fetchval("SELECT 1")) == 1
+            except asyncio.CancelledError:
+                link.cancelled = True
+                raise
 
     def info(self) -> dict[str, Any]:
         data = super().info()

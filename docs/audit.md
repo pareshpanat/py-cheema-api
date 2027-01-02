@@ -1,13 +1,15 @@
 # Audit events
 
 Keep a record of who did what: refunds issued, roles changed, data exported. Each event has an
-action, the user, a target, an outcome and details, plus the request ID, trace ID, IP, method
-and path when there is a request. Standard library only.
+action, the user, a target, an outcome and details. Pass `request=req` to add the client's IP, the
+method and the path. The request ID and trace ID are filled in when `RequestIDMiddleware` or logging
+(`log_format=`) is on. Standard library only.
 
 ```python
-from cheema import Cheema, Depends, Request, require_roles
+from cheema import Cheema, Depends, Request, jwt_auth, require_roles
 
 app = Cheema()
+auth = jwt_auth(secret=SECRET)
 
 
 @app.post("/orders/{order_id}/refund")
@@ -30,10 +32,11 @@ async def refund(order_id: int, req: Request, me=Depends(require_roles("staff", 
     ...
 ```
 
-A call that returns records `success`. One that raises records `failure`, or `denied` for a 401
-or 403, with the error in the details, and the error is raised as usual. `target` is a parameter
-name or a function of the call's arguments, and `details=` can add more from them. It works on
-plain functions too.
+A call that returns records `success`. One that raises records `failure`, or `denied` for a 401 or
+403, with the error in the details, and the error is raised as usual. `target` is a parameter name
+or a function of the call's arguments, and `details=` can add more from them. A call that is
+stopped, such as by `request_timeout`, is recorded as `failure`. It works on plain functions too;
+there the target is empty when the call leaves that argument out.
 
 ## Where events go
 
@@ -72,9 +75,10 @@ an Audit tab. That endpoint needs the actuator's `auth` and can't be made public
 ## Tamper-evident log
 
 `AuditLog(chain=True)` (or `app.use_audit(chain=True)`) chains each event to the one before it:
-`details["_chain"]` holds its `seq`, the previous event's hash and its own hash. `app.audit.verify()`
-checks the newest events of the first searchable sink and returns the problems it finds (an edited,
-removed or reordered event); `cheema.audit.verify_audit_chain(events, key=...)` checks events you
-read back yourself, such as lines from a `JSONLinesAuditSink` file. Pass `chain_key=` (a secret from
-the environment) to use HMAC-SHA256, so someone who can edit the store can't recompute the chain.
-See [Production mode and security helpers](production.md).
+`details["_chain"]` holds its `seq`, the previous event's hash and its own hash.
+`app.audit.verify()` checks the newest events of the first sink that outlives a restart, or else of
+the one in memory, and returns the problems it finds (an edited, removed or reordered event);
+`cheema.audit.verify_audit_chain(events, key=...)` checks events you read back yourself, such as
+lines from a `JSONLinesAuditSink` file. Pass `chain_key=` (a secret from the environment) to use
+HMAC-SHA256, so someone who can edit the store can't recompute the chain. See [Production mode and
+security helpers](production.md).

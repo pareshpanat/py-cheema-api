@@ -20,6 +20,10 @@ def is_pydantic_model_instance(value: Any) -> bool:
     return bool(_PydanticBaseModel is not None and isinstance(value, _PydanticBaseModel))
 
 
+def is_pydantic_validation_error(exc: BaseException) -> bool:
+    return bool(_PydanticValidationError is not None and isinstance(exc, _PydanticValidationError))
+
+
 def validate_pydantic_model(model_cls: Any, data: Any, *, loc_prefix: tuple[Any, ...] = ("body",)):
     try:
         return model_cls.model_validate(data)
@@ -47,5 +51,5 @@ def dump_pydantic_model(value: Any):
     return value
 
 
-def pydantic_model_json_schema(model_cls: Any):
-    return model_cls.model_json_schema(ref_template="#/components/schemas/{model}")
+def pydantic_model_json_schema(model_cls: Any, *, by_alias: bool = True):
+    return model_cls.model_json_schema(by_alias=by_alias, ref_template="#/components/schemas/{model}")

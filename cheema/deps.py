@@ -1,14 +1,31 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import inspect
+import logging
 import math
 import re
+import threading
 import types
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import Annotated, Any, Callable, Dict, Optional, Union, get_args, get_origin
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    Literal,
+    Optional,
+    Union,
+    get_args,
+    get_origin,
+)
+from uuid import UUID
 
 from .annotations import class_annotations, is_unresolved, resolved_signature
 from .coerce import (
@@ -19,10 +36,18 @@ from .coerce import (
     strip_type,
 )
 from .errors import HTTPError
-from .models import compile_model_validator, compile_type_validator
+from .models import (
+    _exact,
+    compile_model_validator,
+    compile_type_validator,
+    default_copier,
+)
+from .pydantic_compat import is_pydantic_model_class, is_pydantic_validation_error
 from .request import Request, UploadFile, WebSocket
 from .response import BackgroundTasks, MutableHeaders, Response
 from .utils import call_callable, run_sync
+
+logger = logging.getLogger("cheema")
 
 # Requests with a method outside this set have no body to read a parameter from.
 _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
@@ -35,6 +60,8 @@ def _param_error(source: str, name: str, msg: str, typ: str, ctx: Optional[dict[
     if input_value is not None:
         if isinstance(input_value, float) and not math.isfinite(input_value):
             input_value = str(input_value)  # NaN and Infinity aren't valid JSON
+        elif isinstance(input_value, (set, frozenset)):
+            input_value = list(input_value)
         err["input"] = input_value
     raise HTTPError(422, "Validation Error", {"errors": [err]})
 
@@ -138,6 +165,16 @@ class ParamSpec:
     dep: Optional[Depends]=None
     param: Optional[Param]=None
     check: Optional[Callable[[Any], None]]=None
+    #: What text from the request is turned into, and what makes this request's own default.
+    text_type: Any = dataclasses.field(init=False, default=None)
+    copy_default: Optional[Callable[[], Any]] = dataclasses.field(init=False, default=None)
+
+    def __post_init__(self):
+        self.text_type = _without_annotated(self.annotation)
+        default = self.param.default if self.param is not None else self.default
+        # ``_clients={}`` is how a function keeps something between calls: that one has to stay.
+        if default is not inspect._empty and self.kind in ("param", "auto") and not self.name.startswith("_"):
+            self.copy_default = default_copier(default)
 
 def unwrap_optional(tp):
     o=get_origin(tp)
@@ -157,6 +194,26 @@ def _is_list_annotation(ann: Any):
 def _list_inner_type(ann: Any):
     args = get_args(unwrap_optional(ann))
     return args[0] if args else str
+
+def _without_annotated(ann: Any, _aliases: tuple[int, ...] = ()) -> Any:
+    """``ann`` without the notes in ``Annotated[int, "a note"]``, also inside a list or ``| None``."""
+    while True:
+        if type(ann).__name__ == "TypeAliasType":
+            if id(ann) in _aliases:  # one that names itself
+                return ann
+            _aliases = (*_aliases, id(ann))
+            ann = ann.__value__
+        elif get_origin(ann) is Annotated:
+            ann = get_args(ann)[0]
+        else:
+            break
+    origin = get_origin(ann)
+    if origin in (Union, types.UnionType, list, set, frozenset, tuple):
+        args = get_args(ann)
+        bare = tuple(_without_annotated(a, _aliases) for a in args)
+        if any(a is not b for a, b in zip(args, bare)):
+            return Union[bare] if origin in (Union, types.UnionType) else origin[bare]
+    return ann
 
 def _as_header_key(name: str):
     return name.lower().replace("_", "-")
@@ -218,7 +275,7 @@ def iter_dependency_markers(fn: Any):
         if isinstance(default, Depends):
             yield p, default
 
-def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], None]]:
+def compile_constraints(param: Param, name: str, annotation: Any = inspect._empty) -> Optional[Callable[[Any], None]]:
     """Build the check for ``gt``/``ge``/``lt``/``le``/``min_length``/``max_length``/``pattern``.
 
     Returns ``None`` when the marker declares no constraints, so unconstrained parameters
@@ -229,9 +286,14 @@ def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], Non
         return None
     source = "header" if param.source == "host" else param.source
     alias = "host" if param.source == "host" else (param.alias or name)
-    gt, ge, lt, le = param.gt, param.ge, param.lt, param.le
+    limits = (param.gt, param.ge, param.lt, param.le)
+    # A Decimal limit as the plain number it stands for: NaN can't be compared with a Decimal.
+    gt, ge, lt, le = (limit if not isinstance(limit, Decimal) else int(limit) if limit.is_finite() and limit == int(limit) else float(limit) for limit in limits)
     min_length, max_length = param.min_length, param.max_length
     regex = re.compile(param.pattern) if param.pattern is not None else None
+    exact = tuple(_exact(limit) for limit in limits)
+    # Without ``typed_params`` these arrive as text, and their limits still count.
+    number_as_text = any(limit is not None for limit in limits) and _is_text_number(annotation)
 
     def check_length(value: Any):
         n = len(value)
@@ -240,31 +302,64 @@ def compile_constraints(param: Param, name: str) -> Optional[Callable[[Any], Non
         if max_length is not None and n > max_length:
             _param_error(source, alias, "Too long", "value_error.max_length", {"max_length": max_length}, input_value=value)
 
+    def check_range(value: Any, shown: Any, gt: Any, ge: Any, lt: Any, le: Any):
+        if gt is not None and not value > gt:
+            _param_error(source, alias, "Value too small", "value_error.number.not_gt", {"gt": param.gt}, input_value=shown)
+        if ge is not None and not value >= ge:
+            _param_error(source, alias, "Value too small", "value_error.number.not_ge", {"ge": param.ge}, input_value=shown)
+        if lt is not None and not value < lt:
+            _param_error(source, alias, "Value too large", "value_error.number.not_lt", {"lt": param.lt}, input_value=shown)
+        if le is not None and not value <= le:
+            _param_error(source, alias, "Value too large", "value_error.number.not_le", {"le": param.le}, input_value=shown)
+
+    def check_decimal(value: Decimal, shown: Any):
+        if value.is_nan():
+            check_range(math.nan, str(shown), gt, ge, lt, le)
+        else:
+            check_range(value, shown, *exact)
+
     def check_item(value: Any):
-        if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
-            if gt is not None and not value > gt:
-                _param_error(source, alias, "Value too small", "value_error.number.not_gt", {"gt": gt}, input_value=value)
-            if ge is not None and not value >= ge:
-                _param_error(source, alias, "Value too small", "value_error.number.not_ge", {"ge": ge}, input_value=value)
-            if lt is not None and not value < lt:
-                _param_error(source, alias, "Value too large", "value_error.number.not_lt", {"lt": lt}, input_value=value)
-            if le is not None and not value <= le:
-                _param_error(source, alias, "Value too large", "value_error.number.not_le", {"le": le}, input_value=value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            check_range(value, value, gt, ge, lt, le)
+        elif isinstance(value, Decimal):
+            check_decimal(value, value)
         elif isinstance(value, str):
             if regex is not None and regex.search(value) is None:
                 _param_error(source, alias, "String does not match pattern", "value_error.string.pattern", {"pattern": regex.pattern}, input_value=value)
+            if number_as_text and (value or param.required):  # an HTML form sends ``?max=`` for a field left empty
+                try:
+                    number = Decimal(value)
+                except InvalidOperation:
+                    _param_error(source, alias, "Invalid parameter type", f"type_error.{source}", {"expected": str(annotation)}, input_value=value)
+                check_decimal(number, value)
+
+    def own_default(value: Any) -> bool:
+        return not param.required and value == param.default
 
     def check(value: Any):
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, set, frozenset)):
+            if isinstance(value, (set, frozenset)) and own_default(value):
+                return
             check_length(value)
+            if number_as_text and own_default(value):
+                return
             for item in value:
                 check_item(item)
             return
         if isinstance(value, (str, bytes)):
             check_length(value)
+            if number_as_text and own_default(value):
+                return
         check_item(value)
 
     return check
+
+def _is_text_number(annotation: Any) -> bool:
+    """A ``Decimal`` or an enum of numbers, or several of them."""
+    ann = strip_type(annotation)
+    if get_origin(ann) in (list, set, frozenset, tuple) and get_args(ann):
+        ann = strip_type(get_args(ann)[0])
+    return ann is Decimal or _is_subclass(ann, (Enum,)) and issubclass(ann, (int, float, Decimal))
 
 def _is_subclass(annotation: Any, bases: tuple[Any, ...]) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, bases)
@@ -273,6 +368,12 @@ def _plan_parameter(name: str, annotation: Any, default: Any, *, request_types: 
     if annotation in request_types or (isinstance(annotation, str) and annotation in {t.__name__ for t in request_types}) or _is_subclass(annotation, request_types):
         return ParamSpec(name, "request", annotation, default)
     annotation, default = normalize_parameter(annotation, default)
+    if get_origin(annotation) is Annotated:  # ``Annotated[Request, "a note"]``
+        bare = _strip_annotated(annotation)
+        if bare is BackgroundTasks or bare is Response:
+            annotation = bare
+        elif bare in request_types or _is_subclass(bare, request_types):
+            return ParamSpec(name, "request", bare, default)
     if annotation is BackgroundTasks:
         return ParamSpec(name, "background", annotation, default)
     if annotation is Response:
@@ -280,7 +381,7 @@ def _plan_parameter(name: str, annotation: Any, default: Any, *, request_types: 
     if isinstance(default, Depends):
         return ParamSpec(name, "dep", annotation, default, default)
     if isinstance(default, Param):
-        return ParamSpec(name, "param", annotation, default, param=default, check=compile_constraints(default, name))
+        return ParamSpec(name, "param", annotation, default, param=default, check=compile_constraints(default, name, annotation))
     return ParamSpec(name, "auto", annotation, default)
 
 def get_sub_response(req: Any) -> Response:
@@ -404,7 +505,26 @@ def _cast(values: list[str], ann: Any, typed: bool, *, last: bool = False) -> An
 
 def query_value(values: list[str], ann: Any) -> Any:
     """A query value as it was passed before 1.3.0 read this parameter from the body."""
+    ann = _without_annotated(ann)
     return cast_scalar(values if _is_list_annotation(ann) else values[0], ann)
+
+def _takes_file(ann: Any, typed: bool) -> bool:
+    """Whether a ``Form()`` parameter may be given an uploaded file: one for text or a number can't be."""
+    ann = strip_type(ann)
+    if get_origin(ann) in (list, set, frozenset, tuple) and get_args(ann):
+        ann = strip_type(get_args(ann)[0])
+    if get_origin(ann) in (Union, types.UnionType):
+        return any(_takes_file(a, typed) for a in get_args(ann) if a is not type(None))
+    if ann is bytes:
+        return not typed
+    return not (_is_subclass(ann, (*_SCALARS, Decimal, datetime, date, time, UUID, Enum)) or get_origin(ann) is Literal)
+
+def host_name(value: str) -> str:
+    """The host of a ``Host`` header without its port: ``[::1]`` for ``[::1]:8000``."""
+    value = value.strip()
+    if value.startswith("["):
+        return value.split("]", 1)[0] + "]"
+    return value.split(":", 1)[0].strip()
 
 def _validate_body_value(ann: Any, value: Any) -> Any:
     base = strip_type(ann)
@@ -432,7 +552,7 @@ async def check_content_type(req: Any, receive: Any, media_type: Optional[str] =
 
 async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dict[str, str], query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path_param_names: set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], body_cache_ref):
     name = spec.name
-    ann = spec.annotation
+    ann = spec.text_type
     default = spec.default
     if spec.kind == "param" and spec.param is not None:
         source = spec.param.source
@@ -444,6 +564,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
         alias = name
         required = default is inspect._empty
         fallback_default = None if default is inspect._empty else default
+    if spec.copy_default is not None:
+        fallback_default = spec.copy_default()
     if headers_multi is None and source in ("header", "host"):
         headers_multi = req.headers_multi
     elif cookies is None and source == "cookie":
@@ -488,6 +610,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
     if source == "header":
         key = _as_header_key(alias)
         vals = headers_multi.get(key)
+        if vals is None and key != alias and spec.param is not None and spec.param.alias:
+            vals = headers_multi.get(alias.lower())  # a header really named with ``_``
         if vals is None:
             if required:
                 _param_error("header", alias, "Field required", "value_error.missing")
@@ -512,7 +636,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
             if required:
                 _param_error("header", "host", "Field required", "value_error.missing")
             return fallback_default
-        host = vals[-1].split(":", 1)[0].strip()
+        host = host_name(vals[-1])
         try:
             return _cast([host], ann, typed)
         except ValueError:
@@ -535,6 +659,8 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
             if file_value is None:
                 _param_error("file", alias, "Expected uploaded file", "type_error.file")
             return await file_value.read() if as_bytes else file_value
+        if any(isinstance(v, UploadFile) for v in vals) and not _takes_file(ann, typed):
+            _param_error("form", alias, "Expected text, not an uploaded file", "type_error.form", {"expected": str(ann)})
         try:
             return _cast(vals, ann, typed)
         except ValueError:
@@ -556,8 +682,14 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
                 return body[name]
             if alias in body:
                 return body[alias]
-            if required and spec.kind == "param" and spec.param is not None and spec.param.embed and not validate_body_fn:
-                _param_error("body", alias, "Field required", "value_error.missing")
+            if validate_body_fn:  # a handler's body parameters, and this one was left out
+                return fallback_default
+            if spec.kind == "param" and spec.param is not None:
+                if required and spec.param.embed:
+                    _param_error("body", alias, "Field required", "value_error.missing")
+                # The whole object can be what a dict or a model wants, but never a number or text.
+                if not required and (spec.param.embed or _is_subclass(strip_type(ann), (*_SCALARS, Decimal))):
+                    return fallback_default
             return body.get(name, body)
         return body
     raise HTTPError(500, "Unsupported parameter source", {"source": source})
@@ -592,6 +724,11 @@ def _raise_collected(errors: list) -> None:
     if errors:
         raise HTTPError(422, "Validation Error", {"errors": errors})
 
+async def _finish_in_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run ``fn`` in a thread, also when the request is cancelled before a thread is free."""
+    context = contextvars.copy_context()
+    return await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, context.run, fn, *args))
+
 class _Cleanup:
     """Finishes a dependency after the request, when ``dependency_cleanup`` is on."""
 
@@ -606,10 +743,10 @@ class _Cleanup:
             if self.is_async:
                 await self.target.__aexit__(*info)
             else:
-                await run_sync(self.target.__exit__, *info)
+                await _finish_in_thread(self.target.__exit__, *info)
             return
         try:
-            finished = await (self._step_async(exc) if self.is_async else run_sync(self._step, exc))
+            finished = await (self._step_async(exc) if self.is_async else _finish_in_thread(self._step, exc))
         except BaseException as raised:
             if raised is exc:
                 return  # it saw the error and let it pass; the caller raises it
@@ -618,7 +755,7 @@ class _Cleanup:
             if self.is_async:
                 await self.target.aclose()
             else:
-                await run_sync(self.target.close)
+                await _finish_in_thread(self.target.close)
             if exc is None:
                 raise RuntimeError("Dependency generator yielded more than once")
 
@@ -660,6 +797,67 @@ async def run_cleanups(cleanups: list, exc: Optional[BaseException] = None) -> N
     if pending is not None and pending is not exc:
         raise pending
 
+async def close_dependencies(cleanups: list, failed: Optional[BaseException] = None) -> None:
+    """Close generator dependencies, newest first: all of them, even when one fails.
+
+    The first error is raised at the end, unless the request already failed with ``failed``,
+    which the caller is raising. Then it is logged.
+    """
+    first: Optional[BaseException] = None
+    for cb in reversed(cleanups):
+        try:
+            await call_callable(cb)
+        except BaseException as raised:
+            if first is None:
+                first = raised
+            elif isinstance(raised, Exception):
+                logger.error("A dependency failed while closing", exc_info=raised)
+    if first is None:
+        return
+    if failed is None or not isinstance(first, Exception):
+        raise first
+    logger.error("A dependency failed while closing", exc_info=first)
+
+async def _open_in_thread(start: Callable[[], Any], stop: Callable[[], Any], cleanups: list) -> Any:
+    """Open a dependency in a thread. ``stop`` closes it if the request is cancelled meanwhile.
+
+    The thread can't be interrupted, so it then closes what it has opened itself.
+    """
+    lock = threading.Lock()
+    opened = cancelled = False
+
+    def run():
+        nonlocal opened
+        value = start()
+        with lock:
+            opened = True
+            late = cancelled
+        if late:
+            try:
+                stop()
+            except Exception as exc:
+                logger.error("A dependency failed while closing", exc_info=exc)
+        return value
+
+    try:
+        return await run_sync(run)
+    except asyncio.CancelledError:
+        with lock:
+            cancelled = True
+            late = opened
+        if late:  # it finished just before: close it with the other dependencies
+            async def close():
+                await _finish_in_thread(stop)
+            cleanups.append(close)
+        raise
+
+class DepCache(dict):
+    """What dependencies gave, and apart from that what those with ``cache=False`` gave."""
+
+    def __init__(self) -> None:
+        self.uncached: list[tuple[Any, Any]] = []
+
+
 async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], dep_cache:Dict[Callable,Any], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     out={}
     query_multi=req.query_params_multi  # even with no parameters: too many query fields is a 413
@@ -680,11 +878,14 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
         fn = dep.call
         fn = overrides.get(fn, fn)
         if dep.cache and fn in dep_cache:
+            _enforce_scopes(dep, dep_cache[fn])
             return dep_cache[fn]
         val = await resolve_callable(fn, req=req, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path=path, receive=receive, path_param_names=path_param_names, dep_cache=dep_cache, cleanups=cleanups, dependency_overrides=overrides)
         _enforce_scopes(dep, val)
         if dep.cache:
             dep_cache[fn] = val
+        elif dep_cache.__class__ is DepCache:
+            dep_cache.uncached.append((fn, val))
         return val
 
     try:
@@ -718,17 +919,18 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
         if errors:
             _raise_collected(errors)
     except BaseException as exc:
+        # Generator dependencies are closed, not thrown into: this is how one that holds a
+        # transaction learns that the request failed.
+        req.scope["cheema.handler_error"] = exc
         if getattr(req.scope.get("app"), "dependency_cleanup", False):
             await run_cleanups(cleanups, exc)
         else:
-            for cb in reversed(cleanups):
-                await call_callable(cb)
+            await close_dependencies(cleanups, exc)
         raise
     return out, cleanups
 
 async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str, list[str]], headers_multi: Dict[str, list[str]], cookies: Dict[str, str], path: Dict[str, str], receive, path_param_names: set[str], dep_cache: Dict[Callable, Any], cleanups: list[Callable[[], Any]], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
-    overrides = dependency_overrides or {}
-    fn = overrides.get(fn, fn)
+    overrides = dependency_overrides or {}  # for what ``fn`` depends on: the caller has looked up ``fn``
     kwargs: dict[str, Any] = {}
     body_cache_ref = {"value": None}
     app = req.scope.get("app")
@@ -750,12 +952,15 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             default = spec.dep
             dep_fn = overrides.get(default.call, default.call)
             if default.cache and dep_fn in dep_cache:
+                _enforce_scopes(default, dep_cache[dep_fn])
                 kwargs[name] = dep_cache[dep_fn]
                 continue
             dep_val = await resolve_callable(dep_fn, req=req, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path=path, receive=receive, path_param_names=path_param_names, dep_cache=dep_cache, cleanups=cleanups, dependency_overrides=overrides)
             _enforce_scopes(default, dep_val)
             if default.cache:
                 dep_cache[dep_fn] = dep_val
+            elif dep_cache.__class__ is DepCache:
+                dep_cache.uncached.append((dep_fn, dep_val))
             kwargs[name] = dep_val
             continue
         try:
@@ -784,22 +989,26 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
         kwargs[name] = value
     _raise_collected(errors)
 
-    result = await call_callable(fn, **kwargs)
+    if is_pydantic_model_class(fn):
+        result = await _make_pydantic(fn, kwargs, path_param_names)
+    else:
+        result = await call_callable(fn, **kwargs)
     full = bool(getattr(app, "dependency_cleanup", False))
     if inspect.isasyncgen(result):
         try:
             value = await anext(result)
         except StopAsyncIteration:
             raise HTTPError(500, "Dependency generator did not yield a value")
-        cleanups.append(_Cleanup(result, is_async=True) if full else result.aclose)
+        async def _close_generator(gen=result):
+            await gen.aclose()
+        cleanups.append(_Cleanup(result, is_async=True) if full else _close_generator)
         return value
     if inspect.isgenerator(result):
-        try:
-            value = await run_sync(next, result)
-        except StopIteration:
+        value = await _open_in_thread(lambda: next(result, _UNSET), result.close, cleanups)
+        if value is _UNSET:
             raise HTTPError(500, "Dependency generator did not yield a value")
         async def _close_sync_generator(gen=result):
-            await run_sync(gen.close)
+            await _finish_in_thread(gen.close)
         cleanups.append(_Cleanup(result, is_async=False) if full else _close_sync_generator)
         return value
     # Only what @contextmanager made: connections and files have __enter__ too, and are left alone.
@@ -808,23 +1017,57 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
         cleanups.append(_Cleanup(result, is_async=True, context=True))
         return value
     if full and isinstance(result, contextlib._GeneratorContextManager):
-        value = await run_sync(result.__enter__)
+        value = await _open_in_thread(result.__enter__, result.gen.close, cleanups)
         cleanups.append(_Cleanup(result, is_async=False, context=True))
         return value
     return result
 
+async def _make_pydantic(cls: Any, values: dict[str, Any], path_param_names: set[str]) -> Any:
+    """A pydantic model used as a dependency. What the client got wrong is a 422."""
+    sources = {}
+    for spec in callable_plan(cls):
+        if spec.kind in ("param", "auto"):
+            sources[spec.name] = spec.param.source if spec.param is not None else "path" if spec.name in path_param_names else "query"
+            # The signature stands in a marker for ``default_factory``. Left out, pydantic calls it.
+            if type(spec.default).__name__ == "_HAS_DEFAULT_FACTORY_CLASS" and values.get(spec.name) is spec.default:
+                del values[spec.name]
+    try:
+        return await call_callable(cls, **values)
+    except Exception as exc:
+        if not is_pydantic_validation_error(exc):
+            raise
+        errors = []
+        for err in exc.errors(include_url=False):  # type: ignore[attr-defined]
+            loc = list(err.get("loc") or ())
+            source = sources.get(loc[0]) if loc else "query"
+            if source is None:  # not something the client sends
+                raise
+            errors.append({"loc": [source, *loc], "msg": str(err.get("msg")), "type": str(err.get("type"))})
+        raise HTTPError(422, "Validation Error", {"errors": errors})
+
 def _extract_scopes_from_claims(value: Any):
-    if not isinstance(value, dict):
-        return set()
-    raw = value.get("scope")
+    """What ``scope`` (text) or ``scopes`` (several) hold: keys of a token, or attributes of a user object."""
+    def get(name: str) -> Any:
+        return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+    raw = get("scope")
     if isinstance(raw, str):
         return {s for s in raw.split() if s}
-    raw2 = value.get("scopes")
-    if isinstance(raw2, list):
-        return {str(s) for s in raw2}
+    raw2 = get("scopes")
+    if isinstance(raw2, (list, tuple, set, frozenset)):
+        # A scope may be an Enum member, whose text is "Scope.READ".
+        return {str(s) for s in raw2} | {str(s.value) for s in raw2 if isinstance(s, Enum)}
     return set()
 
+class _CheckedByCaller(Depends):
+    """The user of ``require_scopes``, which checks the scopes itself, with its claim and ``any_of``."""
+
+    __slots__ = ()
+
+
 def _enforce_scopes(dep: Depends, value: Any):
+    if isinstance(dep, _CheckedByCaller):
+        return
     wanted = set(dep.scopes or [])
     if not wanted:
         return
@@ -834,15 +1077,31 @@ def _enforce_scopes(dep: Depends, value: Any):
         raise HTTPError(403, "Insufficient scope", {"required": sorted(wanted), "missing": missing})
 
 
-def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
-    seen: set[Callable[..., Any]] = set()
+def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32, dependencies: Any = ()):
+    """What ``call`` depends on. ``dependencies`` are others that run before it, such as a route's own."""
+    path: list[int] = []
+    shown: dict[int, bool] = {}
+
+    def add(node: dict[str, Any], dep: Depends, depth: int):
+        child = walk(dep.call, depth)  # type: ignore[arg-type]
+        child["scopes"] = list(dep.scopes or [])
+        child["cache"] = bool(dep.cache)
+        node["deps"].append(child)
 
     def walk(fn: Callable[..., Any], depth: int):
         if depth > max_depth:
             return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "truncated": True, "deps": []}
-        if fn in seen:
+        if id(fn) in path:
             return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "cycle": True, "deps": []}
-        seen.add(fn)
+        if shown.get(id(fn)):  # its own dependencies are listed where it came first
+            return {"name": getattr(fn, "__name__", repr(fn)), "kind": "callable", "repeated": True, "deps": []}
+        path.append(id(fn))
+        try:
+            return describe(fn, depth)
+        finally:
+            path.pop()
+
+    def describe(fn: Callable[..., Any], depth: int):
         try:
             sig = resolved_signature(fn)
             params = sig.parameters
@@ -854,16 +1113,15 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
             "deps": [],
             "params": [],
         }
+        for dep in dependencies if depth == 0 else ():
+            add(node, dep, depth + 1)
         for p in params.values():
             try:
                 _ann, default = normalize_parameter(p.annotation, p.default)
             except TypeError:
                 default = p.default
             if isinstance(default, Depends):
-                child = walk(default.call, depth + 1)
-                child["scopes"] = list(default.scopes or [])
-                child["cache"] = bool(default.cache)
-                node["deps"].append(child)
+                add(node, default, depth + 1)
             else:
                 node["params"].append({
                     "name": p.name,
@@ -871,6 +1129,7 @@ def build_dependency_graph(call: Callable[..., Any], *, max_depth: int = 32):
                     "kind": p.kind.name.lower(),
                     "has_default": default is not inspect._empty,
                 })
+        shown[id(fn)] = bool(node["deps"])
         return node
 
     return walk(call, 0)
@@ -884,6 +1143,8 @@ def format_dependency_graph(graph: dict[str, Any]):
         flags = []
         if node.get("cycle"):
             flags.append("cycle")
+        if node.get("repeated"):
+            flags.append("shown above")
         if node.get("truncated"):
             flags.append("truncated")
         if node.get("scopes"):

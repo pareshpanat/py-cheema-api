@@ -3,7 +3,7 @@ forwarding, the ``login_required()`` gate and ``mount_streamlit()``.
 
 Two things other ASGI apps expect from the app they are mounted in:
 
-* **Lifespan.** Starlette-based apps (FastAPI, NiceGUI, Streamlit's ``st.App``) and other
+* **Lifespan.** Starlette-based apps (NiceGUI, Streamlit's ``st.App``) and other
   Cheema apps run their startup and shutdown code from the ASGI ``lifespan`` scope. The
   parent forwards its own lifespan to each mounted app, the way an ASGI server would.
 * **Paths.** Starlette expects ``scope["path"]`` to keep the mount prefix and
@@ -15,15 +15,30 @@ Two things other ASGI apps expect from the app they are mounted in:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 from typing import Any, Callable, Optional, Union
 from urllib.parse import quote
 
 _DONE = object()
 
+# The ``root_path`` that a scope's ``path`` no longer starts with. Servers and Starlette-based apps
+# put it in front of ``path``; the outermost Cheema app takes it off, and a mount takes off its prefix.
+PATH_ROOT = "cheema.path_root"
+# The part of it that the server sent in front of ``path``.
+SENT_ROOT = "cheema.sent_root"
+
+
+def public_path(scope: dict, path: str) -> str:
+    """``path`` in this app as a browser asks for it: behind the proxy path and mount prefix."""
+    root = str(scope.get("root_path") or "").rstrip("/")
+    if root and scope.get(PATH_ROOT) != root and (path == root or path.startswith(root + "/")):
+        return path  # the app spells its root path out in its own routes
+    return root + path
+
 
 def is_starlette_app(app: Any) -> bool:
-    """True if ``app`` is an instance of a Starlette subclass (FastAPI, NiceGUI, ...)."""
+    """True if ``app`` is an instance of a Starlette subclass, such as NiceGUI's."""
     for cls in type(app).__mro__:
         module = getattr(cls, "__module__", "") or ""
         if module == "starlette" or module.startswith("starlette."):
@@ -135,7 +150,7 @@ def login_required(
     The gate lets a request through when ``request.session[key]`` is set (it needs
     ``SessionMiddleware``) and returns that value, which the mounted app finds in
     ``scope["cheema.mount_auth"]``. ``check`` is an optional extra test on that value,
-    such as a role; when it fails the answer is 403.
+    such as a role (sync or async); when it fails the answer is 403.
 
     Signed-out page requests (``GET`` and ``HEAD``) are sent to ``login_url`` when you
     give one, with the page they asked for in ``?next=``; everything else gets a 401.
@@ -152,14 +167,24 @@ def login_required(
         user = session.get(key) if isinstance(session, dict) else None
         if not user:
             if login_url is not None and request.scope.get("type") == "http" and request.scope.get("method") in ("GET", "HEAD"):
-                here = (request.scope.get("root_path", "") or "") + (request.scope.get("path", "") or "/")
+                here = public_path(request.scope, request.scope.get("path", "") or "/")
                 query = request.scope.get("query_string", b"")
                 if query:
                     here += "?" + query.decode("latin1")
                 sep = "&" if "?" in login_url else "?"
                 return RedirectResponse(f"{login_url}{sep}{next_param}={quote(here, safe='/')}", status=303)
             raise HTTPError(401, "Unauthorized")
-        if check is not None and not check(user):
+        if check is None:
+            return user
+        passed = check(user)
+        if inspect.isawaitable(passed):
+            return wait(user, passed)
+        if not passed:
+            raise HTTPError(403, "Forbidden")
+        return user
+
+    async def wait(user: Any, passed: Any) -> Any:
+        if not await passed:
             raise HTTPError(403, "Forbidden")
         return user
 

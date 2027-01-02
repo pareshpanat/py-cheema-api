@@ -89,6 +89,7 @@ from .events import (
     MemoryBroadcast,
     PostgresBroadcast,
     RedisBroadcast,
+    Subscriber,
     read_cloud_event,
 )
 from .extensions import (
@@ -440,6 +441,7 @@ __all__ = [
     "MemoryBroadcast",
     "RedisBroadcast",
     "PostgresBroadcast",
+    "Subscriber",
     "CloudEvent",
     "CloudEventResponse",
     "read_cloud_event",

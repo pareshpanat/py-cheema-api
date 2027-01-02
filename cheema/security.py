@@ -18,17 +18,21 @@ from urllib.request import urlopen
 
 from .deps import Form
 from .errors import HTTPError
-from .request import Request
+from .request import Request, note_csrf_read
 
 MAX_AUTH_HEADER_BYTES = 8192
 
 _logger = logging.getLogger("cheema.security")
-# Key set refreshes (for a ``kid`` the cache lacks) run in their own two threads, so a slow
-# identity provider can't use up the threads other requests need. Each request waiting for one
-# holds one of the app's request slots, and anyone can send a made-up ``kid``: so only a few
-# wait, across all key sets, and the rest are refused at once.
+# Key set downloads run in their own two threads, so a slow identity provider can't use up the
+# threads other requests need. Each request waiting for one holds one of the app's request slots,
+# and anyone can send a made-up ``kid``: so only a few wait, across all key sets, and the rest go
+# on with the keys there are. All wait for the first key set, unless the last try for it failed.
 _JWKS_MAX_WAITERS = 8
 _JWKS_MAX_WAIT_SECONDS = 5.0
+_JWKS_MAX_FIRST_WAIT_SECONDS = 10.0
+# Keys that expired are used while the provider can't be reached, for this long.
+_JWKS_MAX_STALE_SECONDS = 86_400.0
+_JWKS_FIRST_RETRY_SECONDS = 1.0
 _jwks_refresh_lock = threading.Lock()  # never held while downloading
 _jwks_pending: dict[tuple[int, str], Future] = {}
 _jwks_pool: Optional[tuple[int, ThreadPoolExecutor]] = None  # (process id, pool): threads don't survive a fork
@@ -50,6 +54,13 @@ def _note_hmac_secret(dep, secret: Optional[str], algorithms: Optional[list[str]
         from .production import _note_secret
 
         _note_secret(dep, secret, f"{label} secret")
+    return dep
+
+def _same_secret(dep, verify):
+    """Let the startup check see on ``dep`` what it would see on the ``jwt_auth`` inside it."""
+    from .production import _SECRET_ATTR
+
+    setattr(dep, _SECRET_ATTR, getattr(verify, _SECRET_ATTR, None))
     return dep
 
 def _extract_bearer_token(req: Request, *, auto_error: bool) -> Optional[str]:
@@ -196,6 +207,8 @@ def _decode_jwt_hs256(token: str, *, secret: str, issuer: Optional[str], audienc
         raise HTTPError(401, "Invalid JWT payload")
     if header.get("alg") != "HS256":
         raise HTTPError(401, "Unsupported JWT algorithm")
+    if "crit" in header:  # names extensions that must be understood, and none are
+        raise HTTPError(401, "Unsupported JWT header")
     signing_input = f"{head_b64}.{payload_b64}".encode("ascii")
     expected = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
     given = _b64url_decode(sig_b64)
@@ -377,7 +390,15 @@ def _plan_keys(secret: Optional[str], public_key: Optional[str], jwks_url: Optio
     return secret, public_key, allowed
 
 class _KeysStale(Exception):
-    """The cached key set lacks the token's ``kid`` and it is time to download it again."""
+    """The key set must be downloaded before the token can be checked, or checked well.
+
+    ``first`` says that it will be the first one, ``usable`` that the old keys will do if the
+    download takes too long or fails.
+    """
+
+    def __init__(self, *, first: bool = False, usable: bool = False):
+        self.first = first
+        self.usable = usable
 
 def _jwks_executor() -> ThreadPoolExecutor:
     global _jwks_pool
@@ -396,26 +417,59 @@ class JWKSCache:
         if self._cache_by_url is None:
             self._cache_by_url = {}
 
+    def _failing(self) -> set[str]:
+        """The URLs whose last download failed. Made on first use, as below."""
+        return self.__dict__.setdefault("_refresh_failing", set())
+
     def _tried(self) -> dict[str, float]:
         """time.monotonic() of the last download per URL. Made on first use, for subclasses
         with their own ``__init__``."""
         return self.__dict__.setdefault("_refresh_tried", {})
 
     def get(self, url: str) -> dict[str, Any]:
+        """The key set, downloaded when there is none or it is older than ``ttl_seconds``.
+
+        When the download fails, or another call is already at it, the old keys are used for up
+        to a day longer.
+        """
+        found = self._cached(url)
+        if found is not None:
+            data, age = found
+            return data if age < self.ttl_seconds else self.refresh(url)
         now = time.time()
-        cached = self._cache_by_url.get(url)
-        if cached and (now - cached[0]) < self.ttl_seconds:
-            return cached[1]
         data = self._fetch(url)
         self._cache_by_url[url] = (now, data)
         self._tried()[url] = time.monotonic()
+        self._failing().discard(url)
+        return data
+
+    def _cached(self, url: str) -> Optional[tuple[dict[str, Any], float]]:
+        """The keys there are and their age in seconds, unless they are too old to be used at all."""
+        cached = self._cache_by_url.get(url)
+        if not cached:
+            return None
+        age = max(0.0, time.time() - cached[0])
+        return (cached[1], age) if age < self.ttl_seconds + _JWKS_MAX_STALE_SECONDS else None
+
+    def _ready(self, url: str, waited: bool) -> dict[str, Any]:
+        """The keys for a request, which must not download them itself: raises ``_KeysStale`` to wait."""
+        found = self._cached(url)
+        if found is None:
+            raise _KeysStale(first=url not in self._failing())
+        data, age = found
+        if age >= self.ttl_seconds:
+            pending = self._pending_refresh(url)
+            # After a quiet time a key may be long gone at the provider: give the download a moment.
+            if pending is not None and not waited and age >= 2 * self.ttl_seconds and url not in self._failing():
+                raise _KeysStale(usable=True)
         return data
 
     def refresh(self, url: str) -> dict[str, Any]:
         """The key set again, for a ``kid`` the cached one lacks (the provider rotated its keys).
 
         This cache downloads at most once per ``min_refresh_seconds``, however many made-up
-        ``kid`` values arrive. A download that fails or holds no usable key keeps the cached keys.
+        ``kid`` values arrive (once a second while it has no keys at all). A download that fails or
+        holds no usable key keeps the cached keys.
         """
         with _jwks_refresh_lock:
             due = self._refresh_due(url)
@@ -424,9 +478,11 @@ class JWKSCache:
         if due:
             try:
                 data = self._fetch(url)
-                if any(isinstance(k, Mapping) and k.get("kty") in _JWK_CLASSES for k in _jwks_entries(data)):
+                if self._cached(url) is None or any(isinstance(k, Mapping) and k.get("kty") in _JWK_CLASSES for k in _jwks_entries(data)):
                     self._cache_by_url[url] = (time.time(), data)
+                self._failing().discard(url)
             except Exception as exc:
+                self._failing().add(url)
                 _logger.warning("could not refresh the JWT key set: %s", type(exc).__name__)
             finally:
                 self._tried()[url] = time.monotonic()
@@ -435,7 +491,10 @@ class JWKSCache:
 
     def _refresh_due(self, url: str) -> bool:
         last = self._tried().get(url)
-        return last is None or time.monotonic() - last >= self.min_refresh_seconds
+        if last is None:
+            return True
+        pause = self.min_refresh_seconds if self._cached(url) else min(_JWKS_FIRST_RETRY_SECONDS, self.min_refresh_seconds)
+        return time.monotonic() - last >= pause
 
     def _pending_refresh(self, url: str) -> Optional[Future]:
         """The refresh of ``url`` under way, started now if one is due."""
@@ -494,7 +553,7 @@ def _jwks_key(jwks: Any, kid: str, alg: Any, algorithms: Optional[list[str]]) ->
         fallback = fallback or (key, allowed)
     return fallback
 
-def _decode_jwt_with_pyjwt(token: str, *, algorithms: Optional[list[str]], secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], jwks_cache: Optional[JWKSCache], issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True):
+def _decode_jwt_with_pyjwt(token: str, *, algorithms: Optional[list[str]], secret: Optional[str], public_key: Optional[str], jwks_url: Optional[str], jwks_cache: Optional[JWKSCache], issuer: Optional[str], audience: Optional[str], leeway: int, require_exp: bool = True, waited: bool = False):
     if _pyjwt is None:
         raise HTTPError(500, "PyJWT is required for RS256/ES256/JWKS verification")
     options: dict[str, Any] = {"verify_signature": True}
@@ -512,10 +571,11 @@ def _decode_jwt_with_pyjwt(token: str, *, algorithms: Optional[list[str]], secre
         if not kid:
             raise HTTPError(401, "Missing kid in JWT header")
         cache = jwks_cache or JWKSCache()
-        found = _jwks_key(cache.get(jwks_url), kid, header.get("alg"), algorithms)
-        # A new kid usually means the provider rotated its keys. A subclass with its own
-        # get() keeps full say over which keys there are.
-        if found is None and isinstance(cache, JWKSCache) and type(cache).get is JWKSCache.get and "get" not in vars(cache):
+        # A subclass with its own get() keeps full say over which keys there are.
+        ours = isinstance(cache, JWKSCache) and type(cache).get is JWKSCache.get and "get" not in vars(cache)
+        found = _jwks_key(cache._ready(jwks_url, waited) if ours else cache.get(jwks_url), kid, header.get("alg"), algorithms)
+        # A new kid usually means the provider rotated its keys.
+        if found is None and ours and not waited:
             if (id(cache), jwks_url) in _jwks_pending or cache._refresh_due(jwks_url):
                 raise _KeysStale
         if found is None:
@@ -540,19 +600,22 @@ async def _verify_off_loop(fetches_keys: bool, token: str, **kwargs: Any):
         return _decode_jwt_with_pyjwt(token, **kwargs)
     try:
         return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, **kwargs)
-    except _KeysStale:
-        pass
-    if _jwks_waiting < _JWKS_MAX_WAITERS:
-        _jwks_waiting += 1
+    except _KeysStale as exc:
+        stale = exc
+    waits = stale.first or _jwks_waiting < _JWKS_MAX_WAITERS
+    if waits:
+        _jwks_waiting += not stale.first
         try:
             future = kwargs["jwks_cache"]._pending_refresh(kwargs["jwks_url"])
             if future is not None:
                 # wait() leaves the download running if this request gives up.
-                await asyncio.wait([asyncio.wrap_future(future)], timeout=_JWKS_MAX_WAIT_SECONDS)
+                seconds = _JWKS_MAX_FIRST_WAIT_SECONDS if stale.first else _JWKS_MAX_WAIT_SECONDS
+                await asyncio.wait([asyncio.wrap_future(future)], timeout=seconds)
         finally:
-            _jwks_waiting -= 1
+            _jwks_waiting -= not stale.first
+    if waits or stale.usable:
         try:
-            return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, **kwargs)
+            return await asyncio.to_thread(_decode_jwt_with_pyjwt, token, waited=True, **kwargs)
         except _KeysStale:
             pass
     raise HTTPError(401, "No matching JWK for kid")
@@ -640,6 +703,7 @@ def oauth2_bearer(
     )
     async def _dep(req: Request):
         return await verify(req)
+    _same_secret(_dep, verify)
     return _mark_security(
         _dep,
         scheme_name=scheme_name,
@@ -686,6 +750,7 @@ def oauth2_authorization_code(
     )
     async def _dep(req: Request):
         return await verify(req)
+    _same_secret(_dep, verify)
     flow: dict[str, Any] = {
         "authorizationUrl": authorization_url,
         "tokenUrl": token_url,
@@ -730,6 +795,7 @@ def oauth2_client_credentials(
     )
     async def _dep(req: Request):
         return await verify(req)
+    _same_secret(_dep, verify)
     flow: dict[str, Any] = {
         "tokenUrl": token_url,
         "scopes": defined_scopes,
@@ -745,6 +811,7 @@ def oauth2_client_credentials(
 def csrf_token(req: Request, *, auto_error: bool = True) -> Optional[str]:
     token = req.scope.get("cheema.csrf_token")
     if isinstance(token, str) and token:
+        note_csrf_read(req.scope)
         return token
     if auto_error:
         raise HTTPError(500, "CSRF middleware is not configured")

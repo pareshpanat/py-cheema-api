@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from typing import Callable, Iterable, Optional, Sequence
 
 DEFAULT_RELOAD_INCLUDES = ("*.py",)
@@ -123,8 +124,9 @@ def run_with_reload(
                 log(f"cheema: server exited with code {code}; waiting for file changes to restart")
                 exited_reported = True
     except KeyboardInterrupt:
-        _stop_process(proc)
         return 0
+    finally:
+        _stop_process(proc)  # also after an error: a server left behind keeps the port
 
 
 def _stop_on_signals():
@@ -223,12 +225,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--reload-interval", type=float, default=0.5, metavar="SECONDS", help="how often to check for changes (default: 0.5)")
         p.add_argument("--workers", type=int, default=None, help="number of worker processes (not with --reload)")
         p.add_argument("--log-level", default=None, choices=["critical", "error", "warning", "info", "debug", "trace"])
+        p.add_argument("--access-log", action=argparse.BooleanOptionalAction, default=True, help="the server's own access log (default: on); turn it off when the app writes one, as it does with JSON logs")
         p.add_argument("--root-path", default="", help="ASGI root_path when served behind a proxy under a sub-path")
         p.add_argument("--proxy-headers", action=argparse.BooleanOptionalAction, default=True, help="trust X-Forwarded-* headers (default: on)")
         p.add_argument("--app-dir", default=".", help="directory to import the app from (default: current directory)")
         p.add_argument("--factory", action="store_true", help="treat the import string as a factory that returns the app")
         p.add_argument("--profile", default=None, metavar="NAMES", help="active config profiles, comma-separated (sets CHEEMA_PROFILE)")
-        p.add_argument("--banner", action=argparse.BooleanOptionalAction, default=None, help="print the startup banner (default: on, unless CHEEMA_BANNER is set or JSON logs are on)")
+        p.add_argument("--banner", action=argparse.BooleanOptionalAction, default=None, help="print the startup banner (default: on, unless CHEEMA_BANNER is set or JSON logs are on; --banner prints it with JSON logs too)")
         if name == "run":
             p.add_argument("--production", action="store_true", help="turn production mode on (sets CHEEMA_ENV=production): a startup check that warns about unsafe settings (the app refuses to start on them only if its SecurityPolicy says so)")
     return parser
@@ -352,6 +355,8 @@ def _server_argv(args: argparse.Namespace, app_ref: str) -> list[str]:
         argv += ["--root-path", args.root_path]
     if not args.proxy_headers:
         argv.append("--no-proxy-headers")
+    if not args.access_log:
+        argv.append("--no-access-log")
     if args.factory:
         argv.append("--factory")
     return argv
@@ -375,6 +380,8 @@ def serve(args: argparse.Namespace, app_ref: str) -> int:
         kwargs["workers"] = args.workers
     if args.log_level:
         kwargs["log_level"] = args.log_level
+    if not args.access_log:
+        kwargs["access_log"] = False
     uvicorn.run(app_ref, **kwargs)
     return 0
 
@@ -382,19 +389,21 @@ def serve(args: argparse.Namespace, app_ref: str) -> int:
 def run_cli_command(args: argparse.Namespace, app_ref: str) -> int:
     from .commands import run_command
 
-    app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    try:
+        app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    except (ImportError, AttributeError) as exc:
+        print(f"cheema: could not load {app_ref}: {exc}", file=sys.stderr)
+        return 1
     return run_command(app, args.name, list(args.args or ()))
 
 
 def run_mcp(args: argparse.Namespace, app_ref: str) -> int:
-    from .mcp.stdio import check_report, pick_server, serve_stdio
+    from .mcp.stdio import check_report, message_streams, pick_server, serve_stdio
 
-    real_stdout = sys.stdout
     if not args.check:
-        # standard output carries only MCP messages: anything the app prints or logs goes to stderr
-        sys.stdout = sys.stderr
         os.environ.setdefault("CHEEMA_BANNER", "0")
-    try:
+    # standard output carries only MCP messages: anything else that is printed or logged goes to stderr
+    with nullcontext((sys.stdin, sys.stdout)) if args.check else message_streams() as (reader, writer):
         try:
             app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
         except (ImportError, AttributeError) as exc:
@@ -425,11 +434,9 @@ def run_mcp(args: argparse.Namespace, app_ref: str) -> int:
                 print(f"cheema: the environment variable {args.token_env} is empty or not set", file=sys.stderr)
                 return 1
         try:
-            return asyncio.run(serve_stdio(app, server, token=token, stdout=real_stdout))
+            return asyncio.run(serve_stdio(app, server, token=token, stdin=reader, stdout=writer))
         except KeyboardInterrupt:
             return 0
-    finally:
-        sys.stdout = real_stdout
 
 
 def run_security(args: argparse.Namespace, app_ref: str) -> int:
@@ -458,7 +465,11 @@ def run_security(args: argparse.Namespace, app_ref: str) -> int:
 def run_migrate(args: argparse.Namespace, app_ref: str) -> int:
     from .migrations import MigrationError, Migrations
 
-    app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    try:
+        app = load_app(app_ref, app_dir=args.app_dir, factory=args.factory)
+    except (ImportError, AttributeError) as exc:
+        print(f"cheema: could not load {app_ref}: {exc}", file=sys.stderr)
+        return 1
     migrations = getattr(app, "migrations", None)
     if migrations is None or args.dir or args.database:
         migrations = Migrations(args.dir or "migrations", database=args.database or "main").bind(app)
@@ -516,12 +527,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif getattr(args, "production", False):
         os.environ["CHEEMA_ENV"] = "production"
     if args.banner is not None:
-        os.environ["CHEEMA_BANNER"] = "1" if args.banner else "0"
+        os.environ["CHEEMA_BANNER"] = "always" if args.banner else "0"  # asked for: with JSON logs too
     else:
         os.environ.setdefault("CHEEMA_BANNER", "1")
     if args.reload and args.workers and args.workers > 1:
         parser.error("--reload and --workers can't be used together")
     if args.reload:
+        if not args.reload_interval >= 0:
+            parser.error("--reload-interval can't be negative")
         watch_dirs = args.reload_dir or [args.app_dir]
         excludes = (*DEFAULT_RELOAD_EXCLUDES, *(args.reload_exclude or ()))
         watcher = FileWatcher(watch_dirs, includes=args.reload_include or DEFAULT_RELOAD_INCLUDES, excludes=excludes)

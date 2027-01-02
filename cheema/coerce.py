@@ -146,10 +146,24 @@ def is_body_type(ann: Any) -> bool:
     return False
 
 
+def _pydantic_keys(info: Any) -> list[tuple[str, bool]]:
+    """The names a pydantic field is read from, and whether it wants all the values sent as one."""
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    if alias is None:
+        return []
+    out = []
+    for choice in getattr(alias, "choices", None) or [alias]:
+        if isinstance(choice, str):
+            out.append((choice, False))
+        elif getattr(choice, "path", None):  # ``AliasPath("names", 0)``: the first of ``names``
+            out.append((str(choice.path[0]), len(choice.path) > 1))
+    return out
+
+
 def model_params(cls: Any) -> list[tuple[str, str | None, Any]]:
     """``(name, alias, type)`` for each field of a model used as query, header, cookie or form."""
     if is_pydantic_model_class(cls):
-        return [(name, info.alias, info.annotation) for name, info in cls.model_fields.items()]
+        return [(name, next((key for key, _ in _pydantic_keys(info)), None), info.annotation) for name, info in cls.model_fields.items()]
     if issubclass(cls, Model):
         out = []
         for name, ann in _model_fields(cls).items():
@@ -174,11 +188,19 @@ def model_values(cls: Any, sent: dict[str, list[Any]], *, header: bool = False) 
     out: dict[str, Any] = {}
     pydantic = is_pydantic_model_class(cls)
     for name, alias, ann in model_params(cls):
-        for key in ([alias, name] if alias else [name]):
+        keys = [alias, name] if alias else [name]
+        nested: set[str] = set()
+        if pydantic:
+            found = _pydantic_keys(cls.model_fields[name])
+            keys = [*(key for key, _ in found), name]
+            nested = {key for key, whole in found if whole}
+        for key in keys:
             values = sent.get(key.lower().replace("_", "-") if header else key)
+            if values is None and header and key != name:
+                values = sent.get(key.lower())  # a header really named with ``_``
             if values is None:
                 continue
-            origin = multi_origin(ann)
+            origin = multi_origin(ann) or key in nested
             if pydantic:
                 out[key] = list(values) if origin else values[-1 if header else 0]
             else:

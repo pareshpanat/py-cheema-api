@@ -8,6 +8,7 @@ offers ``@app.command()`` functions as tools.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import inspect
 import json
@@ -17,6 +18,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from ..deps import Body, Depends
 from ..errors import HTTPError
+from ..logs import log_event
 from ..response import JSONResponse
 
 # endpoint -> (tool name, sub-path, description, query parameters)
@@ -88,8 +90,13 @@ def ops_tools(actuator: Any, include: Iterable[str]) -> list[Any]:
     return tools
 
 
-def _scheduler_list(app: Any, name: Optional[str]) -> dict[str, Any]:
+def _scheduler_list(app: Any, name: Optional[str], only: Optional[str] = None) -> dict[str, Any]:
+    """The schedulers, or the one called ``name``. ``only`` is the one the tools are limited to."""
     schedulers = dict(getattr(app, "_schedulers", {}))
+    if only is not None:
+        name = name or only
+        if name != only or name not in schedulers:
+            raise HTTPError(404, f"no scheduler named {name!r}; these tools are for {only!r}")
     if name is None:
         return schedulers
     if name not in schedulers:
@@ -105,7 +112,7 @@ def add_jobs(server: Any, *, scheduler: Optional[str], allow_run: bool) -> None:
 
     async def list_scheduled_jobs():
         """Every scheduled job: its trigger, whether it is paused or running, next and last run, last status and error."""
-        found = _scheduler_list(app, scheduler)
+        found = _scheduler_list(app, None, only=scheduler)
         return {name: s.info() for name, s in found.items()}
 
     async def get_job_queues():
@@ -121,19 +128,35 @@ def add_jobs(server: Any, *, scheduler: Optional[str], allow_run: bool) -> None:
 
         async def run_scheduled_job(job: str, scheduler_name: Optional[str] = None):
             """Run one scheduled job now, outside its schedule, and wait for it to finish. A job
-            already running isn't started twice unless it allows overlap. Returns its status."""
-            found = _scheduler_list(app, scheduler_name or scheduler)
+            already running isn't started twice unless it allows overlap. Returns its status,
+            which is "running" for a job that goes on after this call stops waiting."""
+            found = _scheduler_list(app, scheduler_name or None, only=scheduler)
             owners = [(n, s) for n, s in found.items() if job in s.jobs]
             if not owners:
                 raise HTTPError(404, f"no scheduled job named {job!r}")
             if len(owners) > 1:
                 raise HTTPError(400, f"more than one scheduler has a job named {job!r}; pass scheduler_name ({', '.join(n for n, _ in owners)})")
             sched_name, sched = owners[0]
-            status = await sched.run_now(job)
-            return {"scheduler": sched_name, "job": job, "status": status}
+            # In a task of its own: the call ending must not stop the job halfway.
+            # The scheduler waits for it at shutdown, as for the runs it starts itself.
+            run = asyncio.get_running_loop().create_task(_run_job(sched, job), name=f"cheema-scheduled:{job}")
+            sched._runs.add(run)
+            run.add_done_callback(sched._runs.discard)
+            done, _ = await asyncio.wait({run}, timeout=server.timeout - min(1.0, server.timeout / 10))
+            return {"scheduler": sched_name, "job": job, "status": run.result() if done else "running"}
 
         server.tool(name="run_scheduled_job", title="Run a scheduled job", read_only=False)(run_scheduled_job)
         server._tool_conditions["run_scheduled_job"] = lambda: bool(getattr(app, "_schedulers", {}))
+
+
+async def _run_job(sched: Any, job: str) -> str:
+    try:
+        return await sched.run_now(job)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:  # SystemExit out of a task would stop the server
+        log_event("scheduler.failed", level=40, job=job, error=repr(exc))
+        return "failed"
 
 
 def _command_schema(cmd: Any) -> tuple[dict[str, Any], list[str]]:
@@ -162,10 +185,12 @@ def _command_schema(cmd: Any) -> tuple[dict[str, Any], list[str]]:
     return properties, required
 
 
-def _command_value(value: Any, annotation: Any, name: str) -> Any:
-    from ..commands import _converter
+def _command_value(value: Any, annotation: Any, name: str, default: Any = None) -> Any:
+    from ..commands import _converter, _to_bool
 
     convert, many = _converter(annotation)
+    if isinstance(default, bool) and convert is str:  # no annotation, and the schema says boolean
+        convert = _to_bool
 
     def one(v: Any) -> Any:
         if convert is pathlib.Path:
@@ -174,8 +199,9 @@ def _command_value(value: Any, annotation: Any, name: str) -> Any:
             return v
         try:
             return convert(str(v))
-        except (TypeError, ValueError):
-            raise HTTPError(400, f"{name} must be {getattr(convert, '__name__', 'a value')}") from None
+        except (TypeError, ValueError, argparse.ArgumentTypeError):
+            wanted = "true or false" if convert is _to_bool else getattr(convert, "__name__", "a value")
+            raise HTTPError(400, f"{name} must be {wanted}") from None
 
     if many:
         if not isinstance(value, list):
@@ -221,20 +247,26 @@ def add_commands(server: Any, names: Iterable[str]) -> None:
                     if param.name == "app":
                         kwargs["app"] = app
                     elif param.name in args and args[param.name] is not None:
-                        kwargs[param.name] = _command_value(args[param.name], hints.get(param.name, param.annotation), param.name)
+                        kwargs[param.name] = _command_value(args[param.name], hints.get(param.name, param.annotation), param.name, param.default)
                     elif param.default is inspect.Parameter.empty:
                         raise HTTPError(400, f"missing required argument: {param.name}")
-                if inspect.iscoroutinefunction(command.fn):
-                    value = await command.fn(**kwargs)
-                else:
-                    value = await asyncio.to_thread(command.fn, **kwargs)
-                    if inspect.isawaitable(value):
-                        value = await value
+                try:
+                    if inspect.iscoroutinefunction(command.fn):
+                        value = await command.fn(**kwargs)
+                    else:
+                        value = await asyncio.to_thread(command.fn, **kwargs)
+                        if inspect.isawaitable(value):
+                            value = await value
+                except SystemExit as exc:  # sys.exit() ends a command, not the server
+                    value = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
+                    if value and not isinstance(exc.code, int):
+                        return JSONResponse({"command": command.name, "exit_code": 1, "error": str(exc.code)}, status=500, encoders={})
+                    value = int(value)
                 if isinstance(value, bool) or not isinstance(value, int):
                     out: dict[str, Any] = {"command": command.name, "result": _jsonable(value)}
                 else:
                     out = {"command": command.name, "exit_code": value}
-                return JSONResponse(out, status=200 if out.get("exit_code", 0) == 0 else 500)
+                return JSONResponse(out, status=200 if out.get("exit_code", 0) == 0 else 500, encoders={})
 
             return handler
 

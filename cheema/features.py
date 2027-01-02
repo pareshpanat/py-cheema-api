@@ -16,6 +16,8 @@ Where a flag's value comes from, first match wins:
 3. the ``[features]`` table of ``app.config``: ``new_checkout = true`` or
    ``new_checkout = { enabled = true, rollout = 25 }``
 4. the ``default`` given to ``define()``
+
+A value that can't be read turns the flag off, and is logged once as ``feature.bad_config``.
 """
 
 from __future__ import annotations
@@ -169,7 +171,8 @@ class FeatureFlags:
         """Every flag that is defined, set, or named in the config table."""
         with self._lock:
             names = set(self._defined) | set(self._overrides)
-        names |= set(self._config_table())
+        spelled = {n.replace("-", "_") for n in names}
+        names |= {n for n in self._config_table() if n.replace("-", "_") not in spelled or n in names}
         return sorted(names)
 
     # -- reading ---------------------------------------------------------------
@@ -200,7 +203,12 @@ class FeatureFlags:
         value: Optional[_Value] = None
         if feature is not None:
             value = _Value(feature.default, base_rollout, "default")
-        raw = self._config_table().get(name, _UNSET)
+        table = self._config_table()
+        raw = table.get(name, _UNSET)
+        if raw is _UNSET and table:  # APP_FEATURES__NEW_CHECKOUT can only be spelled with "_"
+            raw = table.get(name.replace("-", "_"), _UNSET)
+            if raw is _UNSET:
+                raw = table.get(name.replace("_", "-"), _UNSET)
         if raw is not _UNSET:
             if isinstance(raw, Mapping):
                 enabled = _as_bool(raw.get("enabled", value.enabled if value else True))
@@ -215,17 +223,21 @@ class FeatureFlags:
                 value = _Value(enabled, rollout, "config")
             elif isinstance(raw, bool):
                 value = _Value(raw, base_rollout, "config")
-            elif isinstance(raw, (int, float, str)):
-                parsed = _parse_env(str(raw))
-                if parsed is not None:
-                    value = _Value(parsed[0], parsed[1] if parsed[1] is not None else base_rollout, "config")
+            elif raw is not None and raw != "":  # an empty ``${PAY:-}`` means not set, as in a variable
+                parsed = _parse_env(str(raw)) if isinstance(raw, (int, float, str)) else None
+                if parsed is None:
+                    self._warn_bad(name, raw)
+                    parsed = False, None
+                value = _Value(parsed[0], parsed[1] if parsed[1] is not None else base_rollout, "config")
         if self.env_prefix is not None:
             env_name = self.env_prefix + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
             raw_env = self._env().get(env_name)
             if raw_env is not None and raw_env.strip() != "":
                 parsed = _parse_env(raw_env)
-                if parsed is not None:
-                    value = _Value(parsed[0], parsed[1] if parsed[1] is not None else (value.rollout if value else base_rollout), "env")
+                if parsed is None:
+                    self._warn_bad(name, raw_env, variable=env_name)
+                    parsed = False, None
+                value = _Value(parsed[0], parsed[1] if parsed[1] is not None else (value.rollout if value else base_rollout), "env")
         if override is not None:
             current = value or _Value(False, None, "default")
             enabled = current.enabled if override.enabled is None else override.enabled
@@ -233,11 +245,11 @@ class FeatureFlags:
             value = _Value(enabled, rollout, "override")
         return value
 
-    def _warn_bad(self, name: str, raw: Any) -> None:
+    def _warn_bad(self, name: str, raw: Any, **where: str) -> None:
         if name in self._warned:
             return
         self._warned.add(name)
-        log_event("feature.bad_config", level=30, feature=name, value=repr(dict(raw))[:200])
+        log_event("feature.bad_config", level=30, feature=name, value=repr(dict(raw) if isinstance(raw, Mapping) else raw)[:200], **where)
 
     def enabled(self, name: str, key: Any = None) -> bool:
         """Whether ``name`` is on (for ``key``, when the flag rolls out to a share of keys).

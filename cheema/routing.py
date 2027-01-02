@@ -91,10 +91,40 @@ def _segment_params(seg: str) -> list[tuple[str, str]]:
 _ORDER = {"int": 1, "float": 2, "uuid": 3, "str": 4, "path": 5}
 
 
+def _pattern(parts: list) -> tuple[str, tuple[str, ...], str]:
+    """The text before the first parameter, between each two, and after the last."""
+    texts = [p for p in parts if isinstance(p, str)]
+    before = texts.pop(0) if isinstance(parts[0], str) else ""
+    after = texts.pop() if isinstance(parts[-1], str) else ""
+    return before, tuple(texts), after
+
+
+def _split_segment(pattern: tuple[str, tuple[str, ...], str], seg: str) -> Optional[tuple[str, ...]]:
+    """The value of each parameter in ``seg``, or ``None``. Every value but the last is as short as
+    it can be, and none is empty. One pass over the text, so a long segment stays cheap."""
+    before, between, after = pattern
+    if not seg.startswith(before) or not seg.endswith(after):
+        return None
+    start, end = len(before), len(seg) - len(after)
+    values = []
+    for text in between:
+        found = seg.find(text, start + 1, end)
+        if found < 0:
+            return None
+        values.append(seg[start:found])
+        start = found + len(text)
+    if start >= end:
+        return None
+    values.append(seg[start:end])
+    if "\n" in seg and any("\n" in value for value in values):
+        return None
+    return tuple(values)
+
+
 class _Param:
     __slots__ = ("key", "converters", "pattern", "rank", "node")
 
-    def __init__(self, key: tuple, converters: tuple, pattern: Optional[re.Pattern], rank: int):
+    def __init__(self, key: tuple, converters: tuple, pattern: Optional[tuple[str, tuple[str, ...], str]], rank: int):
         self.key = key
         self.converters = converters
         self.pattern = pattern  # None when the whole segment is one parameter
@@ -138,8 +168,7 @@ class Router:
                 if len(parts) == 1:
                     child = _Param(key, converters, None, _ORDER[converters[0]])
                 else:
-                    pattern = re.compile("".join(re.escape(p) if isinstance(p, str) else "(.+?)" for p in parts))
-                    child = _Param(key, converters, pattern, 0)
+                    child = _Param(key, converters, _pattern(parts), 0)
                 node.params.append(child)
                 node.params.sort(key=lambda p: p.rank)
             node=child.node
@@ -198,10 +227,10 @@ class Router:
                     return found
             for param in node.params:
                 if param.pattern is not None:
-                    hit = param.pattern.fullmatch(seg)
-                    if hit is None or not all(map(_is_valid_converter_value, param.converters, hit.groups())):
+                    hit = _split_segment(param.pattern, seg)
+                    if hit is None or not all(map(_is_valid_converter_value, param.converters, hit)):
                         continue
-                    found = self._find(param.node, segments, i + 1, values + hit.groups())
+                    found = self._find(param.node, segments, i + 1, values + hit)
                 elif param.converters[0] == "path":
                     found = self._find(param.node, segments, end, values + ("/".join(segments[i:]),))
                 elif _is_valid_converter_value(param.converters[0], seg):

@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
+from .._handlers import annotated_as, json_default, run_handler
 from ..annotations import signature
 from ..logs import log_event
 from ..utils import call_callable
@@ -26,7 +29,7 @@ def encode_payload(message: Any, content_type: Optional[str] = None) -> tuple[by
         return bytes(message), content_type or "application/octet-stream"
     if isinstance(message, str) and not (content_type and (_media(content_type).endswith("json"))):
         return message.encode("utf-8"), content_type or "text/plain; charset=utf-8"
-    return json.dumps(message, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8"), content_type or "application/json"
+    return json.dumps(message, separators=(",", ":"), ensure_ascii=False, default=json_default).encode("utf-8"), content_type or "application/json"
 
 
 @dataclass(slots=True)
@@ -80,7 +83,7 @@ def _plan(fn: Callable[..., Any]) -> tuple[bool, bool]:
     if not params:
         return False, False
     first = params[0]
-    wants = first.name == "message" or first.annotation is BrokerMessage or first.annotation == "BrokerMessage"
+    wants = first.name == "message" or annotated_as(fn, first.annotation, BrokerMessage)
     return wants, True
 
 
@@ -93,12 +96,17 @@ class Broker:
       which redelivers it or moves it to its dead-letter queue, per the broker's own settings.
     - ``await broker.publish("orders", {"id": 7})``
     - ``app.add_broker(broker)`` connects at startup and runs the subscribers once the app has started.
+    - ``stop()`` takes no new messages and gives running handlers ``stop_timeout`` seconds to finish.
     """
 
     kind = "broker"
 
-    def __init__(self, *, name: Optional[str] = None):
+    def __init__(self, *, name: Optional[str] = None, stop_timeout: float = 30.0):
         self.name = name or self.kind
+        self.stop_timeout = float(stop_timeout)
+        self._stopping = False
+        self._in_hand: set[Any] = set()  # consumer tasks with a message they haven't settled yet
+        self._handled_at: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
         self._subscriptions: list[Subscription] = []
         self._tasks: list[asyncio.Task] = []
         self._connected = False
@@ -156,15 +164,40 @@ class Broker:
             log_event("broker.consuming", broker=self.name, backend=self.kind, sources=[s.source for s in self._subscriptions])
 
     async def stop(self) -> None:
+        """Stop taking messages; wait up to ``stop_timeout`` for running handlers, then cancel them."""
         self._consuming = False
+        self._stopping = True
         tasks, self._tasks = self._tasks, []
-        for task in tasks:
-            task.cancel()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.stop_timeout
+        waiting = set(tasks) - {asyncio.current_task()}  # a handler may be the one that stops us
+        try:
+            while waiting:
+                now = loop.time()
+                # A consumer that has just run a handler may still have to acknowledge the message.
+                busy = {t for t in waiting if now < deadline and (t in self._in_hand or self._handled_at.get(t, 0.0) > now - 1.0)}
+                for task in waiting - busy:
+                    task.cancel()
+                waiting = (await asyncio.wait(busy, timeout=0.05))[1] if busy else set()
+        finally:
+            for task in tasks:
+                task.cancel()
+            self._stopping = False
         for task in tasks:
             try:
                 await task
             except BaseException:
                 pass
+
+    @contextmanager
+    def _holding(self) -> Iterator[None]:
+        """Wrap handling a message and settling it, so ``stop()`` doesn't cut in between."""
+        task = asyncio.current_task()
+        self._in_hand.add(task)
+        try:
+            yield
+        finally:
+            self._in_hand.discard(task)
 
     async def __aenter__(self) -> "Broker":
         await self.connect()
@@ -191,30 +224,42 @@ class Broker:
     # -- handling -------------------------------------------------------------------------
     async def _handle(self, sub: Subscription, message: BrokerMessage) -> bool:
         """Run the handler. True means acknowledge; False means hand the message back."""
+        task = asyncio.current_task()
+        outer = task in self._in_hand
+        if self._stopping and not outer:
+            await asyncio.get_running_loop().create_future()  # a new message while stopping: leave it to the broker
         self.received += 1
+        self._in_hand.add(task)
         try:
             if sub.wants_message:
-                await call_callable(sub.handler, message)
+                await run_handler(call_callable(sub.handler, message))
             elif sub.takes_args:
-                await call_callable(sub.handler, message.data)
+                await run_handler(call_callable(sub.handler, message.data))
             else:
-                await call_callable(sub.handler)
+                await run_handler(call_callable(sub.handler))
         except Exception as exc:
-            self.failed += 1
-            log_event(
-                "broker.handler_failed",
-                level=40,
-                broker=self.name,
-                backend=self.kind,
-                source=sub.source,
-                message_id=message.id,
-                delivery_count=message.delivery_count,
-                error_kind=type(exc).__name__,
-                error_message=str(exc),
-            )
+            self._failed(sub, exc, message.id, message.delivery_count)
             return False
+        finally:
+            if not outer:
+                self._in_hand.discard(task)
+                self._handled_at[task] = asyncio.get_running_loop().time()
         self.handled += 1
         return True
+
+    def _failed(self, sub: Subscription, exc: Exception, message_id: Any = None, delivery_count: Optional[int] = None) -> None:
+        self.failed += 1
+        log_event(
+            "broker.handler_failed",
+            level=40,
+            broker=self.name,
+            backend=self.kind,
+            source=sub.source,
+            message_id=message_id,
+            delivery_count=delivery_count,
+            error_kind=type(exc).__name__,
+            error_message=str(exc),
+        )
 
     def info(self) -> dict[str, Any]:
         return {

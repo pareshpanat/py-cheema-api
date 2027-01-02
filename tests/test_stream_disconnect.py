@@ -311,13 +311,12 @@ def test_a_quiet_event_stream_stays_while_its_client_does():
 
 
 @pytest.mark.parametrize("stops", [False, True])
-def test_a_quiet_event_stream_nobody_can_watch_ends_whole(stops):
-    # The body was never read, so reading on for the disconnect would take it from the content.
+def test_a_quiet_event_stream_whose_body_was_not_read_stays_while_its_client_does(stops):
     closed: list = []
     app = _quiet_app(closed, stop_streams_on_disconnect=stops)
     headers = [(b"content-length", b"1")]
-    body = asyncio.run(_call(app, "/s", headers=headers, body=b"x"))
-    assert b"data: first" in body and closed == [True]
+    body = asyncio.run(_call(app, "/s", headers=headers, body=b"x", leave_after=0.4))
+    assert body.count(b"event: ping") >= 3 and closed == [True]
 
 
 @pytest.mark.parametrize("stops", [False, True])
@@ -504,24 +503,37 @@ def test_a_stream_stopped_before_its_first_chunk_is_not_cached():
     assert asyncio.run(main()) == b"whole"
 
 
-def test_an_http2_body_of_unknown_length_is_not_read_to_watch():
-    app = Cheema(stop_streams_on_disconnect=True)
-    reads = []
+@pytest.mark.parametrize("headers", [[], [(b"content-length", b"20")], [(b"transfer-encoding", b"chunked")]])
+@pytest.mark.parametrize("stops", [None, False, True])
+@pytest.mark.parametrize("wait", [0, 0.4])  # before and after the app starts to look for the client
+def test_a_body_left_unread_reaches_content_that_reads_it_later(headers, stops, wait):
+    app = Cheema(stop_streams_on_disconnect=stops)
 
     @app.post("/s")
-    async def stream():
-        return StreamingResponse(iter(["done"]))
+    async def stream(request: Request):
+        async def gen():
+            await asyncio.sleep(wait)
+            async for chunk in request.stream():
+                yield chunk
+                await asyncio.sleep(wait)
+
+        return StreamingResponse(gen())
 
     async def main():
+        end = [{"type": "http.request", "body": b"", "more_body": False}]
+        messages = end + [{"type": "http.request", "body": b"y" * 10, "more_body": True}, {"type": "http.request", "body": b"x" * 10, "more_body": True}]
+        sent = []
+
         async def receive():
-            reads.append(1)
-            return {"type": "http.request", "body": b"x" * 10, "more_body": True}
+            if messages:
+                return messages.pop()
+            await asyncio.Event().wait()
 
         async def send(message):
-            pass
+            sent.append(message.get("body", b""))
 
-        scope = {"type": "http", "method": "POST", "path": "/s", "query_string": b"", "headers": [], "http_version": "2"}
+        scope = {"type": "http", "method": "POST", "path": "/s", "query_string": b"", "headers": headers, "http_version": "2"}
         await asyncio.wait_for(app(scope, receive, send), 5)
+        return b"".join(sent)
 
-    asyncio.run(main())
-    assert reads == []
+    assert asyncio.run(main()) == b"x" * 10 + b"y" * 10

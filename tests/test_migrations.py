@@ -219,7 +219,7 @@ def test_server_databases_take_a_named_lock():
 
         run(go())
         seen[kind] = conn.sql
-    assert "pg_advisory_lock" in seen["postgres"][0] and "pg_advisory_unlock" in seen["postgres"][1]
+    assert "pg_try_advisory_lock" in seen["postgres"][0] and "pg_advisory_unlock" in seen["postgres"][1]
     assert "GET_LOCK('cheema_migrations'" in seen["mysql"][0] and "RELEASE_LOCK" in seen["mysql"][1]
     assert "sp_getapplock" in seen["sqlserver"][0] and "sp_releaseapplock" in seen["sqlserver"][1]
     assert seen["snowflake"] == []

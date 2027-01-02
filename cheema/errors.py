@@ -1,12 +1,33 @@
 from typing import Any, Mapping, Optional, Union
 
 
+class _Headers(dict):
+    """A dict made from pairs in which a name repeats, such as two ``Set-Cookie``: ``items()`` gives them all."""
+
+    def __init__(self, pairs: list[tuple[str, str]]):
+        super().__init__(pairs)
+        last = {name: i for i, (name, _value) in enumerate(pairs)}
+        self._earlier = [pair for i, pair in enumerate(pairs) if last[pair[0]] != i]
+
+    def items(self):
+        return [*(pair for pair in self._earlier if pair[0] in self), *super().items()]
+
+
+def _header_dict(headers: Any) -> dict[str, str]:
+    pairs = [(name, value) for name, value in (headers.items() if isinstance(headers, Mapping) else headers)]
+    plain = dict(pairs)
+    return plain if len(plain) == len(pairs) else _Headers(pairs)
+
+
 class HTTPError(Exception):
     """An error that becomes an HTTP response with ``status``.
 
     ``headers`` are added to that response, for example
-    ``{"Retry-After": "30"}`` or ``{"WWW-Authenticate": "Bearer"}``.
+    ``{"Retry-After": "30"}`` or ``{"WWW-Authenticate": "Bearer"}``. Give a list of pairs to
+    send a name more than once. A subclass can set ``headers`` on the class instead.
     """
+
+    headers: Optional[Mapping[str, str]] = None
 
     def __init__(self, status:int, message:str='Error', detail=None, *, problem_type: Optional[str] = None, headers: Optional[Union[Mapping[str, str], list[tuple[str, str]]]] = None):
         super().__init__(message)
@@ -14,7 +35,8 @@ class HTTPError(Exception):
         self.message=str(message)
         self.detail=detail
         self.problem_type=problem_type
-        self.headers = dict(headers) if headers else None
+        if headers:
+            self.headers = _header_dict(headers)
 
 
 def error_headers(exc: BaseException) -> list[tuple[bytes, bytes]]:

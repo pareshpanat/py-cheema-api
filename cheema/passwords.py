@@ -47,6 +47,7 @@ DEFAULT_R = 8
 DEFAULT_P = 2
 _SALT_BYTES = 16
 _KEY_BYTES = 32
+_MIN_KEY_BYTES = 16
 _MAX_PASSWORD_BYTES = 1024
 # A stored string that asks for more than this is refused, so a corrupted or hostile row
 # can't make the server allocate gigabytes.
@@ -120,7 +121,7 @@ def _parse(stored: object) -> Optional[tuple[int, int, int, bytes, bytes]]:
         salt, digest = _unb64(parts[3]), _unb64(parts[4])
     except (KeyError, ValueError, binascii.Error):
         return None
-    if not salt or not digest:
+    if not salt or len(digest) < _MIN_KEY_BYTES:  # a short rest of a cut-off hash matches many passwords
         return None
     return log_n, r, p, salt, digest
 

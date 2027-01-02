@@ -27,14 +27,35 @@ def _runs_in_any_thread(session: Any) -> bool:
     return type(pool).__name__ != "SingletonThreadPool"
 
 
-async def _call(session: Any, method: str, offload: bool):
+_closing: set[Any] = set()
+
+
+async def _close_later(session: Any, call: Any) -> None:
+    await asyncio.wait([call])
+    call.exception()  # nobody is left to tell
+    if callable(getattr(session, "close", None)):
+        await asyncio.to_thread(session.close)  # rolls back what isn't committed
+
+
+async def _call(session: Any, method: str, offload: bool, left: list[Any]):
     fn = getattr(session, method, None)
-    if fn is None:
+    if fn is None or left:
         return
     if inspect.iscoroutinefunction(fn):
         await fn()
     elif offload:
-        await asyncio.to_thread(fn)
+        call = asyncio.ensure_future(asyncio.to_thread(fn))
+        try:
+            await asyncio.wait([call])
+        except asyncio.CancelledError:
+            # The thread is still in the session, so nothing else may use it yet.
+            left.append(call)
+            if method != "close":
+                task = asyncio.ensure_future(_close_later(session, call))
+                _closing.add(task)
+                task.add_done_callback(_closing.discard)
+            raise
+        call.result()
     else:
         result = fn()
         if inspect.isawaitable(result):
@@ -53,33 +74,34 @@ def make_sqlalchemy_session_dependency(*, session_factory_key: str = "db_session
     """
 
     async def _dep(req: Request):
-        factory = req.app.state.get(session_factory_key)
+        factory = req.scope["app"].state.get(session_factory_key)  # from the scope: a WebSocket has one too
         if factory is None:
             raise RuntimeError(f"Missing app.state.{session_factory_key}")
         session = factory()
         use_thread = _runs_in_any_thread(session) if offload is None else offload
         failed = False
+        left: list[Any] = []  # a cancelled call that is still running in its thread
         try:
             yield session
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             failed = True
-            await _call(session, "rollback", use_thread)
+            await _call(session, "rollback", use_thread, left)
             raise
         finally:
             # Cheema finishes the dependency with aclose(), so a normal exit and a handler
             # error both arrive here; the handler's error is recorded in the request scope.
             if not failed and req.scope.get("cheema.handler_error") is not None:
                 failed = True
-                await _call(session, "rollback", use_thread)
+                await _call(session, "rollback", use_thread, left)
             try:
                 if commit_on_exit and not failed:
                     try:
-                        await _call(session, "commit", use_thread)
+                        await _call(session, "commit", use_thread, left)
                     except Exception:
-                        await _call(session, "rollback", use_thread)
+                        await _call(session, "rollback", use_thread, left)
                         raise
             finally:
-                await _call(session, "close", use_thread)
+                await _call(session, "close", use_thread, left)
 
     return Depends(_dep)
 

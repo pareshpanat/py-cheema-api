@@ -81,7 +81,7 @@ def test_form_constraint():
 def test_constraints_in_openapi():
     doc = make_app().openapi()
     n = {p["name"]: p["schema"] for p in doc["paths"]["/n/{n}"]["get"]["parameters"]}
-    assert n["n"] == {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 100}
+    assert n["n"] == {"type": "integer", "minimum": 0, "exclusiveMinimum": True, "maximum": 100, "exclusiveMaximum": True}
     assert n["f"] == {"type": "number", "minimum": 0.5, "maximum": 2.5}
     s = {p["name"]: p["schema"] for p in doc["paths"]["/s/{slug}"]["get"]["parameters"]}
     assert s["slug"] == {"type": "string", "minLength": 2, "maxLength": 8, "pattern": "^[a-z-]+$"}

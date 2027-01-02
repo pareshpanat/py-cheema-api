@@ -213,10 +213,14 @@ class OAuthSignIn:
         self._secret = secret
         self._authenticate = authenticate
         self._load_user = load_user
+        if isinstance(scopes, str):
+            scopes = scopes.split()
         self.scopes: dict[str, str] = dict(scopes) if isinstance(scopes, Mapping) else {name: name for name in scopes}
-        self.audiences = tuple(audiences)
+        self.audiences = (audiences,) if isinstance(audiences, str) else tuple(audiences)
         if isinstance(redirect_hosts, str):
             redirect_hosts = [redirect_hosts]
+        if isinstance(redirect_schemes, str):
+            redirect_schemes = [redirect_schemes]
         self.redirect_hosts = {h.lower() for h in redirect_hosts}
         self.redirect_schemes = {s.lower().rstrip(":/") for s in redirect_schemes}
         if self.redirect_schemes & _UNSAFE_SCHEMES:
@@ -266,7 +270,7 @@ class OAuthSignIn:
         raw_body = Body(default=b"", media_type="application/octet-stream")
 
         async def oauth_metadata(req: Request):
-            return JSONResponse(self.metadata())
+            return JSONResponse(self.metadata(), encoders={})
 
         async def oauth_authorize(req: Request):
             return self._authorize_page(req)
@@ -353,6 +357,10 @@ class OAuthSignIn:
             return _oauth_error("invalid_redirect_uri", "redirect_uris must be loopback http, https on a host this server allows, or an allowed app scheme")
         name = data.get("client_name")
         name = name.strip()[:100] if isinstance(name, str) else ""
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:  # half a surrogate pair: no page could show it
+            name = ""
         issued = int(time.time())
         record = base64.urlsafe_b64encode(json.dumps({"r": uris, "n": name, "t": issued}, separators=(",", ":")).encode("utf-8")).rstrip(b"=")
         mac = base64.urlsafe_b64encode(hmac.new(self.derived_key("client"), record, hashlib.sha256).digest()).rstrip(b"=")
@@ -366,7 +374,7 @@ class OAuthSignIn:
         }
         if name:
             body["client_name"] = name
-        return JSONResponse(body, status=201, headers=list(_NO_STORE))
+        return JSONResponse(body, status=201, headers=list(_NO_STORE), encoders={})
 
     def _client(self, client_id: Any) -> Optional[dict[str, Any]]:
         if not isinstance(client_id, str) or client_id.count(".") != 2 or not client_id.startswith("cm1.") or not client_id.isascii():
@@ -508,7 +516,7 @@ class OAuthSignIn:
         code = secrets.token_urlsafe(32)
         await self.store.put(
             f"code:{_hash(code)}",
-            {"client": data["c"], "redirect": redirect_uri, "challenge": data["h"], "sub": subject, "claims": extra, "scope": granted, "family": secrets.token_urlsafe(16)},
+            {"client": data["c"], "redirect": redirect_uri, "challenge": data["h"], "sub": subject, "claims": extra, "scope": granted, "family": secrets.token_urlsafe(16), "resource": self.resource_url},
             self.code_ttl,
         )
         return self._redirect(redirect_uri, {"code": code, "state": data["s"]}, status=303, cookie=done)
@@ -552,18 +560,22 @@ class OAuthSignIn:
                 raise _TokenError("unsupported_grant_type", "use authorization_code, or refresh_token when one was issued")
         except _TokenError as exc:
             return _oauth_error(exc.error, exc.description)
-        return JSONResponse(body, headers=list(_NO_STORE))
+        return JSONResponse(body, headers=list(_NO_STORE), encoders={})
 
     async def _exchange_code(self, form: dict[str, str], client_id: str) -> dict[str, Any]:
         code = _hash(form.get("code", ""))
-        grant = await self.store.pop(f"code:{code}")
+        # Marked as used before it is taken, so of two requests at the same moment the second
+        # is always noticed.
+        grant = self._own(await self.store.get(f"code:{code}"), "code")
+        if grant is not None:
+            await self.store.put(f"used:{code}", {"family": grant["family"]}, self.refresh_ttl)
+            grant = await self.store.pop(f"code:{code}")
         if grant is None:
             used = await self.store.get(f"used:{code}")
             if used is not None:  # someone is replaying a code: end what it started
                 await self.store.put(f"revoked:{used['family']}", {}, self.refresh_ttl)
                 log_event("mcp.oauth_code_reused", level=40)
             raise _TokenError("invalid_grant", "the code is wrong, expired or already used")
-        await self.store.put(f"used:{code}", {"family": grant["family"]}, self.refresh_ttl)
         verifier = form.get("code_verifier", "")
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
         if not _VERIFIER.match(verifier) or not hmac.compare_digest(challenge, grant["challenge"]):
@@ -575,25 +587,34 @@ class OAuthSignIn:
             body["refresh_token"] = await self._refresh_token(grant, client_id, time.time() + self.refresh_ttl)
         return body
 
+    def _own(self, grant: Optional[dict[str, Any]], what: str) -> Optional[dict[str, Any]]:
+        """``grant``, unless another endpoint that shares this store made it. That one's is left
+        in place, and ones stored before they named their endpoint count as this one's."""
+        if grant is not None and grant.get("resource", self.resource_url) != self.resource_url:
+            raise _TokenError("invalid_grant", f"the {what} was issued for another MCP endpoint")
+        return grant
+
     async def _refresh_token(self, grant: dict[str, Any], client_id: str, expires: float) -> str:
         token = secrets.token_urlsafe(32)
         await self.store.put(
             f"refresh:{_hash(token)}",
-            {"client": client_id, "sub": grant["sub"], "scope": grant["scope"], "family": grant["family"], "expires": expires},
+            {"client": client_id, "sub": grant["sub"], "scope": grant["scope"], "family": grant["family"], "expires": expires, "resource": self.resource_url},
             max(1.0, expires - time.time()),
         )
         return token
 
     async def _refresh(self, form: dict[str, str], client_id: str) -> dict[str, Any]:
         digest = _hash(form.get("refresh_token", ""))
-        grant = await self.store.pop(f"refresh:{digest}")
+        grant = self._own(await self.store.get(f"refresh:{digest}"), "refresh token")
+        if grant is not None:
+            await self.store.put(f"rotated:{digest}", {"family": grant["family"]}, self.refresh_ttl)
+            grant = await self.store.pop(f"refresh:{digest}")
         if grant is None:
             used = await self.store.get(f"rotated:{digest}")
             if used is not None:  # an old token came back, so a copy may be in other hands
                 await self.store.put(f"revoked:{used['family']}", {}, self.refresh_ttl)
                 log_event("mcp.oauth_refresh_reused", level=40)
             raise _TokenError("invalid_grant", "the refresh token is wrong, expired or already used")
-        await self.store.put(f"rotated:{digest}", {"family": grant["family"]}, self.refresh_ttl)
         if await self.store.get(f"revoked:{grant['family']}") is not None:
             raise _TokenError("invalid_grant", "this sign-in was ended; sign in again")
         if grant["client"] != client_id:
@@ -647,7 +668,7 @@ def _b64json(value: dict[str, Any]) -> str:
 
 
 def _oauth_error(error: str, description: str) -> Response:
-    return JSONResponse({"error": error, "error_description": description}, status=400, headers=list(_NO_STORE))
+    return JSONResponse({"error": error, "error_description": description}, status=400, headers=list(_NO_STORE), encoders={})
 
 
 def _error_page(message: str) -> Response:

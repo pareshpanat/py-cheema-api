@@ -194,7 +194,7 @@ def test_openapi_route_metadata_extensions_and_transform():
     assert op["responses"]["200"]["description"] == "Item result"
     assert "examples" in op["requestBody"]["content"]["application/json"]
     assert "x-job-id" in op["responses"]["202"]["headers"]
-    assert "item.created" in doc["webhooks"]
+    assert "item.created" in doc["x-webhooks"]
     assert doc["x-company"]["team"] == "cheema"
     assert doc["info"]["x-transformed"] is True
     assert "x-cheema-websockets" in doc

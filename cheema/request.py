@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookies
 import json
 import math
+import re
+import sys
 import time
 from dataclasses import dataclass
 from tempfile import SpooledTemporaryFile
@@ -12,6 +15,8 @@ from urllib.parse import parse_qs
 from .errors import HTTPError
 
 MAX_QUERY_FIELDS = 2048
+# Multipart text that belongs to no field or file: what comes before the first part, and one part's headers.
+MAX_MULTIPART_HEADERS = 64 * 1024
 
 
 class State:
@@ -20,7 +25,8 @@ class State:
 
     def __getattr__(self, name: str):
         try:
-            return self._store[name]
+            # Not self._store: a copy being built has none yet, and would ask here for it forever.
+            return self.__dict__["_store"][name]
         except KeyError as exc:
             raise AttributeError(name) from exc
 
@@ -39,8 +45,124 @@ class State:
     def get(self, name: str, default: Any = None):
         return self._store.get(name, default)
 
+    def __copy__(self) -> "State":
+        other = State()
+        other._store.update(self._store)
+        return other
+
+
+def session_state(scope: dict) -> Optional[dict]:
+    """The session that ``SessionMiddleware`` loaded, shared by every copy of this scope.
+
+    A mounted app works on a copy, and so does the app behind some middleware, so a change marked
+    in the scope alone would never reach ``SessionMiddleware``. The scope's own ``cheema.session*``
+    keys are kept up to date for code that reads them, and a change written straight into them
+    counts too. ``None`` without ``SessionMiddleware``.
+    """
+    state = scope.get("cheema.session_state")
+    if state is None or "data" not in state:
+        return None
+    seen = scope.get("cheema.session_seen")
+    if seen is None or seen[0] != state["changes"]:
+        share_session(scope, state)  # changed through another copy
+        return state
+    now = (scope.get("cheema.session"), scope.get("cheema.session_dirty"), scope.get("cheema.session_clear"), scope.get("cheema.session_rotate"))
+    if now[0] is not seen[1] or now[1:] != seen[2:]:
+        state.update(data=now[0] if isinstance(now[0], dict) else {}, dirty=bool(now[1]), clear=bool(now[2]), rotate=bool(now[3]))
+        state["csrf_new"] = state["csrf_new"] and bool(now[1])
+        state["changes"] += 1
+        share_session(scope, state)
+    return state
+
+
+def share_session(scope: dict, state: dict) -> None:
+    """Write the shared session state into this scope's own keys."""
+    dirty = state["dirty"] or state["csrf_new"]
+    scope["cheema.session"] = state["data"]
+    scope["cheema.session_dirty"] = dirty
+    scope["cheema.session_clear"] = state["clear"]
+    scope["cheema.session_rotate"] = state["rotate"]
+    scope["cheema.session_seen"] = (state["changes"], state["data"], dirty, state["clear"], state["rotate"])
+
+
+def _change_session(scope: dict, data: dict, *, dirty: bool = True, clear: bool = False, rotate: Optional[bool] = None) -> None:
+    state = session_state(scope)
+    if state is not None:
+        state.update(data=data, dirty=dirty, clear=clear, csrf_new=state["csrf_new"] and not clear)
+        if rotate is not None:
+            state["rotate"] = rotate
+        state["changes"] += 1
+        share_session(scope, state)
+        return
+    scope["cheema.session"] = data
+    scope["cheema.session_dirty"] = dirty
+    scope["cheema.session_clear"] = clear
+    if rotate is not None:
+        scope["cheema.session_rotate"] = rotate
+
+
+def session_as_text(data: dict) -> Optional[str]:
+    """What a session holds, to see later whether it was changed. ``None`` if that can't be told."""
+    try:
+        return json.dumps(data, default=repr)
+    except Exception:  # whatever the repr() of something in it may raise
+        return None
+
+
+def note_csrf_read(scope: dict) -> None:
+    """Remember that this reply may hold the visitor's CSRF token, so no cache keeps it for others."""
+    state = scope.get("cheema.session_state")
+    if state is not None:
+        state["csrf_read"] = True
+
+
+_COOKIE_ESCAPE = re.compile(r"\\(?:([0-3][0-7][0-7])|(.))")
+
+
+def _cookie_value(raw: str) -> str:
+    """Undo the quotes and escapes of a value ``set_cookie()`` wrote, and only of such a value."""
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return raw
+    # Not http.cookies._unquote(), which takes seconds for a long value on older Python versions.
+    value = _COOKIE_ESCAPE.sub(lambda m: chr(int(m[1], 8)) if m[1] else m[2], raw[1:-1])
+    return value if http.cookies._quote(value) == raw else raw
+
+
+def _parse_cookies(lines: list[str]) -> Dict[str, str]:
+    """All cookies of a request. HTTP/2 clients may spread them over several ``Cookie`` lines."""
+    out: Dict[str, str] = {}
+    for token in "; ".join(lines).split(";"):
+        token = token.strip()
+        if not token or "=" not in token:
+            continue
+        k, v = token.split("=", 1)
+        out[k.strip()] = _cookie_value(v.strip())
+    return out
+
+
+_PARAM_MARK = re.compile(r'\\["\\]|[";]')
+
+
+def _split_params(value: str) -> list[str]:
+    """Split a header value at each ``;`` that isn't inside quotes."""
+    if '"' not in value or ("\\" not in value and not any(";" in text for text in value.split('"')[1::2])):
+        return value.split(";")
+    parts: list[str] = []
+    start, quoted = 0, False
+    for m in _PARAM_MARK.finditer(value):
+        mark = m.group()
+        if mark == '"':
+            quoted = not quoted
+        elif mark == ";" and not quoted:
+            parts.append(value[start : m.start()])
+            start = m.end()
+    if quoted:  # a quote that is never closed, such as a name that ends in a backslash
+        return value.split(";")
+    return [*parts, value[start:]]
+
+
 def _parse_content_type(value: str):
-    parts = [p.strip() for p in value.split(";") if p.strip()]
+    parts = [p.strip() for p in _split_params(value) if p.strip()]
     if not parts:
         return "", {}
     media_type = parts[0].lower()
@@ -53,7 +175,7 @@ def _parse_content_type(value: str):
     return media_type, params
 
 def _parse_disposition(value: str):
-    parts = [p.strip() for p in value.split(";") if p.strip()]
+    parts = [p.strip() for p in _split_params(value) if p.strip()]
     disp = parts[0].lower() if parts else ""
     params: dict[str, str] = {}
     for p in parts[1:]:
@@ -62,6 +184,22 @@ def _parse_disposition(value: str):
         k, v = p.split("=", 1)
         params[k.strip().lower()] = v.strip().strip('"')
     return disp, params
+
+def _scope_state(scope: dict) -> State:
+    state = scope.get("state")
+    if state is None:
+        state = State()
+        scope["state"] = state
+        return state
+    if isinstance(state, State):
+        return state
+    wrapped = State()
+    if isinstance(state, dict):
+        for k, v in state.items():
+            setattr(wrapped, str(k), v)
+    scope["state"] = wrapped
+    return wrapped
+
 
 @dataclass(slots=True)
 class UploadFile:
@@ -78,6 +216,7 @@ class UploadFile:
         self.file.close()
 
     def seek(self, offset: int):
+        """Move ``file`` to ``offset``, for code that reads ``file`` itself. ``read()`` always returns the whole file."""
         self.file.seek(offset)
 
     @property
@@ -104,6 +243,14 @@ class WebSocket:
 
     @property
     def path(self)->str: return self.scope["path"]
+
+    @property
+    def app(self):
+        return self.scope.get("app")
+
+    @property
+    def state(self) -> State:
+        return _scope_state(self.scope)
 
     @property
     def session(self) -> Dict[str, Any]:
@@ -152,16 +299,8 @@ class WebSocket:
     def cookies(self)->Dict[str,str]:
         if self._cookies is not None:
             return self._cookies
-        raw = self.headers.get("cookie", "")
-        out: Dict[str, str] = {}
-        for token in raw.split(";"):
-            token = token.strip()
-            if not token or "=" not in token:
-                continue
-            k, v = token.split("=", 1)
-            out[k.strip()] = v.strip()
-        self._cookies = out
-        return out
+        self._cookies = _parse_cookies(self.headers_multi.get("cookie", []))
+        return self._cookies
 
     @property
     def requested_subprotocols(self) -> list[str]:
@@ -178,11 +317,10 @@ class WebSocket:
         self._last_activity = time.monotonic()
 
     def select_subprotocol(self, allowed: list[str]) -> Optional[str]:
-        allowed_set = {x.strip().lower(): x for x in allowed}
+        allowed_set = {x.strip().lower() for x in allowed}
         for requested in self.requested_subprotocols:
-            match = allowed_set.get(requested.lower())
-            if match is not None:
-                return match
+            if requested.lower() in allowed_set:
+                return requested  # as the client wrote it: it refuses a spelling it didn't offer
         return None
 
     async def accept_subprotocol(self, allowed: list[str], fallback: Optional[str] = None):
@@ -235,7 +373,13 @@ class WebSocket:
         self.touch()
 
     async def send_json(self, data: Any):
-        await self.send_text(json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+        text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+        if not text.isascii():
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:  # half of a surrogate pair: only its JSON escape can be sent
+                text = json.dumps(data, separators=(",", ":"))
+        await self.send_text(text)
 
     async def send_ping(self, payload: str = "cheema:ping"):
         await self.send_text(payload)
@@ -251,15 +395,25 @@ class WebSocket:
             raise exc
 
     def start_heartbeat(self, *, interval: float = 20.0, idle_timeout: float = 60.0, ping_payload: str = "cheema:ping", close_code: int = 1001, close_reason: str = "Idle timeout"):
+        """Send ``ping_payload`` every ``interval`` seconds in a task, until the connection ends.
+
+        A ping counts as activity, like every message in or out, so ``idle_timeout`` closes only
+        a connection that was quiet for that long between two pings: it needs an ``interval``
+        longer than ``idle_timeout``. To close clients that send nothing, read with
+        ``receive_with_idle_timeout()``.
+        """
         async def _runner():
             while not self.closed:
                 await asyncio.sleep(float(interval))
                 if self.closed:
                     return
-                if idle_timeout > 0 and self.idle_seconds >= float(idle_timeout):
-                    await self.close(close_code, reason=close_reason)
+                try:
+                    if idle_timeout > 0 and self.idle_seconds >= float(idle_timeout):
+                        await self.close(close_code, reason=close_reason)
+                        return
+                    await self.send_ping(ping_payload)
+                except Exception:  # the client has gone; whoever reads from it is told
                     return
-                await self.send_ping(ping_payload)
         return asyncio.create_task(_runner())
 
     async def close(self, code: int = 1000, reason: Optional[str] = None):
@@ -314,9 +468,21 @@ def ws_close_reason(code: int) -> str:
 
 
 class ConnectionManager:
+    """The open WebSockets of this process, to send a message to all of them or to a group.
+
+    A broadcast goes to every client at the same time. One that hasn't taken a message after
+    ``send_timeout`` seconds is removed and its connection closed (1013).
+    """
+
+    send_timeout: float = 10.0
+    # How long a broadcast waits for its slowest clients before it leaves them to catch up on their own.
+    _patience: float = 1.0
+
     def __init__(self):
         self._connections: dict[int, WebSocket] = {}
         self._groups: dict[str, set[int]] = {}
+        self._behind: dict[int, asyncio.Task] = {}
+        self._closing: set[asyncio.Task] = set()
 
     def _key(self, ws: WebSocket) -> int:
         return id(ws)
@@ -384,24 +550,79 @@ class ConnectionManager:
             keys = list(self._connections.keys())
         else:
             keys = list(self._groups.get(group, set()))
-        stale: list[int] = []
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.send_timeout
+        # Python 3.12 can run a task right away, and a message that goes out at once then costs no more than before.
+        eager: dict[str, Any] = {"eager_start": True} if sys.version_info >= (3, 12) else {}
+        sends: dict[asyncio.Task, WebSocket] = {}
         for key in keys:
             if exclude_key is not None and key == exclude_key:
                 continue
             ws = self._connections.get(key)
-            if ws is None or ws.closed:
-                stale.append(key)
+            if ws is None:
                 continue
-            try:
-                value = sender(ws)
-                if asyncio.iscoroutine(value):
-                    await value
-            except Exception:
-                stale.append(key)
-        for key in stale:
-            ws = self._connections.get(key)
-            if ws is not None:
+            if ws.closed:
                 self.remove(ws)
+                continue
+            earlier = self._behind.get(key)
+            task = asyncio.Task(self._send_one(ws, sender, earlier), loop=loop, **eager)
+            if task.done():
+                continue
+            if earlier is None:
+                sends[task] = ws
+            else:  # still busy with an earlier message: this one waits its turn, and nobody waits for it
+                self._fall_behind(ws, task, deadline)
+        if not sends:
+            return
+        try:
+            _, slow = await asyncio.wait(sends, timeout=min(self._patience, self.send_timeout))
+        except BaseException:
+            for task in sends:
+                task.cancel()
+            raise
+        for task in slow:
+            self._fall_behind(sends[task], task, deadline)
+
+    async def _send_one(self, ws: WebSocket, sender, earlier: Optional[asyncio.Task]):
+        if earlier is not None:
+            await asyncio.wait([earlier])
+            if self._key(ws) not in self._connections:  # dropped, or gone, meanwhile
+                return
+        try:
+            value = sender(ws)
+            if asyncio.iscoroutine(value):
+                await value
+        except Exception:
+            self.remove(ws)
+
+    def _fall_behind(self, ws: WebSocket, task: asyncio.Task, deadline: float):
+        key = self._key(ws)
+        timer = asyncio.get_running_loop().call_at(deadline, self._drop, ws, task)
+        self._behind[key] = task
+
+        def done(_task: asyncio.Task):
+            timer.cancel()
+            if self._behind.get(key) is task:
+                del self._behind[key]
+
+        task.add_done_callback(done)
+
+    def _drop(self, ws: WebSocket, task: asyncio.Task):
+        if task.done():
+            return
+        self.remove(ws)
+        task.cancel()
+        closing = asyncio.ensure_future(self._close_slow(ws))
+        self._closing.add(closing)  # the event loop itself keeps no hold on a task
+        closing.add_done_callback(self._closing.discard)
+
+    async def _close_slow(self, ws: WebSocket):
+        try:
+            async with asyncio.timeout(self.send_timeout):  # this may wait for the client as well
+                await ws.close(1013, reason="Too slow")
+        except Exception:
+            pass
 
 def _origin_for_scope(scope: dict, host_header: Optional[str]) -> str:
     scheme = str(scope.get("scheme") or "http")
@@ -437,6 +658,7 @@ class Request:
     _cookies: Optional[Dict[str, str]] = None
     _form_multi: Optional[Dict[str, list[Any]]] = None
     multipart_limits: Optional[dict[str, int]] = None
+    _form_streamed: bool = False
 
     @property
     def method(self)->str: return self.scope["method"]
@@ -448,19 +670,7 @@ class Request:
 
     @property
     def state(self) -> State:
-        state = self.scope.get("state")
-        if state is None:
-            state = State()
-            self.scope["state"] = state
-            return state
-        if isinstance(state, State):
-            return state
-        wrapped = State()
-        if isinstance(state, dict):
-            for k, v in state.items():
-                setattr(wrapped, str(k), v)
-        self.scope["state"] = wrapped
-        return wrapped
+        return _scope_state(self.scope)
 
     @property
     def base_url(self) -> str:
@@ -486,7 +696,10 @@ class Request:
     @property
     def csrf_token(self)->Optional[str]:
         token = self.scope.get("cheema.csrf_token")
-        return str(token) if token is not None else None
+        if token is None:
+            return None
+        note_csrf_read(self.scope)
+        return str(token)
 
     @property
     def headers(self)->Dict[str,str]:
@@ -529,19 +742,16 @@ class Request:
     def cookies(self)->Dict[str,str]:
         if self._cookies is not None:
             return self._cookies
-        raw = self.headers.get("cookie", "")
-        out: Dict[str, str] = {}
-        for token in raw.split(";"):
-            token = token.strip()
-            if not token or "=" not in token:
-                continue
-            k, v = token.split("=", 1)
-            out[k.strip()] = v.strip()
-        self._cookies = out
-        return out
+        self._cookies = _parse_cookies(self.headers_multi.get("cookie", []))
+        return self._cookies
 
     @property
     def session(self) -> Dict[str, Any]:
+        state = session_state(self.scope)
+        if state is not None:
+            if state.get("look_for_changes") and "before" not in state:
+                state["before"] = session_as_text(state["data"])
+            return state["data"]
         data = self.scope.setdefault("cheema.session", {})
         if not isinstance(data, dict):
             data = {}
@@ -549,16 +759,12 @@ class Request:
         return data
 
     def set_session(self, data: Dict[str, Any]):
-        self.scope["cheema.session"] = dict(data)
-        self.scope["cheema.session_dirty"] = True
-        self.scope["cheema.session_clear"] = False
+        _change_session(self.scope, dict(data))
 
     def set_session_value(self, key: str, value: Any):
         data = self.session
         data[key] = value
-        self.scope["cheema.session"] = data
-        self.scope["cheema.session_dirty"] = True
-        self.scope["cheema.session_clear"] = False
+        _change_session(self.scope, data)
 
     def rotate_session(self):
         """Give this visitor a new session id and keep their session data. Call it when someone signs in.
@@ -569,21 +775,28 @@ class Request:
         Without a backend the cookie holds the data itself and is re-issued on every change, so
         this only makes sure it is sent again.
         """
-        self.scope["cheema.session"] = dict(self.session)
-        self.scope["cheema.session_dirty"] = True
-        self.scope["cheema.session_clear"] = False
-        self.scope["cheema.session_rotate"] = True
+        _change_session(self.scope, dict(self.session), rotate=True)
 
     def clear_session(self):
-        self.scope["cheema.session"] = {}
-        self.scope["cheema.session_dirty"] = False
-        self.scope["cheema.session_clear"] = True
-        self.scope["cheema.session_rotate"] = False
+        _change_session(self.scope, {}, dirty=False, clear=True, rotate=False)
 
-    async def stream(self, receive):
+    def _receiver(self, receive):
+        """What to read the body with: ``receive``, or the one the app is answering this request with."""
+        receive = receive or self.scope.get("cheema.receive")
+        if receive is None:
+            raise RuntimeError("the request body can't be read here without the ASGI receive function: pass it in")
+        if self._form_streamed:
+            raise RuntimeError(
+                "the request body was already read as a multipart form, which isn't kept: "
+                "call body() before the form is read, or use the form"
+            )
+        return receive
+
+    async def stream(self, receive=None):
         if self._body is not None:
             yield self._body
             return
+        receive = self._receiver(receive)
         chunks = []
         more = True
         while more:
@@ -600,7 +813,7 @@ class Request:
             more=bool(event.get("more_body", False))
         self._body=b"".join(chunks)
 
-    async def body(self, receive)->bytes:
+    async def body(self, receive=None)->bytes:
         if self._body is not None:
             return self._body
         chunks = []
@@ -610,7 +823,7 @@ class Request:
             self._body = b"".join(chunks)
         return self._body
 
-    async def json(self, receive):
+    async def json(self, receive=None):
         b=await self.body(receive)
         if not b:
             return None
@@ -629,7 +842,7 @@ class Request:
             return default
         return int(self.multipart_limits.get(key, default))
 
-    async def form_multi(self, receive)->Dict[str,list[Any]]:
+    async def form_multi(self, receive=None)->Dict[str,list[Any]]:
         if self._form_multi is not None:
             return self._form_multi
         content_type = self.headers.get("content-type", "")
@@ -667,18 +880,20 @@ class Request:
                 return {"type": "http.disconnect"}
             await self._parse_multipart_stream(chunks, out, boundary=boundary, max_fields=max_fields, max_file_size=max_file_size, max_part_size=max_part_size, spool_threshold=spool_threshold)
         else:
+            receive = self._receiver(receive)
+            self._form_streamed = True
             await self._parse_multipart_stream(self._iter_http_chunks(receive), out, boundary=boundary, max_fields=max_fields, max_file_size=max_file_size, max_part_size=max_part_size, spool_threshold=spool_threshold)
         self._form_multi = out
         return out
 
-    async def form(self, receive)->Dict[str, Any]:
+    async def form(self, receive=None)->Dict[str, Any]:
         multi = await self.form_multi(receive)
         out: Dict[str, Any] = {}
         for k, vals in multi.items():
             out[k] = vals if len(vals) > 1 else vals[0]
         return out
 
-    async def parse_payload(self, receive, *, media_type: Optional[str] = None):
+    async def parse_payload(self, receive=None, *, media_type: Optional[str] = None):
         content_type = media_type or self.headers.get("content-type", "")
         ctype, _ = _parse_content_type(content_type)
         if not ctype:
@@ -735,9 +950,14 @@ class Request:
             except StopIteration:
                 return None
 
+        def _too_long():
+            return HTTPError(413, "Multipart headers too large", {"max_header_size": MAX_MULTIPART_HEADERS})
+
         while True:
-            if delim in buffer:
-                start = buffer.index(delim)
+            start = buffer.find(delim)
+            if start > MAX_MULTIPART_HEADERS or (start < 0 and len(buffer) > MAX_MULTIPART_HEADERS + len(delim)):
+                raise _too_long()
+            if start >= 0:
                 buffer = buffer[start + len(delim):]
                 break
             nxt = await _next_chunk()
@@ -751,12 +971,16 @@ class Request:
             buffer = buffer[2:]
 
         while True:
-            while b"\r\n\r\n" not in buffer:
+            while (end := buffer.find(b"\r\n\r\n")) < 0:
+                if len(buffer) > MAX_MULTIPART_HEADERS + 3:
+                    raise _too_long()
                 nxt = await _next_chunk()
                 if nxt is None:
                     return
                 buffer += nxt
-            raw_headers, buffer = buffer.split(b"\r\n\r\n", 1)
+            if end > MAX_MULTIPART_HEADERS:
+                raise _too_long()
+            raw_headers, buffer = buffer[:end], buffer[end + 4:]
             headers: dict[str, str] = {}
             # Browsers send file names as UTF-8. Reading them that way is opt-in, since an app may
             # already decode the Latin-1 text it gets itself.
@@ -771,16 +995,13 @@ class Request:
                 except UnicodeDecodeError:
                     headers[key] = v.decode("latin1").strip()
             disp, disp_params = _parse_disposition(headers.get("content-disposition", ""))
-            if disp != "form-data":
-                return
-            name = disp_params.get("name")
-            if not name:
-                return
+            # A part without a name can't be given to anyone: it is read past, and the others kept.
+            name = disp_params.get("name") if disp == "form-data" else None
             field_count += 1
             if field_count > max_fields:
                 raise HTTPError(413, "Too many form fields", {"max_fields": max_fields})
 
-            filename = disp_params.get("filename")
+            filename = disp_params.get("filename") if name else None
             size = 0
             text_chunks: list[bytes] = []
             file_obj = SpooledTemporaryFile(max_size=spool_threshold, mode="w+b") if filename is not None else None
@@ -842,7 +1063,8 @@ class Request:
                 )
             else:
                 value = b"".join(text_chunks).decode("utf-8", "ignore")
-            out.setdefault(name, []).append(value)
+            if name:
+                out.setdefault(name, []).append(value)
 
             if not buffer.startswith(delim):
                 while not buffer.startswith(delim):
@@ -851,6 +1073,11 @@ class Request:
                         return
                     buffer += nxt
             buffer = buffer[len(delim):]
+            while len(buffer) < 2:  # whether this is the last boundary may come in the next chunk
+                nxt = await _next_chunk()
+                if nxt is None:
+                    return
+                buffer += nxt
             if buffer.startswith(b"--"):
                 return
             if buffer.startswith(b"\r\n"):

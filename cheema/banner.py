@@ -3,7 +3,8 @@
 ``Cheema(banner=...)`` takes:
 
 - ``None`` (the default): shown when the app is served by ``cheema run`` or ``cheema dev``
-  (they set ``CHEEMA_BANNER=1``), unless logs are JSON. ``CHEEMA_BANNER=0`` turns it off.
+  (they set ``CHEEMA_BANNER=1``), unless logs are JSON. ``CHEEMA_BANNER=0`` turns it off, and
+  ``CHEEMA_BANNER=always`` (what ``--banner`` sets) shows it with JSON logs too.
 - ``False``: never. ``True``: always, with the built-in banner.
 - a string: your own banner, or the path of a text file holding it.
 - a function taking the app and returning the text.
@@ -19,6 +20,8 @@ import platform
 import re
 import string
 from typing import Any
+
+from .logs import LOG_FORMATS
 
 __all__ = ["DEFAULT_BANNER", "render_banner", "should_show_banner"]
 
@@ -49,9 +52,9 @@ def should_show_banner(app: Any) -> bool:
     if setting is not None:
         return True
     env = os.environ.get("CHEEMA_BANNER", "").strip().lower()
-    if env not in _TRUE:
-        return False
-    return getattr(app, "log_format", None) != "json"
+    if env == "always":
+        return True
+    return env in _TRUE and str(getattr(app, "log_format", None)).lower() not in LOG_FORMATS
 
 
 def _values(app: Any) -> dict[str, str]:

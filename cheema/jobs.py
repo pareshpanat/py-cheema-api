@@ -5,10 +5,12 @@ import json
 import random
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Protocol
 
+from ._handlers import run_handler
 from .annotations import signature
 from .logs import log_event
 from .utils import call_callable
@@ -23,7 +25,10 @@ class RetryPolicy:
     jitter: float = 0.0
 
     def next_delay(self, attempt: int) -> float:
-        delay = float(self.base_delay) * (float(self.backoff) ** max(0, attempt - 1))
+        try:
+            delay = float(self.base_delay) * (float(self.backoff) ** max(0, attempt - 1))
+        except OverflowError:  # about 1,000 doublings: far past any cap
+            delay = float(self.max_delay) if self.base_delay > 0 else 0.0
         delay = min(delay, float(self.max_delay))
         if self.jitter > 0:
             delay = delay + random.uniform(0.0, float(self.jitter))
@@ -90,7 +95,18 @@ async def _call_job_handler(handler: Callable[..., Any], payload: Any, *, job: J
 
 
 class InMemoryJobQueue:
-    def __init__(self):
+    """Jobs in this process's memory, run by workers on its event loop.
+
+    The newest ``keep_finished`` succeeded jobs stay readable with ``get_job()``. Older ones are
+    forgotten with their idempotency keys, so a server that queues a job per request doesn't grow
+    without end; ``None`` keeps them all. Failed jobs are kept, so you can replay them.
+    """
+
+    def __init__(self, *, keep_finished: Optional[int] = 100_000):
+        if keep_finished is not None and keep_finished < 0:
+            raise ValueError("keep_finished can't be negative")
+        self.keep_finished = keep_finished
+        self._finished: deque[str] = deque()
         self._handlers: dict[str, Callable[..., Any]] = {}
         self._jobs: dict[str, JobRecord] = {}
         self._schedule: list[tuple[float, int, str]] = []
@@ -228,10 +244,11 @@ class InMemoryJobQueue:
             job.status = "running"
             job.attempts += 1
             job.updated_at = time.time()
-            job.result = await _call_job_handler(handler, job.payload, job=job, queue=self)
+            job.result = await run_handler(_call_job_handler(handler, job.payload, job=job, queue=self))
             job.status = "succeeded"
             job.error = None
             job.updated_at = time.time()
+            self._forget_oldest(job)
         except Exception as exc:
             can_retry = job.attempts <= int(job.retry_policy.max_retries)
             if can_retry:
@@ -251,17 +268,31 @@ class InMemoryJobQueue:
                 self._active_jobs = max(0, self._active_jobs - 1)
 
 
+    def _forget_oldest(self, done: JobRecord) -> None:
+        if self.keep_finished is None:
+            return
+        self._finished.append(done.id)
+        while len(self._finished) > self.keep_finished:
+            old = self._jobs.pop(self._finished.popleft(), None)
+            if old is not None and old.idempotency_key:
+                self._idempotency.pop(old.idempotency_key, None)
+
+
+def _as_datetime(run_at: datetime | float) -> datetime:
+    return run_at if isinstance(run_at, datetime) else datetime.fromtimestamp(float(run_at), timezone.utc)
+
+
 class CeleryQueueAdapter:
     def __init__(self, celery_app):
         self.celery_app = celery_app
 
-    async def enqueue(self, task_name: str, payload: Any = None, *, delay_seconds: float | None = None, run_at: datetime | None = None, idempotency_key: Optional[str] = None):
+    async def enqueue(self, task_name: str, payload: Any = None, *, delay_seconds: float | None = None, run_at: datetime | float | None = None, idempotency_key: Optional[str] = None):
         kwargs = {"payload": payload}
         options: dict[str, Any] = {}
         if delay_seconds is not None:
             options["countdown"] = float(delay_seconds)
         if run_at is not None:
-            options["eta"] = run_at
+            options["eta"] = _as_datetime(run_at)
         if idempotency_key:
             options["task_id"] = idempotency_key
         return await call_callable(self.celery_app.send_task, task_name, kwargs=kwargs, **options)
@@ -271,18 +302,20 @@ class RQQueueAdapter:
     def __init__(self, rq_queue):
         self.rq_queue = rq_queue
 
-    async def enqueue(self, func: Callable[..., Any], payload: Any = None, *, delay_seconds: float | None = None, run_at: datetime | None = None, idempotency_key: Optional[str] = None):
+    async def enqueue(self, func: Callable[..., Any], payload: Any = None, *, delay_seconds: float | None = None, run_at: datetime | float | None = None, idempotency_key: Optional[str] = None):
         call_kwargs: dict[str, Any] = {"func": func, "kwargs": {"payload": payload}}
         if idempotency_key:
             call_kwargs["job_id"] = idempotency_key
-        if run_at is not None:
-            call_kwargs["at_front"] = False
-            call_kwargs["enqueue_at"] = run_at
-        elif delay_seconds is not None:
-            call_kwargs["enqueue_in"] = float(delay_seconds)
+        later = float(delay_seconds or 0.0)
 
         def _invoke():
-            return self.rq_queue.enqueue_call(**call_kwargs)
+            if run_at is None and later <= 0:
+                return self.rq_queue.enqueue_call(**call_kwargs)
+            # RQ has methods of its own for these; its scheduler (``rq worker --with-scheduler``) runs them.
+            fn = call_kwargs.pop("func")
+            if run_at is not None:
+                return self.rq_queue.enqueue_at(_as_datetime(run_at), fn, **call_kwargs)
+            return self.rq_queue.enqueue_in(timedelta(seconds=later), fn, **call_kwargs)
 
         return await call_callable(_invoke)
 
@@ -292,12 +325,12 @@ class RedisQueueAdapter:
         self.redis_client = redis_client
         self.list_name = list_name
 
-    async def enqueue(self, job_name: str, payload: Any = None, *, delay_seconds: float | None = None, run_at: datetime | None = None, idempotency_key: Optional[str] = None):
+    async def enqueue(self, job_name: str, payload: Any = None, *, delay_seconds: float | None = None, run_at: datetime | float | None = None, idempotency_key: Optional[str] = None):
         body = {
             "job_name": job_name,
             "payload": payload,
             "delay_seconds": delay_seconds,
-            "run_at": run_at.isoformat() if isinstance(run_at, datetime) else None,
+            "run_at": None if run_at is None else _as_datetime(run_at).isoformat(),
             "idempotency_key": idempotency_key,
         }
         return await call_callable(self.redis_client.rpush, self.list_name, json.dumps(body, separators=(",", ":"), ensure_ascii=False))

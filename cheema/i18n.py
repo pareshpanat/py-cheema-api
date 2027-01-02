@@ -177,9 +177,12 @@ class Translations:
             lang = normalize_locale(lang)
             if lang in available:
                 return lang
-            base = lang.split("-")[0]
-            if base in available:
-                return base
+            parts = lang.split("-")
+            for length in range(len(parts) - 1, 0, -1):  # zh-Hant-TW, then zh-Hant, then zh
+                shorter = "-".join(parts[:length])
+                if shorter in available:
+                    return shorter
+            base = parts[0]
             for loc in available:
                 if loc.split("-")[0] == base:
                     return loc

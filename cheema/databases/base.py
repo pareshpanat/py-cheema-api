@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Optional, Protocol, runtime_checkable
 
@@ -67,6 +68,8 @@ class BaseDatabase:
     """
 
     kind = "database"
+    _lends = False  # whether _lend() does something: a second connection costs next to nothing
+    _detaches = False  # whether a result can be read while its connection serves others
 
     def __init__(self, *, name: str = "main", slow_query_ms: Optional[float] = None):
         self.name = name
@@ -74,6 +77,7 @@ class BaseDatabase:
         self.stats = DatabaseStats()
         self._hooks: list[QueryHook] = []
         self._connected = False
+        self._waiting = 0  # connections of requests that wait for one more
 
     # -- lifecycle --------------------------------------------------------------------------
     @property
@@ -102,8 +106,37 @@ class BaseDatabase:
         try:
             yield conn
         finally:
-            self.stats.in_use -= 1
-            await self._checkin(conn)
+            if getattr(conn, "_kept", False) is not True:  # otherwise it is given back later, with _release()
+                await self._release(conn)
+
+    @asynccontextmanager
+    async def _acquire_more(self, held: int) -> AsyncIterator[Any]:
+        """``acquire()`` for a request that has ``held`` connections already. When all of them belong to
+        requests that wait like this, nobody is left to give one back, so the last one gives up."""
+        async with AsyncExitStack() as stack:
+            self._waiting += held
+            try:
+                if self._waiting >= self._limit():
+                    raise self._none_free(0, "; the requests that have them all wait for another one: share one use_database() alias, or make the pool larger")
+                conn = await stack.enter_async_context(self.acquire())
+            finally:
+                self._waiting -= held
+            yield conn
+
+    async def _release(self, conn: Any) -> None:
+        self.stats.in_use -= 1
+        await self._checkin(conn)
+
+    def _unread(self, link: Any) -> bool:
+        """Whether a cursor of ``conn.raw`` still has rows to fetch, where ``_detaches`` says it never has."""
+        return False
+
+    def _all_taken(self) -> bool:
+        """Whether who asks for a connection now has to wait, where ``_lend()`` can change that."""
+        return False
+
+    async def _lend(self, link: Any) -> None:
+        """A streamed reply keeps ``link`` for as long as its client takes: put another one in its place."""
 
     async def ping(self) -> bool:
         if not self._connected:
@@ -116,6 +149,16 @@ class BaseDatabase:
 
     def info(self) -> dict[str, Any]:
         return {"backend": self.kind, "connected": self._connected, **self.stats.as_dict()}
+
+    def _limit(self) -> float:
+        """How many connections there can be."""
+        return getattr(self, "pool_size", math.inf)
+
+    def _none_free(self, timeout: Any, why: str = "") -> TimeoutError:
+        """The error for a request that waited in vain. It is answered like any timeout, so the log says why."""
+        message = f"no free connection in database {self.name!r} after {timeout}s{why}"
+        db_logger.warning("%s (%s in use)", message, self.stats.in_use, extra={"event": "db.pool_exhausted", "database": self.name})
+        return TimeoutError(message)
 
     # -- query bookkeeping ------------------------------------------------------------------
     def on_query(self, hook: QueryHook) -> QueryHook:

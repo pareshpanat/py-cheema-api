@@ -16,7 +16,8 @@ python -m cheema run main:app       # same, without the console script
 ```
 
 - The app argument is `module:attribute`; leave it out and `main.py`, `app.py` or `api.py` (attribute `app`) is used if it exists.
-- Options: `--host`, `--port`, `--workers`, `--log-level`, `--root-path`, `--proxy-headers/--no-proxy-headers`, `--app-dir`, `--factory`.
+- Options: `--host`, `--port`, `--workers`, `--log-level`, `--access-log/--no-access-log`, `--root-path`, `--proxy-headers/--no-proxy-headers`, `--app-dir`, `--factory`, `--profile`, `--banner/--no-banner`, `--production`.
+- `--root-path /api` is for a proxy that serves the app under `/api` and takes that off before it passes the request on. Write your routes without it (`/items`, not `/api/items`): URLs, redirects and the docs pages add it.
 - Reload is stdlib-only: a supervisor polls file changes and restarts the server process. Tune it with `--reload-dir`, `--reload-include` (default `*.py`), `--reload-exclude` and `--reload-interval` (seconds, default 0.5). If the app fails to start (for example a syntax error), the supervisor waits for the next change and tries again.
 - `--reload` can't be combined with `--workers`.
 - Running uvicorn directly (`uvicorn main:app`) still works the same as before.
@@ -45,7 +46,7 @@ python -m cheema run main:app       # same, without the console script
 - Keep the liveness probe on a route that doesn't touch the database, so a database outage doesn't restart every worker
 
 ## Observability deployment
-- Set `CHEEMA_LOG_FORMAT` to your log service's preset (`datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure`, `otel` or `json`) and run uvicorn with `--no-access-log` so each request is logged once
+- With `Cheema.from_env()`, set `CHEEMA_LOG_FORMAT` to your log service's preset (`datadog`, `newrelic`, `gelf`, `cloudwatch`, `gcp`, `azure`, `otel` or `json`); otherwise pass `Cheema(log_format=...)`. Run uvicorn or `cheema run` with `--no-access-log` so each request is logged once
 - Add `RequestIDMiddleware`
 - Configure structured log sink via hook
 - Enable metrics hooks and optional Prometheus endpoint

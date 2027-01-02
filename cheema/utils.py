@@ -24,7 +24,10 @@ async def run_sync(func, *args, **kwargs):
 async def call_callable(fn, *args, **kwargs):
     if is_async_callable(fn):
         return await fn(*args, **kwargs)
-    result = await run_sync(fn, *args, **kwargs)
+    if fn.__class__ is FunctionType and fn.__code__.co_flags & (inspect.CO_ASYNC_GENERATOR | inspect.CO_GENERATOR):
+        result = fn(*args, **kwargs)  # runs nothing yet, so it needs no thread, and no wait for a free one
+    else:
+        result = await run_sync(fn, *args, **kwargs)
     if inspect.isawaitable(result):
         return await result
     return result

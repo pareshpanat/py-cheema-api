@@ -76,9 +76,10 @@ From lowest to highest:
 3. `app-<profile>.toml`, one per active profile, in the order given
 4. Environment variables with the prefix (`APP_` by default)
 
-Before that, `.env` and then `.env.<profile>` are loaded into the environment. Variables that are
-already set win over both files, as with most dotenv loaders, so a real deploy
-environment always beats a file checked into the repo.
+Before that, `.env` and then `.env.<profile>` are loaded into the environment. The first file to set
+a variable wins, so `.env.<profile>` adds to `.env` and doesn't override it. Variables that are
+already set win over both files, as with most dotenv loaders, so a real deploy environment always
+beats a file checked into the repo.
 
 Active profiles come from `profiles=`, or else `CHEEMA_PROFILE` (which `.env` may set), as a comma
 or space separated list: `CHEEMA_PROFILE="prod,eu"`.
@@ -94,15 +95,18 @@ of the name is lowercased and `__` separates levels.
 | `APP_DATABASE__URL=...` | `database.url` |
 | `APP_DATABASE__POOL__SIZE=20` | `database.pool.size` |
 
-Values from the environment are strings; typed settings convert them. Pass `env_prefix=None` to
-turn this off.
+`APP_DATABASE__POOL_SIZE` also overrides a key written `pool-size`. Values from the environment are
+strings; typed settings convert them. Pass `env_prefix=None` to turn this off.
 
 ## Placeholders
 
-Strings may contain `${name}`. A dotted name that exists in the config (`${database.host}`) is
-used first, then an environment variable (`${DB_PASSWORD}`). `${NAME:-fallback}` gives a value
-for an unset or empty variable. An unknown name stops loading with a `ConfigError`, and so do
-placeholders that refer to each other in a loop.
+Strings may contain `${name}`. A dotted name that exists in the config (`${database.host}`) is used
+first, then an environment variable (`${DB_PASSWORD}`). `${NAME:-fallback}` gives a value for an
+unset or empty variable, and the fallback may hold placeholders itself: `${A:-${B:-x}}`. An unknown
+name stops loading with a `ConfigError`, and so do placeholders that refer to each other in a loop.
+
+Placeholders are filled in `APP_*` values too, so a password with `${` in it must go in another
+variable that the file refers to.
 
 ## The `.env` format
 
@@ -112,16 +116,17 @@ export CHEEMA_PROFILE=dev
 DB_PASSWORD='kept as is, no ${expansion}'
 GREETING="line one\nline two"          # escapes and ${VAR} work in double quotes
 CACHE_URL=redis://${REDIS_HOST:-localhost}:6379
+API_KEY=          # a comment after an empty value
 ```
 
-`load_dotenv(path=".env", override=False)` loads a file on its own, and `parse_dotenv(text)`
+`load_dotenv(path=".env", *, override=False)` loads a file on its own, and `parse_dotenv(text)`
 parses one without touching the environment.
 
 ## Typed settings
 
-`app.add_settings(cls, prefix, strict=False)` registers a settings class for the section at
-`prefix`. All registered classes are bound in the first startup step, named `settings`, so a
-wrong value stops the app before it takes traffic:
+`app.add_settings(cls, prefix="", *, strict=False)` registers a settings class for the section at
+`prefix`. All registered classes are bound in the first startup step, named `settings`, so a wrong
+value stops the app before it takes traffic:
 
 ```text
 invalid configuration:
@@ -130,7 +135,9 @@ invalid configuration:
   - database.pool.timout: not a setting of Pool
 ```
 
-`strict=True` also reports keys that the class doesn't have, in nested tables too, which catches typos.
+`strict=True` also reports keys that the class doesn't have, in nested tables too, which catches
+typos. For pydantic models it does the same, unless the model sets `extra` itself. An error never
+repeats the value of a secret.
 
 Handlers get the bound object with `use_settings(cls)`; other code calls `app.get_settings(cls)`.
 Both return the same object each time.

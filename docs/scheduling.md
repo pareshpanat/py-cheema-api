@@ -12,7 +12,7 @@ app = Cheema()
 async def refresh_rates():
     ...
 
-@app.cron("0 2 * * *", timezone="America/Phoenix")
+@app.cron("0 2 * * *", timezone="America/Phoenix", name="nightly")
 def nightly_report():          # plain functions run in a thread
     ...
 ```
@@ -47,6 +47,10 @@ async def prune_sessions(): ...
 `RedisLock` takes a `url`, a redis-py asyncio `client`, or a connected `RedisDatabase`
 (`RedisLock(database=redis_db)`, added with `app.add_database()` first). Keep a `SQLiteLock` file on
 a local disk, not a network drive.
+
+Several schedulers on one lock need different names (`Scheduler(name="mail")`), and several apps on
+one Redis different prefixes (`RedisLock(url, prefix="shop:scheduler")`). Otherwise jobs with equal
+names share their runs.
 
 Your own lock works too: anything with these two methods, such as a lock table in your database.
 
@@ -101,8 +105,8 @@ Five fields: minute, hour, day of month, month, day of week.
 | day of week | 0-6 from Sunday (7 is Sunday too) or `sun`-`sat` | `mon-fri`, `sat,sun` |
 
 `@hourly`, `@daily` (`@midnight`), `@weekly`, `@monthly` and `@yearly` (`@annually`) work too. As in
-classic cron, when both day fields are set a day matches either: `0 12 13 * fri` runs on the 13th and
-on every Friday.
+classic cron, when both day fields are set a day matches either: `0 12 13 * fri` runs on the 13th
+and on every Friday. `*` and `*/1` don't count as set; `*/2` does, unlike in some crons.
 
 Times are wall-clock times in `timezone`, UTC by default. Pass an IANA name such as
 `"America/Phoenix"`, `"local"` for the server's zone, or a `tzinfo`. On the day clocks go forward, a
@@ -112,7 +116,10 @@ happens twice runs once.
 ## Overlap, timeouts and late runs
 
 - **Overlap.** A job doesn't overlap itself by default: if its last run is still going on any worker
-  that shares the lock, the next slot is skipped and counted. Pass `overlap=True` to allow it.
+  that shares the lock, the next slot is skipped and counted. Pass `overlap=True` to allow it. A
+  worker that is killed during a run blocks the job for at most a minute. The lock is renewed on the
+  event loop, so an `async def` job must not block the loop for over a minute; use `def` for such
+  work.
 - **Timeouts.** `timeout=30` stops waiting after 30 seconds and records `timed_out`. An async job is
   cancelled; a plain function keeps running in its thread, because Python can't stop a thread.
 - **Late runs.** Runs that were due while the app was down aren't caught up. A run that starts more

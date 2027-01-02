@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from string import punctuation
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 _UNSET = object()
@@ -23,6 +26,61 @@ def _split_path_and_query(path: str, params: dict | None) -> tuple[str, bytes]:
                 pairs.append((k, v))
     qs = urlencode(pairs).encode("utf-8") if pairs else b""
     return clean_path, qs
+
+
+def _scope_path(path: str) -> dict[str, Any]:
+    """The path as a server puts it in the scope: decoded, and as it was sent."""
+    return {"path": unquote(path), "raw_path": quote(path, safe=punctuation).encode("ascii")}
+
+
+def _store_cookie(jar: dict[str, str], header: str) -> None:
+    """Keep or drop the cookie of one ``Set-Cookie`` header."""
+    pair, *attributes = header.split(";")
+    name, sep, value = pair.partition("=")
+    if not sep:
+        return
+    expired = value in ("", '""')
+    found = {k.strip().lower(): v.strip() for k, _, v in (a.partition("=") for a in attributes)}
+    try:
+        if "max-age" in found:
+            expired = expired or int(found["max-age"]) <= 0
+        elif "expires" in found:
+            expired = expired or parsedate_to_datetime(found["expires"]).timestamp() <= time.time()
+    except (TypeError, ValueError):
+        pass  # a browser ignores an attribute it can't read
+    if expired:
+        jar.pop(name, None)
+    else:
+        jar[name] = value
+
+
+def _redirected(response: TestResponse, method: str, path: str, sent: dict) -> tuple[str, str, dict] | None:
+    """The method, path and arguments of the request a redirect asks for, or ``None`` when there
+    is none, or when it leads to another site."""
+    location = response.headers.get("location")
+    if response.status_code not in (301, 302, 303, 307, 308) or not location:
+        return None
+    headers = sent["headers"] or {}
+    host = next((v for k, v in headers.items() if k.lower() == "host"), None)
+    url = urlsplit(urljoin(f"http://{host or 'testserver'}{path}", location))
+    if url.hostname not in {"testserver", "localhost", "127.0.0.1", urlsplit(f"//{host or ''}").hostname}:
+        return None
+    path = url.path + (f"?{url.query}" if url.query else "")
+    sent = {**sent, "params": None}
+    if response.status_code not in (307, 308) and method.upper() != "HEAD":
+        method = "GET"
+        sent.update(json_body=None, data=None, content=None, headers={k: v for k, v in headers.items() if k.lower() != "content-type"})
+    return method, path, sent
+
+
+def _multipart_request(sent: dict, files: Any) -> dict:
+    """The arguments of a request that carries ``files``."""
+    if files is None:
+        return sent
+    if sent["json_body"] is not None or sent["content"] is not None or (sent["data"] is not None and not isinstance(sent["data"], dict)):
+        raise TypeError("files= goes with a data= dict only")
+    content, content_type = _encode_multipart(sent["data"] or {}, files)
+    return {**sent, "data": None, "content": content, "headers": {**(sent["headers"] or {}), "content-type": content_type}}
 
 
 def _pop_json_alias(kwargs: dict) -> None:
@@ -174,23 +232,14 @@ class TestClient:
             if json_body is not None:
                 raise TypeError("pass either 'json' or 'json_body', not both")
             json_body = json
-        if files is not None:
-            if json_body is not None or content is not None or (data is not None and not isinstance(data, dict)):
-                raise TypeError("files= goes with a data= dict only")
-            content, content_type = _encode_multipart(data or {}, files)
-            data = None
-            headers = {**(headers or {}), "content-type": content_type}
-        response = self._run(self._request(method, path, headers=headers, params=params, json_body=json_body, data=data, content=content))
+        sent = _multipart_request({"headers": headers, "params": params, "json_body": json_body, "data": data, "content": content}, files)
+        response = self._run(self._request(method, path, **sent))
         for _ in range(10 if follow_redirects else 0):
-            location = response.headers.get("location")
-            if response.status_code not in (301, 302, 303, 307, 308) or not location:
+            following = _redirected(response, method, path, sent)
+            if following is None:
                 break
-            url = urlsplit(urljoin("http://testserver" + path, location))
-            path = url.path + (f"?{url.query}" if url.query else "")
-            if response.status_code not in (307, 308) and method.upper() != "HEAD":
-                method, json_body, data, content = "GET", None, None, None
-                headers = {k: v for k, v in (headers or {}).items() if k.lower() != "content-type"}
-            response = self._run(self._request(method, path, headers=headers, json_body=json_body, data=data, content=content))
+            method, path, sent = following
+            response = self._run(self._request(method, path, **sent))
         return response
 
     async def _request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, data=None, content: bytes | str | None = None) -> TestResponse:
@@ -221,7 +270,7 @@ class TestClient:
         scope = {
             "type": "http",
             "method": method.upper(),
-            "path": path,
+            **_scope_path(path),
             "query_string": qs,
             "headers": scope_headers,
         }
@@ -248,13 +297,7 @@ class TestClient:
             key = k.decode("latin1").lower()
             out_headers[key] = v.decode("latin1")
             if key == "set-cookie":
-                pair = out_headers[key].split(";", 1)[0]
-                if "=" in pair:
-                    ck, cv = pair.split("=", 1)
-                    if cv:
-                        self._cookies[ck] = cv
-                    else:
-                        self._cookies.pop(ck, None)
+                _store_cookie(self._cookies, out_headers[key])
         return TestResponse(status_code=int(start["status"]), headers=out_headers, content=body_bytes)
 
     def get(self, path: str, **kwargs):
@@ -328,6 +371,8 @@ class WebSocketTestSession:
         await self._from_app.put(msg)
 
     async def connect(self, *, timeout: float = 1.0):
+        if self.accepted:
+            return self  # websocket_connect() has connected; ``async with`` must not do it again
         await self._to_app.put({"type": "websocket.connect"})
         self._task = asyncio.create_task(self.app(self.scope, self._receive, self._send))
         while True:
@@ -474,26 +519,27 @@ class AsyncTestClient:
 
     def _update_cookie_jar(self, response_headers: list[tuple[bytes, bytes]]):
         for k, v in response_headers:
-            key = k.decode("latin1").lower()
-            if key != "set-cookie":
-                continue
-            raw = v.decode("latin1")
-            pair = raw.split(";", 1)[0]
-            if "=" not in pair:
-                continue
-            ck, cv = pair.split("=", 1)
-            if cv:
-                self._cookies[ck] = cv
-            else:
-                self._cookies.pop(ck, None)
+            if k.decode("latin1").lower() == "set-cookie":
+                _store_cookie(self._cookies, v.decode("latin1"))
 
-    async def request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, data=None, content: bytes | str | None = None, **extra) -> TestResponse:
+    async def request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, data=None, content: bytes | str | None = None, files: Any = None, follow_redirects: bool = False, **extra) -> TestResponse:
         if "json" in extra:
             if json_body is not None:
                 raise TypeError("pass either 'json' or 'json_body', not both")
             json_body = extra.pop("json")
         if extra:
             raise TypeError(f"request() got unexpected keyword arguments: {sorted(extra)}")
+        sent = _multipart_request({"headers": headers, "params": params, "json_body": json_body, "data": data, "content": content}, files)
+        response = await self._request(method, path, **sent)
+        for _ in range(10 if follow_redirects else 0):
+            following = _redirected(response, method, path, sent)
+            if following is None:
+                break
+            method, path, sent = following
+            response = await self._request(method, path, **sent)
+        return response
+
+    async def _request(self, method: str, path: str, *, headers: dict[str, str] | None = None, params: dict[str, str] | None = None, json_body=None, data=None, content: bytes | str | None = None) -> TestResponse:
         hdrs = {k.lower(): v for k, v in (headers or {}).items()}
         path, qs = _split_path_and_query(path, params)
         if json_body is not None:
@@ -518,7 +564,7 @@ class AsyncTestClient:
         scope = {
             "type": "http",
             "method": method.upper(),
-            "path": path,
+            **_scope_path(path),
             "query_string": qs,
             "headers": scope_headers,
         }
@@ -579,11 +625,12 @@ class AsyncTestClient:
         self._apply_cookie_jar(hdrs)
         if subprotocols:
             hdrs["sec-websocket-protocol"] = ",".join(subprotocols)
-        query_string = urlencode(params or {}, doseq=True).encode("utf-8")
+        path, query_string = _split_path_and_query(path, params)
         scope = {
             "type": "websocket",
-            "path": path,
+            **_scope_path(path),
             "query_string": query_string,
+            "subprotocols": list(subprotocols or []),
             "headers": [(k.encode("latin1"), v.encode("latin1")) for k, v in hdrs.items()],
         }
         session = WebSocketTestSession(self.app, scope)
@@ -696,7 +743,7 @@ class MCPTestClient:
             if out.get("method") == "notifications/progress" and progress is not None:
                 progress(out["params"])
 
-        lowered = {k.lower(): v for k, v in headers.items() if k.lower() not in ("accept", "host", "content-type", "content-length")}
+        lowered = {k.lower(): v for k, v in headers.items() if k.lower() not in ("accept", "content-type", "content-length")}
         status, raw = self.client._run(post(self.app, self.path, json.dumps(message).encode("utf-8"), lowered, on_message=on_message))
         try:
             body = json.loads(raw)
