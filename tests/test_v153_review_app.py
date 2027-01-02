@@ -136,6 +136,18 @@ def test_an_error_in_a_gate_or_an_exception_handler_is_shown_without_logging(cap
     assert client.get("/plain").status_code == 500
     assert capsys.readouterr().err == ""
 
+    app._redact_secrets = True
+    message = "password=hunter2hunter2"
+    app.exception_handler(ValueError)(lambda request, exc: {}[message])
+    assert client.get("/bad").status_code == 500
+    shown = capsys.readouterr().err
+    assert "KeyError" in shown and "hunter2" not in shown
+    with monkeypatch.context() as silenced:
+        silenced.setattr(logging.getLogger("cheema.error"), "disabled", True)
+        assert client.get("/bad").status_code == 500
+        assert capsys.readouterr().err == ""
+    app.exception_handler(ValueError)(broken)
+
     monkeypatch.setattr(logging.getLogger("cheema"), "handlers", [logging.StreamHandler()])
     assert client.get("/bad").status_code == 500
     assert capsys.readouterr().err.count("LookupError: handler is broken") == 1

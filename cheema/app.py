@@ -14,7 +14,7 @@ import traceback
 import types
 import warnings
 from collections import abc, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
@@ -87,6 +87,7 @@ from .gates import ask_gate, check_gate
 from .logs import (
     _NO_NAME,
     LoggingMiddleware,
+    _redact_text,
     configure_logging,
     error_logger,
     install_log_redaction,
@@ -2785,9 +2786,11 @@ class Cheema:
         if error_logger.isEnabledFor(40):
             method = req.scope.get("method") or "WS"
             error_logger.error("Unhandled %s in %s %s", type(exc).__name__, method, one_line(req.path), exc_info=(type(exc), exc, exc.__traceback__), extra={"route": req.scope.get("cheema.route")})
-        if req.scope.get("cheema.show_error") and not _reaches_a_handler(error_logger):
-            # Nobody would see what is wrong with an ``auth=`` gate or an exception handler.
-            traceback.print_exception(exc)
+            if req.scope.get("cheema.show_error") and not _reaches_a_handler(error_logger):
+                # Nobody would see what is wrong with an ``auth=`` gate or an exception handler.
+                text = "".join(traceback.format_exception(exc))
+                with suppress(Exception):  # a closed or missing stderr
+                    sys.stderr.write(_redact_text(text) if self._redact_secrets else text)
 
     async def _error_reply(self, req: Request, exc: Exception) -> Response:
         """The reply to an error. One that an exception handler raises itself is answered too."""
