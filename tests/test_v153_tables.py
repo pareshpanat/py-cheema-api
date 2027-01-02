@@ -4,6 +4,7 @@ import asyncio
 import collections
 import json
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -243,3 +244,33 @@ def test_half_a_surrogate_pair_does_not_break_a_stream():
 def test_table_columns_are_unchanged():
     assert table_columns(Relation2()) == ["a", "b"]
     assert table_columns(cursor()) == ["id", "salary", "name"]
+
+
+@pytest.mark.parametrize("cls", [CSVResponse, NDJSONResponse, JSONArrayResponse])
+def test_a_slow_plain_generator_lets_others_in_within_a_batch(cls):
+    made, turns = [], []
+
+    def rows():
+        for i in range(20):
+            time.sleep(0.01)
+            made.append(i)
+            yield {"i": i}
+
+    async def others():
+        while len(made) < 20:
+            turns.append(len(made))
+            await asyncio.sleep(0)
+
+    async def main():
+        sent = []
+
+        async def send(message):
+            if message.get("body"):
+                sent.append(message["body"])
+
+        await asyncio.gather(cls(rows()).send(send), others())
+        return sent
+
+    sent = asyncio.run(main())
+    assert sum(1 for made_by_then in turns if 0 < made_by_then < 20) >= 3
+    assert len(sent) <= 2  # still one batch

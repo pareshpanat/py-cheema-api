@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import inspect
 import io
@@ -19,6 +20,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from numbers import Number
+from time import perf_counter
 from typing import Any, AsyncIterator, Callable, Iterable, Optional, Sequence
 
 from .errors import HTTPError
@@ -53,6 +55,8 @@ _ACCEPT_TYPES = {
 }
 
 DEFAULT_BATCH_SIZE = 1000
+# How many seconds the rows of a list or a plain generator are made before others get a turn.
+_TURN = 0.02
 
 
 # ---------------------------------------------------------------- reading tables
@@ -188,8 +192,13 @@ async def iter_rows(data: Any, *, batch_size: int = DEFAULT_BATCH_SIZE) -> Async
         async for row in data:
             yield row
         return
+    since = perf_counter()
     for row in data:
         yield row
+        # A whole batch of a slow generator would hold up every other request.
+        if perf_counter() - since > _TURN:
+            await asyncio.sleep(0)
+            since = perf_counter()
 
 
 # A DataFrame marks a missing value with NaN, NaT or pd.NA, none of which JSON has.
