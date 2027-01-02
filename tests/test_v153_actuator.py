@@ -26,7 +26,7 @@ def test_a_blocking_check_times_out_and_holds_nothing_up():
         release.wait(5)
         return True
 
-    app = _checked({"slow": slow, "fine": lambda: True})
+    app = _checked({"slow": slow, "fine": lambda: True}, timeout=0.5)  # about 50 ticks, so a busy machine still gets 5
 
     async def scenario():
         async def call(path):
