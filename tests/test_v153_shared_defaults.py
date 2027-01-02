@@ -46,6 +46,20 @@ def test_what_the_app_means_to_share_stays_shared():
     assert seen[0] is seen[1]
 
 
+@pytest.mark.parametrize("table", [{}, {"by_id": {}}])
+def test_a_lookup_table_filled_at_startup_is_not_copied(table):
+    app = Cheema()
+
+    @app.get("/")
+    def handler(t: dict = table):
+        return t is table
+
+    client = TestClient(app)
+    assert client.get("/").json() is False
+    table.get("by_id", table).update({i: {"id": i} for i in range(2000)})
+    assert client.get("/").json() is True
+
+
 def test_a_body_default_may_hold_something_that_cannot_be_copied():
     lock = threading.Lock()
     app = Cheema()

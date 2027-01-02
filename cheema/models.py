@@ -319,7 +319,8 @@ def _is_large(value: Any) -> bool:
         else:
             inner = value if isinstance(value, (list, tuple, set, deque)) else ()
         found += len(inner)
-        waiting += inner
+        if found <= _LARGE_DEFAULT:
+            waiting += inner
     return found > _LARGE_DEFAULT
 
 
@@ -336,8 +337,9 @@ def default_copier(default: Any) -> Any:
     except Exception:  # something in it can't be copied
         return None
     if default.__class__ in (list, dict, set) and all(v.__class__ in _PLAIN for v in (default.values() if isinstance(default, dict) else default)):
-        return default.copy
-    return lambda: _copied(default)
+        return lambda: default.copy() if len(default) <= _LARGE_DEFAULT else default
+    # Asked again each time: a lookup table may be filled when the app starts.
+    return lambda: default if _is_large(default) else _copied(default)
 
 
 def _own_default(default: Any) -> Any:
