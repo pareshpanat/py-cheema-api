@@ -16,6 +16,10 @@ def test_a_cleanup_keeps_its_own_option():
             async with asyncio.timeout(timeout):
                 closed.append("pool")
 
+    class Producer:
+        def close(self, timeout=None):
+            closed.append(("producer", timeout))
+
     def close_all(*values):
         closed.append(len(values))
 
@@ -24,11 +28,12 @@ def test_a_cleanup_keeps_its_own_option():
 
     app = Cheema()
     app.add_state_resource("pool", Pool, cleanup=Pool.close)
+    app.add_state_resource("producer", Producer, cleanup=Producer.close)
     app.add_state_resource("all", lambda: 1, cleanup=close_all)
     app.add_state_resource("app", lambda: 1, cleanup=close_with_app)
     with TestClient(app):
         pass
-    assert closed == ["Cheema", 1, "pool"]
+    assert closed == ["Cheema", 1, ("producer", None), "pool"]
 
 
 def test_a_gate_with_two_optional_sign_ins_takes_either():
