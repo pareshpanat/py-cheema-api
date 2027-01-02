@@ -1,13 +1,15 @@
 """Defaults that are not copied for each request, and optional numbers that are left empty."""
 import enum
+import sys
 import threading
+from collections import deque
 from decimal import Decimal
 from typing import Any, Optional
 
 import pytest
 
 from cheema import Body, Cheema, Depends, Form, Query
-from cheema.models import Model
+from cheema.models import Model, default_copier
 from cheema.testing import TestClient
 
 
@@ -98,3 +100,78 @@ def test_an_optional_number_left_empty_in_a_form_is_accepted(annotation):
         assert tc.post("/", data={"top": ""}).json() == [""]
         assert tc.get("/?top=0").status_code == 422
         assert tc.get("/must?top=").status_code == 422
+
+
+def test_a_default_that_gets_a_connection_at_startup_still_works():
+    """Something that can't be copied may be put in it after the route was added."""
+    pool, seen = deque([[]]), []
+    app = Cheema()
+
+    @app.startup
+    def connect():
+        pool.append(threading.Lock())
+
+    @app.get("/")
+    def handler(pool: Any = pool):
+        seen.append(pool)
+        pool[0].append(1)
+        return [len(pool), len(pool[0])]
+
+    with TestClient(app) as client:
+        assert [client.get("/").json() for _ in range(2)] == [[2, 1], [2, 1]]
+    assert seen[0][1] is seen[1][1] is pool[1]
+
+
+def test_what_a_pydantic_default_holds():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Service:
+        calls = 0
+
+    class Options(pydantic.BaseModel):
+        model_config = {"extra": "allow"}
+        tags: list = []
+        rows: list = []
+        _service: Any = pydantic.PrivateAttr(default_factory=Service)
+        _seen: list = pydantic.PrivateAttr(default_factory=list)
+
+    default = Options(more=[])
+    app = Cheema()
+
+    @app.get("/")
+    def handler(options: Any = default):
+        options._service.calls += 1
+        for kept in (options.tags, options.more, options._seen):
+            kept.append(1)
+        return [options._service.calls, len(options.tags), len(options.more), len(options._seen), options is default]
+
+    with TestClient(app) as client:
+        assert [client.get("/").json() for _ in range(2)] == [[1, 1, 1, 1, False], [2, 1, 1, 1, False]]
+        default.rows.extend(range(1001))  # a lookup table by now: copying it would slow every request down
+        assert client.get("/").json()[-1] is True
+
+
+def test_a_default_that_another_thread_writes_to():
+    table = {"a": []}
+    make = default_copier(table)
+    stop = threading.Event()
+
+    def write():
+        n = 0
+        while not stop.is_set():
+            n += 1
+            table[n % 500] = [n]
+            if n % 500 == 0:
+                for key in range(500):
+                    table.pop(key, None)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        assert all("a" in make() for _ in range(2000))
+    finally:
+        stop.set()
+        writer.join()
+        sys.setswitchinterval(interval)

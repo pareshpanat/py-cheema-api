@@ -284,17 +284,26 @@ def _copied(value: Any) -> Any:
     if cls is list:
         return [_copied(v) for v in value]
     if cls is dict or cls is _ValidatedModel:
-        return cls((k, _copied(v)) for k, v in value.items())
+        return cls((k, _copied(v)) for k, v in list(value.items()))  # a list, as another thread may be adding to it
     if cls is set:
         return set(value)
     if cls is tuple:
         items = [_copied(v) for v in value]
         return value if all(a is b for a, b in zip(items, value)) else tuple(items)
     if isinstance(value, (list, dict, set, deque, bytearray)):
-        # A class of the app's own, such as ``class Store(dict)``, is an object it means to share.
-        return copy.deepcopy(value) if cls.__module__ in ("builtins", "collections") else value
+        if cls.__module__ not in ("builtins", "collections"):
+            return value  # a class of the app's own, such as ``class Store(dict)``, is an object it means to share
+        new = copy.copy(value)
+        if cls is not bytearray:
+            for k, v in list(new.items() if isinstance(new, dict) else enumerate(new)):
+                new[k] = _copied(v)
+        return new
     if is_pydantic_model_instance(value):
-        return copy.deepcopy(value)
+        new = copy.copy(value)
+        for held in (new.__dict__, new.__pydantic_extra__, new.__pydantic_private__):
+            for k, v in list((held or {}).items()):
+                held[k] = _copied(v)
+        return new
     if is_dataclass(value) and not isinstance(value, type):
         new = None
         for f in dataclass_fields(value):
@@ -316,6 +325,8 @@ def _is_large(value: Any) -> bool:
             inner = value.values()
         elif is_dataclass(value) and not isinstance(value, type):
             inner = [getattr(value, f.name, None) for f in dataclass_fields(value)]
+        elif is_pydantic_model_instance(value):
+            inner = value.__dict__.values()
         else:
             inner = value if isinstance(value, (list, tuple, set, deque)) else ()
         found += len(inner)
@@ -338,8 +349,15 @@ def default_copier(default: Any) -> Any:
         return None
     if default.__class__ in (list, dict, set) and all(v.__class__ in _PLAIN for v in (default.values() if isinstance(default, dict) else default)):
         return lambda: default.copy() if len(default) <= _LARGE_DEFAULT else default
-    # Asked again each time: a lookup table may be filled when the app starts.
-    return lambda: default if _is_large(default) else _copied(default)
+
+    def make() -> Any:
+        # Asked again each time: a lookup table may be filled when the app starts.
+        try:
+            return default if _is_large(default) else _copied(default)
+        except Exception:  # and may hold something by now that can't be copied
+            return default
+
+    return make
 
 
 def _own_default(default: Any) -> Any:
