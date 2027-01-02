@@ -1,6 +1,8 @@
 """What the fixes of the app, its gates and its replies must leave working."""
 import asyncio
 
+import pytest
+
 from cheema import Cheema, Depends, HTTPError
 from cheema.testing import TestClient
 
@@ -46,10 +48,17 @@ def test_a_gate_with_two_optional_sign_ins_takes_either():
     assert client.get("/sub/x").status_code == 403
 
 
-def test_a_gate_that_ignores_its_optional_sign_in_still_needs_one():
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize("nested", [True, False])
+def test_a_gate_that_ignores_its_optional_sign_in_still_needs_one(cache, nested):
     from cheema import basic_auth
 
-    def gate(login=Depends(basic_auth(auto_error=False))):
+    sign_in = basic_auth(auto_error=False)
+
+    async def user(login=Depends(sign_in, cache=cache)):
+        return login
+
+    def gate(login=Depends(user if nested else sign_in, cache=cache)):
         pass
 
     child = Cheema()

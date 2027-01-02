@@ -851,6 +851,13 @@ async def _open_in_thread(start: Callable[[], Any], stop: Callable[[], Any], cle
             cleanups.append(close)
         raise
 
+class DepCache(dict):
+    """What dependencies gave, and apart from that what those with ``cache=False`` gave."""
+
+    def __init__(self) -> None:
+        self.uncached: list[tuple[Any, Any]] = []
+
+
 async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str], validate_body_fn, body_param_name: Optional[str], body_param_names: Optional[set[str]], dep_cache:Dict[Callable,Any], dependency_overrides: Optional[dict[Callable[..., Any], Callable[..., Any]]] = None):
     out={}
     query_multi=req.query_params_multi  # even with no parameters: too many query fields is a 413
@@ -877,6 +884,8 @@ async def resolve_dependencies(specs, *, req, receive, path_param_names:set[str]
         _enforce_scopes(dep, val)
         if dep.cache:
             dep_cache[fn] = val
+        elif dep_cache.__class__ is DepCache:
+            dep_cache.uncached.append((fn, val))
         return val
 
     try:
@@ -950,6 +959,8 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             _enforce_scopes(default, dep_val)
             if default.cache:
                 dep_cache[dep_fn] = dep_val
+            elif dep_cache.__class__ is DepCache:
+                dep_cache.uncached.append((dep_fn, dep_val))
             kwargs[name] = dep_val
             continue
         try:

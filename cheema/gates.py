@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from .annotations import resolved_signature
 from .deps import (
+    DepCache,
     Depends,
     ParamSpec,
     _plan_parameter,
@@ -93,7 +94,7 @@ async def ask_gate(gate: Any, req: Request, *, on_loop: bool = False) -> Any:
     fn = gate_call(gate)
     plan = [ParamSpec("gate", "dep", None, gate, gate)] if isinstance(gate, Depends) else _plan(fn)
     cleanups: list[Any] = []
-    found: dict[Any, Any] = {}
+    found = DepCache()
     failed: Optional[BaseException] = None
     try:
         if plan is None:
@@ -132,7 +133,7 @@ async def ask_gate(gate: Any, req: Request, *, on_loop: bool = False) -> Any:
         raise TypeError(f"an auth= gate returned {type(value).__name__}, which says nothing about the caller")
     if value is None:
         # Of two optional sign-ins, a token or an API key, one is enough.
-        signed_in = [who is not None for call, who in found.items() if _is_sign_in(call)]
+        signed_in = [who is not None for call, who in (*found.items(), *found.uncached) if _is_sign_in(call)]
         if _is_sign_in(fn) or (signed_in and not any(signed_in)):
             return False
     return value
