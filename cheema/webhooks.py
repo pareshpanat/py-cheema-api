@@ -157,7 +157,9 @@ def verify_webhook(
     away a 401, and a delivery seen in the last ``tolerance`` seconds a 409. Deliveries are told
     apart by what the signature covers: ``webhook-id`` for Standard Webhooks, else the signature.
     An id that isn't signed (``X-GitHub-Delivery``, ``id_header``) is checked as well, so the same
-    id, or the same signed body under another id, is a repeat. The record of seen deliveries is
+    id, or the same signed body under another id, is a repeat. Only with ``id_header`` and
+    ``timestamp_header=""`` does the id alone count, as two genuine deliveries may have the same
+    body: whoever has seen one can then send it again under a new id. The record of seen deliveries is
     kept in memory per process; pass ``replay_cache=`` a cache backend that the workers share,
     such as one on Redis, to share it (``app.cache`` is in memory too unless you gave the app
     another). If the backend has ``add(key, value, ttl=...)``, storing only a new key and returning
