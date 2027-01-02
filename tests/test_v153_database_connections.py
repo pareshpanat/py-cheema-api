@@ -499,13 +499,13 @@ def test_postgres_commit_that_fails_after_a_loop_is_raised():
         db = server("postgres")
         await db.connect()
         async with db.acquire() as conn:
-            await conn.execute("DROP TABLE IF EXISTS p7_unique")
-            await conn.execute("CREATE TABLE p7_unique (n INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            await conn.execute("DROP TABLE IF EXISTS cheema_unique")
+            await conn.execute("CREATE TABLE cheema_unique (n INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)")
             with pytest.raises(Exception, match="duplicate key"):
                 async for _ in conn.iterate("SELECT generate_series(1, 2)"):
-                    await conn.execute("INSERT INTO p7_unique VALUES (1)")
-            assert await conn.fetch_val("SELECT count(*) FROM p7_unique") == 0
-            await conn.execute("DROP TABLE p7_unique")
+                    await conn.execute("INSERT INTO cheema_unique VALUES (1)")
+            assert await conn.fetch_val("SELECT count(*) FROM cheema_unique") == 0
+            await conn.execute("DROP TABLE cheema_unique")
         await db.close()
 
     run(main())

@@ -89,21 +89,21 @@ def test_sqlite_trigger_and_byte_order_mark_migrate(tmp_path):
 
 def test_mysql_statements_in_comments_and_quotes_run(tmp_path):
     db = server("mysql")
-    sql = "# don't\nCREATE TABLE p7_split (t VARCHAR(50)); /*!40000 INSERT INTO p7_split VALUES ('a') */; INSERT INTO p7_split VALUES ('it\\'s; ok');"
-    run(drop(db, "p7_split", "p7_split_mig"))
+    sql = "# don't\nCREATE TABLE cheema_split (t VARCHAR(50)); /*!40000 INSERT INTO cheema_split VALUES ('a') */; INSERT INTO cheema_split VALUES ('it\\'s; ok');"
+    run(drop(db, "cheema_split", "cheema_split_mig"))
     try:
-        assert run(Migrations(write(tmp_path, V1__a_sql=sql), database=db, table="p7_split_mig").migrate()) == [1]
+        assert run(Migrations(write(tmp_path, V1__a_sql=sql), database=db, table="cheema_split_mig").migrate()) == [1]
 
         async def rows():
             await db.connect()
             async with db.acquire() as conn:
-                out = await conn.fetch_all("SELECT t FROM p7_split ORDER BY t")
+                out = await conn.fetch_all("SELECT t FROM cheema_split ORDER BY t")
             await db.close()
             return [r["t"] for r in out]
 
         assert run(rows()) == ["a", "it's; ok"]
     finally:
-        run(drop(db, "p7_split", "p7_split_mig"))
+        run(drop(db, "cheema_split", "cheema_split_mig"))
 
 
 # --- versions and undo -------------------------------------------------------------------------
@@ -112,13 +112,13 @@ def test_mysql_statements_in_comments_and_quotes_run(tmp_path):
 @pytest.mark.parametrize("kind", ["sqlite", "mysql", "postgres"])
 def test_timestamp_versions(kind, tmp_path):
     db = SQLiteDatabase(str(tmp_path / "a.db")) if kind == "sqlite" else server(kind)
-    run(drop(db, "p7_mig"))
+    run(drop(db, "cheema_mig"))
     try:
-        migrations = Migrations(write(tmp_path, V20270101120000__a_sql="SELECT 1"), database=db, table="p7_mig")
+        migrations = Migrations(write(tmp_path, V20270101120000__a_sql="SELECT 1"), database=db, table="cheema_mig")
         assert run(migrations.migrate()) == [20270101120000]
         assert [r["state"] for r in run(migrations.status())] == ["applied"]
     finally:
-        run(drop(db, "p7_mig"))
+        run(drop(db, "cheema_mig"))
 
 
 def test_undo_has_its_own_no_transaction_line(tmp_path):
@@ -147,22 +147,22 @@ def test_postgres_index_built_concurrently_while_another_process_waits(tmp_path)
 
     folder = write(
         tmp_path,
-        V1__a_sql="CREATE TABLE p7_index (n INT)",
+        V1__a_sql="CREATE TABLE cheema_index (n INT)",
         V2__b_py="import asyncio\n\nasync def up(conn):\n    await asyncio.sleep(0.5)\n",
-        V3__i_sql="-- cheema:no-transaction\nCREATE INDEX CONCURRENTLY p7_i ON p7_index (n);",
-        U3__i_sql="-- cheema:no-transaction\nDROP INDEX CONCURRENTLY p7_i",
+        V3__i_sql="-- cheema:no-transaction\nCREATE INDEX CONCURRENTLY cheema_i ON cheema_index (n);",
+        U3__i_sql="-- cheema:no-transaction\nDROP INDEX CONCURRENTLY cheema_i",
     )
-    run(drop(db(), "p7_index", "p7_index_mig"))
+    run(drop(db(), "cheema_index", "cheema_index_mig"))
     try:
 
         async def both():
-            one, two = (Migrations(folder, database=db(), table="p7_index_mig") for _ in range(2))
+            one, two = (Migrations(folder, database=db(), table="cheema_index_mig") for _ in range(2))
             return await asyncio.wait_for(asyncio.gather(one.migrate(), two.migrate()), 10)
 
         assert sorted(run(both())) == [[], [1, 2, 3]]
-        assert run(Migrations(folder, database=db(), table="p7_index_mig").rollback()) == [3]
+        assert run(Migrations(folder, database=db(), table="cheema_index_mig").rollback()) == [3]
     finally:
-        run(drop(db(), "p7_index", "p7_index_mig"))
+        run(drop(db(), "cheema_index", "cheema_index_mig"))
 
 
 def test_no_migration_without_the_lock():
