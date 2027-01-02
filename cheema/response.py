@@ -609,13 +609,21 @@ async def stream_until_disconnect(
     clock = loop.time
     response._last_event = clock()
     stop = _server_stop_event() if linger else None
-    streaming = asyncio.ensure_future(response._stream(send))
+    sent = False
+
+    async def last_seen(message):
+        nonlocal sent
+        if message.get("type") == "http.response.body" and not message.get("more_body"):
+            sent = True  # from here on a server says "disconnect" though nobody has left
+        await send(message)
+
+    streaming = asyncio.ensure_future(response._stream(last_seen))
     watching = watch.start()
     stopping = asyncio.ensure_future(stop.wait()) if stop is not None else None
     cut: "asyncio.Future[None]" = loop.create_future()
     told = ended = False
     try:
-        while not streaming.done():
+        while not streaming.done() and not sent:
             left = watch.left
             if left and quiet and not told and abandoned is not None:
                 told = True

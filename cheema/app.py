@@ -3692,12 +3692,14 @@ class Cheema:
         watch: Optional[ClientWatch] = None
         sent = cut = False
 
-        async def last_seen(message):  # a subclass may also run its background task in send(), which isn't the stream
+        async def last_seen(message):
+            # What follows isn't the stream: a middleware's work after the last message, or the
+            # background task that a subclass runs in send(). A server says "disconnect" then too.
             nonlocal sent
-            await send(message)
             if message.get("type") == "http.response.body" and not message.get("more_body"):
                 sent = True
                 self._not_abandoned(entry)
+            await send(message)
 
         def stop() -> None:
             if not sent:

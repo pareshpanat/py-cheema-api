@@ -12,6 +12,7 @@ import cheema.app as app_module
 from cheema import (
     BackgroundTask,
     Cheema,
+    CSVResponse,
     EventSourceResponse,
     FileResponse,
     JSONResponse,
@@ -567,3 +568,68 @@ def test_many_streams_that_wait_for_their_content_finish_as_soon_as_with_a_clien
 
     assert asyncio.run(main()) < 3  # held up, each of the 3000 chunks would wait a good part of a second
     assert len(done) == 50
+
+
+class Server:
+    """``receive`` and ``send`` as a server has them: it says "disconnect" as soon as the reply is complete."""
+
+    def __init__(self):
+        self.complete = asyncio.Event()
+        self.body = [{"type": "http.request", "body": b"", "more_body": False}]
+        self.sent = b""
+
+    async def receive(self):
+        if self.body:
+            return self.body.pop()
+        await self.complete.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message):
+        self.sent += message.get("body", b"")
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            self.complete.set()
+
+
+@pytest.mark.parametrize("path, stops", [("/rows", None), ("/file", None), ("/busy", None), ("/stream", None), ("/stream", True), ("/events", True)])
+def test_work_of_a_middleware_after_the_last_message_is_not_cancelled(tmp_path, monkeypatch, path, stops):
+    monkeypatch.setattr(app_module, "_LOOK_AFTER", 0)
+    (tmp_path / "big.bin").write_bytes(b"\0" * 5_000_000)
+    app = Cheema(stop_streams_on_disconnect=stops)
+    db = SQLiteDatabase(":memory:")
+    app.add_database(db)
+    log: list = []
+
+    async def items():
+        for _ in range(3):
+            yield "x"
+            await asyncio.sleep(0.01)
+
+    @app.get("/rows")
+    async def rows(conn: Annotated[Any, use_database()]):
+        return CSVResponse(conn.iterate("SELECT 1 AS n"))
+
+    app.get("/file")(lambda: FileResponse(str(tmp_path / "big.bin")))
+    app.get("/busy")(lambda: StreamingResponse(bulkhead(2)(items)()))
+    app.get("/stream")(lambda: StreamingResponse(items()))
+    app.get("/events")(lambda: EventSourceResponse(items()))
+
+    async def audited(scope, receive, send):
+        async def record(message):
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                await asyncio.sleep(0.05)  # writes it down somewhere
+                log.append(path)
+
+        await app(scope, receive, record)
+
+    async def main():
+        await app._run_startup()
+        server = Server()
+        try:
+            await asyncio.wait_for(audited({"type": "http", "method": "GET", "path": path, "query_string": b"", "headers": []}, server.receive, server.send), 5)
+        finally:
+            await app._run_shutdown()
+        return server.sent
+
+    assert asyncio.run(main())
+    assert log == [path]
