@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import gc
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -339,3 +340,35 @@ def test_a_dependency_is_closed_when_the_timeout_comes_before_a_thread_is_free(l
             gc.enable()
 
     asyncio.run(main())
+
+
+def test_an_async_dependency_with_yield_needs_no_worker_thread():
+    """Else routes that are async all through, such as those of a database, wait for slow plain handlers."""
+    app = Cheema(request_timeout=2)
+    release = threading.Event()
+
+    async def connection():
+        yield "open"
+
+    @app.get("/slow")
+    def slow():
+        release.wait(5)
+        return "ok"
+
+    @app.get("/")
+    async def handler(conn=Depends(connection)):
+        return conn
+
+    async def main():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        async with AsyncTestClient(app) as client:
+            busy = asyncio.create_task(client.get("/slow"))
+            await asyncio.sleep(0.05)
+            try:
+                async with asyncio.timeout(1):
+                    return await client.get("/")
+            finally:
+                release.set()
+                await busy
+
+    assert asyncio.run(main()).text == "open"
