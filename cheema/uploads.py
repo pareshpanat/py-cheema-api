@@ -19,7 +19,6 @@ Standard library only. Problems answer 415 (type), 413 (size) or 422 (archive) a
 from __future__ import annotations
 
 import codecs
-import copy
 import io
 import os
 import re
@@ -203,21 +202,38 @@ def _unpack(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> Iterator[bytes]:
             while chunk := member.read(step):
                 yield chunk
         return
-    packed = copy.copy(info)
-    packed.compress_type = zipfile.ZIP_STORED
-    packed.file_size = info.compress_size
-    packed.CRC = None  # type: ignore[assignment]  # zipfile would check it against the packed bytes
-    with zf.open(packed) as member:
-        unpacker, data = _unpacker(info.compress_type, member)
-        while not unpacker.eof:
-            if unpacker.needs_input and not data:
-                data = member.read(step)
-                if not data:
-                    return
-            chunk = unpacker.decompress(data, step)
-            data = b""
-            if chunk:
-                yield chunk
+    with zf.open(info):  # nothing is read from it, but this checks the member's own header
+        pass
+    packed = _Packed(zf.fp, info)
+    unpacker, data = _unpacker(info.compress_type, packed)
+    while not unpacker.eof:
+        if unpacker.needs_input and not data:
+            data = packed.read(step)
+            if not data:
+                return
+        chunk = unpacker.decompress(data, step)
+        data = b""
+        if chunk:
+            yield chunk
+
+
+class _Packed:
+    """The bytes of a member as they stand in the archive."""
+
+    def __init__(self, file: Any, info: zipfile.ZipInfo):
+        file.seek(info.header_offset)
+        header = file.read(30)
+        # The header ends with the lengths of the name and the extra field, which follow it.
+        self._at = info.header_offset + 30 + int.from_bytes(header[26:28], "little") + int.from_bytes(header[28:30], "little")
+        self._left = info.compress_size
+        self._file = file
+
+    def read(self, size: int) -> bytes:
+        self._file.seek(self._at)
+        data = self._file.read(min(size, self._left))
+        self._at += len(data)
+        self._left -= len(data)
+        return data
 
 
 def _unpacker(method: int, member: Any) -> tuple[Any, bytes]:

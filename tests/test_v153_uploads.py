@@ -191,3 +191,20 @@ def test_safe_filename(name, safe):
 def test_safe_filename_may_be_longer_when_asked():
     assert safe_filename("x" * 400, max_length=300) == "x" * 300
     assert len(safe_filename("é" * 400, max_length=300).encode()) <= 300
+
+
+@pytest.mark.parametrize("method", METHODS[1:])
+def test_archives_pass_with_a_zipfile_that_trusts_only_what_it_read_itself(method, monkeypatch):
+    # Later Python versions compare a member's entry with its header in the archive when it is opened.
+    opened = zipfile.ZipFile.open
+
+    def strict(self, name, *args, **kwargs):
+        if isinstance(name, zipfile.ZipInfo):
+            assert name is self.getinfo(name.filename)
+        return opened(self, name, *args, **kwargs)
+
+    archive = make(("a.txt", b"hello" * 100), ("big.dat", random.Random(1).randbytes(300_000)), method=method)
+    monkeypatch.setattr(zipfile.ZipFile, "open", strict)
+    for source in (archive, b"#!/bin/sh\n" + archive):  # also with something in front, as in a self-extracting one
+        check_archive(source)
+    assert status(archive) == "application/zip"
