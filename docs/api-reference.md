@@ -113,6 +113,7 @@ Cheema(
     stop_streams_on_disconnect=False,
     resolve_later_response_models=True,
     validate_dependency_bodies=False,
+    validate_annotated=False,
     reject_unknown_results=False,
     strict_json=False,
     method_not_allowed=False,
@@ -348,6 +349,7 @@ Each of these can change how a working app answers, so each is off until you swi
 | `typed_params=True` | Query, path, header, cookie and form values typed `date`, `datetime`, `time`, `UUID`, `Decimal`, an `Enum`, `Literal`, `set` or `tuple` arrive as that type, and bad input gets `422`. `bytes = File()` gets the file's content. |
 | `dependency_cleanup=True` | Code after `yield` runs after a successful request, and the dependency sees the handler's error. An error there becomes the reply. A streamed body is sent before cleanup. What `@contextmanager` and `@asynccontextmanager` functions return is entered and exited. |
 | `validate_dependency_bodies=True` | A `Body()` parameter of a dependency is validated against its annotation. |
+| `validate_annotated=True` | `Annotated[...]` values of a JSON body are checked inside a list, dict or `Optional`, and on dataclass and `TypedDict` fields, the way a `Model` field is. Without it they are accepted as sent. It covers text, numbers, dates, UUIDs, enums, `Literal`, and lists, dicts or `\| None` of these. Not covered: models inside `Annotated`, anything inside a union of several types, `NewType`, `type` aliases, `ReadOnly`, `Any`, a `NotRequired` or `Required` list, dict or model such as `NotRequired[list[...]]`, `multiple_of` on these values, arguments of `@mcp.tool()` functions, replies, and query, header, cookie, form or path values. |
 | `reject_unknown_results=True` | Returning an object that would be sent as `<object at 0x...>` is a `500`. |
 | `strict_json=True` | `NaN` and `Infinity` are refused in JSON requests and written as `null` in replies. |
 | `method_not_allowed=True` | A wrong method gets `405` with `Allow`, not `404`. |
