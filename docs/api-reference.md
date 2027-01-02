@@ -126,6 +126,7 @@ Cheema(
     resolve_later_response_models=True,
     validate_dependency_bodies=False,
     validate_annotated=False,
+    self_healing_errors=False,
     reject_unknown_results=False,
     strict_json=False,
     method_not_allowed=False,
@@ -370,6 +371,42 @@ Methods:
 
 - `CheemaSettings.from_env(*, prefix="CHEEMA_")`
 - `to_cheema_kwargs()`
+
+### Retry guidance
+
+With `Cheema(self_healing_errors=True)` (or `CHEEMA_SELF_HEALING_ERRORS=true` with
+`CheemaSettings`), a refused request also says how to correct it. Requests that succeed are not
+affected.
+
+```json
+{"error": "Validation Error", "detail": {"errors": [...], "retry_guidance": [
+  {"location": ["body", "lines", 0, "qty"], "action": "change_value",
+   "constraint": {"type": "integer", "minimum": 1, "maximum": 10},
+   "hint": "Set `lines[0].qty` to an integer, at least 1, at most 10."}]}}
+```
+
+With `problem_details=True` the list is a member of the problem object itself.
+
+| `action` | When |
+|---|---|
+| `add_field`, `add_header` | something required is missing |
+| `change_type` | the wrong kind of value |
+| `change_value`, `change_length` | outside a limit, or refused by a validator of yours |
+| `choose_allowed` | an `Enum` or `Literal` value |
+| `use_format` | a date, time, UUID or decimal, or a body that isn't JSON |
+| `request_scope` | the token lacks a scope |
+
+`constraint` uses JSON Schema words and comes from the route's declared types. It is left out when
+there is nothing exact to say. Names in `hint` are the ones your code declares: a key the client
+chose, such as a `dict` entry, appears only in `location`. At most 50 entries are sent. A custom
+exception handler finds them in `request.scope["cheema.retry_guidance"]`.
+
+The hints tell a caller the limits and allowed values a route declares, also for a request that is
+refused before anyone signed in, as the API document would. Leave the setting off if those are
+private. A route with `include_in_schema=False` gets hints built from its error alone.
+
+`HTTPError(409, "Too early", retry_guidance=[...])` sends your own list, with or without the
+setting.
 
 ### Stricter options
 

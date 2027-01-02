@@ -150,6 +150,15 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
+### v2.0.0 (not released yet)
+
+**Added**
+
+- `Cheema(self_healing_errors=True)` adds `retry_guidance` to refused requests: where each problem
+  is, what to do and what the value has to be, so a program or an AI agent can correct the request.
+  `HTTPError(..., retry_guidance=[...])` sends your own. It is off by default.
+  [Retry guidance](docs/api-reference.md#retry-guidance).
+
 ### v1.5.3
 
 The last 1.5.x release. The features of all releases were tested again, most of them on running

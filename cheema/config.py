@@ -37,6 +37,7 @@ class CheemaSettings:
     log_format: Optional[str] = None
     log_level: str = "INFO"
     access_log: Optional[bool] = None
+    self_healing_errors: bool = False  # last, so that positional arguments keep their places
 
     @classmethod
     def from_env(cls, *, prefix: str = "CHEEMA_"):
@@ -68,6 +69,7 @@ class CheemaSettings:
             title=get("TITLE") or "py-cheema-api",
             version=get("VERSION") or "0.1.0",
             problem_details=_parse_bool(get("PROBLEM_DETAILS"), False),
+            self_healing_errors=_parse_bool(get("SELF_HEALING_ERRORS"), False),
             log_format=get("LOG_FORMAT") or None,
             log_level=get("LOG_LEVEL") or "INFO",
             access_log=None if get("ACCESS_LOG") in (None, "") else _parse_bool(get("ACCESS_LOG"), True),
@@ -91,6 +93,7 @@ class CheemaSettings:
             "title": self.title,
             "version": self.version,
             "problem_details": self.problem_details,
+            "self_healing_errors": self.self_healing_errors,
             "log_format": self.log_format,
             "log_level": self.log_level,
             "access_log": self.access_log,
