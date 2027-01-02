@@ -649,7 +649,9 @@ def _secret_name(name: str) -> bool:
 
 
 def _named_field(name: Any, value: Any) -> Any:
-    return _HIDDEN if isinstance(value, str) and value and isinstance(name, str) and _secret_name(name) else _plain_field(value)
+    # A list too: ``parse_qs()`` and a form with several values give ``{"password": ["..."]}``.
+    hide = isinstance(value, (str, bytes, list, tuple)) and value and isinstance(name, str) and _secret_name(name)
+    return _HIDDEN if hide else _plain_field(value)
 
 
 def _plain_field(value: Any) -> Any:
