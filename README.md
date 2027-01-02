@@ -150,25 +150,6 @@ Documentation: https://pycheemaapi.devconsole.org/
 
 ## What's New
 
-### v2.0.0 (not released yet)
-
-**Added**
-
-- `Cheema(validate_annotated=True)` checks `Annotated[...]` values of a JSON body inside a list,
-  dict or `Optional`, and on dataclass and `TypedDict` fields. Without it they are accepted as
-  sent, as in earlier releases. Turning it on refuses wrong values with a `422`, so try your clients
-  first. [What it covers](docs/api-reference.md#stricter-options).
-- `cheema security` and the production startup check warn about routes that take such values
-  without checking them (`annotated_not_validated`). It is a warning only.
-
-**Changed**
-
-- Numbers and text too odd to convert now get a `422` instead of a `500`: an integer too large for
-  a `float`, half of a surrogate pair for `bytes`, and on a model field a signaling NaN, or a NaN
-  against a `Decimal` limit. A custom handler for `OverflowError`, `ValueError` or
-  `decimal.InvalidOperation` no longer sees them, and a `response_model` float that a handler fills
-  with such a number answers `422`.
-
 ### v1.5.2
 
 JWT sign-in fixes. Upgrade if you use `jwt_auth`, `websocket_jwt_auth` or an `oauth2_*` helper
@@ -378,7 +359,7 @@ Fixes for things that went wrong without an error, and the features behind many 
 
 **Off until you switch them on**
 
-`typed_params`, `dependency_cleanup`, `validate_dependency_bodies`, `validate_annotated`, `reject_unknown_results`, `strict_json`, `method_not_allowed`, `require_content_type`, `response_model_from_annotation`, `utf8_filenames` (non-English upload file names) and `openapi_version="3.1.0"`. See [the API reference](docs/api-reference.md#stricter-options).
+`typed_params`, `dependency_cleanup`, `validate_dependency_bodies`, `reject_unknown_results`, `strict_json`, `method_not_allowed`, `require_content_type`, `response_model_from_annotation`, `utf8_filenames` (non-English upload file names) and `openapi_version="3.1.0"`. See [the API reference](docs/api-reference.md#stricter-options).
 
 #### Upgrading from 1.2.2
 

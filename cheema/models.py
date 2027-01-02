@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import math
 import re
 import types
 from contextvars import ContextVar
-from dataclasses import MISSING, dataclass, is_dataclass, replace
+from dataclasses import MISSING, dataclass, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -168,145 +167,6 @@ def _get_schema_by_alias(model_cls: type[Model]) -> bool:
 
 # Set while a single ``response_model`` validates a reply.
 _REPLY: ContextVar[bool] = ContextVar("cheema_reply_validation", default=False)
-# Set for each request to an app made with ``validate_annotated=True``.
-_CHECK_ANNOTATED: ContextVar[bool] = ContextVar("cheema_check_annotated", default=False)
-# Set while a union of several types is tried: which member takes a value decides what the
-# handler gets, so wrapped members are left to match as they always have.
-_IN_UNION: ContextVar[bool] = ContextVar("cheema_in_union", default=False)
-# Set by ``Request.parse_payload`` for a body that isn't JSON: a form, text or raw bytes.
-_TEXT_BODY: ContextVar[bool] = ContextVar("cheema_text_body", default=False)
-# Set while an ``Annotated`` value is being checked. A null inside it passes where ``None`` is allowed.
-_CHECKING: ContextVar[bool] = ContextVar("cheema_checking_annotated", default=False)
-_TEXT_SOURCES = frozenset({"query", "header", "cookie", "form", "path", "file"})
-
-# The types that hold one plain value.
-_PLAIN_TYPES = (str, int, float, bool, bytes, Decimal, datetime, date, time, UUID)
-
-
-def _is_plain(tp: Any, depth: int = 0) -> bool:
-    """A plain value, or a list, dict or ``| None`` of one: no model, dataclass, upload or union."""
-    if depth > 8:
-        return False
-    tp = _split_annotated(tp)[0]
-    if isinstance(tp, type):
-        if tp in _TYPE_VALIDATORS:
-            return False
-        return tp in _PLAIN_TYPES or issubclass(tp, Enum)
-    origin = get_origin(tp)
-    args = get_args(tp)
-    if origin is Literal:
-        return True
-    if origin is list:
-        return not args or _is_plain(args[0], depth + 1)
-    if origin is dict:
-        return len(args) != 2 or _is_plain(args[1], depth + 1)
-    members = [a for a in _union_args(tp) if a is not type(None)]
-    return len(members) == 1 and _is_plain(members[0], depth + 1)
-
-
-# What ``_plain_inside`` found for each ``Annotated`` type, so that a long list looks it up once.
-_PLAIN_INSIDE: dict[Any, Optional[tuple[Any, Optional[FieldInfo]]]] = {}
-
-
-def _plain_inside(tp: Any) -> Optional[tuple[Any, Optional[FieldInfo]]]:
-    """``(type, constraints)`` of an ``Annotated`` plain value, else ``None``."""
-    try:
-        return _PLAIN_INSIDE[tp]
-    except KeyError:
-        keep = len(_PLAIN_INSIDE) < 4096
-    except TypeError:  # it holds something unhashable
-        keep = False
-    inner, fi = _split_annotated(tp)
-    out = (inner, fi) if _is_plain(inner) else None
-    if keep:
-        _PLAIN_INSIDE[tp] = out
-    return out
-
-
-def _unqualified(tp: Any) -> Any:
-    """A typed dict key's type without ``Required`` or ``NotRequired``, on either side of ``Annotated``."""
-    if get_origin(tp) in (Required, NotRequired):
-        return get_args(tp)[0]
-    if get_origin(tp) is Annotated:
-        inner = get_args(tp)[0]
-        if get_origin(inner) in (Required, NotRequired):
-            return Annotated[(get_args(inner)[0], *tp.__metadata__)]
-    return tp
-
-
-def _key_type(hint: Any) -> Any:
-    """What ``validate_annotated=True`` checks a typed dict key against.
-
-    ``NotRequired[Annotated[...]]`` counts as ``Annotated[...]``. A ``NotRequired`` list or dict
-    is left as it is: checking it would mean building it anew, which can change what arrives.
-    """
-    bare = _unqualified(hint)
-    if bare is hint:
-        return hint
-    members = [a for a in _union_args(bare) if a is not type(None)]
-    leaf = members[0] if len(members) == 1 else bare
-    return bare if get_origin(leaf) is Annotated and _is_plain(leaf) else hint
-
-
-def unchecked_annotated(tp: Any, memo: Optional[dict[type, bool]] = None) -> bool:
-    """Whether ``validate_annotated=True`` checks something in a body of this type that isn't checked without it.
-
-    ``memo`` keeps what was found per class, for a caller that asks about many types.
-    """
-    memo = {} if memo is None else memo
-    seen: set[type] = set()
-    found = _unchecked_in(tp, seen, memo)
-    if not found:  # everything reachable was looked at
-        memo.update(dict.fromkeys(seen, False))
-    return found
-
-
-def _unchecked_in(tp: Any, seen: set[type], memo: dict[type, bool]) -> bool:
-    if get_origin(tp) is Annotated:
-        return _plain_inside(tp) is not None
-    union = _union_args(tp)
-    if union:
-        members = [a for a in union if a is not type(None)]
-        return len(members) == 1 and _unchecked_in(members[0], seen, memo)
-    if get_origin(tp) in (list, dict):
-        args = get_args(tp)
-        return bool(args) and _unchecked_in(args[-1], seen, memo)
-    if not isinstance(tp, type):
-        return False
-    if tp in memo:
-        return memo[tp]
-    if tp in seen:
-        return False
-    seen.add(tp)
-    if issubclass(tp, Model):  # a field's own ``Annotated`` is checked either way; what is inside it may not be
-        hints = [_split_annotated(hint)[0] for hint in _model_fields(tp).values()]
-    elif _is_typed_dict_class(tp):
-        hints = [_key_type(hint) for hint in class_annotations(tp).values()]
-    elif is_dataclass(tp):
-        annotations = inherited_annotations(tp)
-        hints = [annotations.get(f.name, f.type) for f in dataclass_fields(tp)]
-    else:
-        return False
-    found = any(_unchecked_in(hint, seen, memo) for hint in hints)
-    if found:
-        memo[tp] = True
-    return found
-
-
-def _check_annotated(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], loc: list[Any]) -> None:
-    """Refuse a value that doesn't fit the type inside ``Annotated``. The value stays as it was sent."""
-    union = _union_args(tp)
-    if val is None and type(None) in union:
-        return
-    if union:  # ``Annotated[int | None, field(gt=0)]``: the constraints are the int's
-        tp = next(a for a in union if a is not type(None))
-    if fi is not None and fi.multiple_of is not None:
-        fi = replace(fi, multiple_of=None)  # float rounding would refuse 0.3 as a multiple of 0.1
-    token = _CHECKING.set(True)
-    try:
-        validate_value(name, val, tp, fi, loc=loc)
-    finally:
-        _CHECKING.reset(token)
 
 
 def _is_class_var(annotation: Any) -> bool:
@@ -391,7 +251,6 @@ def type_validator(tp: type, *, mode: str = "after"):
         bucket = _TYPE_VALIDATORS.setdefault(tp, {"before": [], "after": []})
         bucket[mode].append(fn)
         _FAST_MODELS.clear()  # fast paths bypass type validators; rebuild lazily
-        _PLAIN_INSIDE.clear()  # a type with its own validator isn't a plain value
         return fn
 
     return deco
@@ -635,7 +494,6 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
         ge, le, gt, lt = (fi.ge, fi.le, fi.gt, fi.lt) if fi else (None, None, None, None)
         constrained = any(c is not None for c in (ge, le, gt, lt))
         is_int = tp is int
-        nan_raises = any(isinstance(c, Decimal) for c in (ge, le, gt, lt))  # comparing NaN with one does
 
         def num(v):
             c = v.__class__
@@ -647,13 +505,8 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
             elif c is bool or not isinstance(v, (int,) if is_int else (int, float)):
                 raise _Slow
             if not is_int:
-                try:
-                    v = float(v)
-                except OverflowError:
-                    raise _Slow from None
+                v = float(v)
             if constrained:
-                if nan_raises and v != v:
-                    raise _Slow
                 if (ge is not None and v < ge) or (le is not None and v > le) or (gt is not None and v <= gt) or (lt is not None and v >= lt):
                     raise _Slow
             return v
@@ -674,10 +527,7 @@ def _fast_node(tp: Any, fi: Optional[FieldInfo]):
             if isinstance(v, bytes):
                 return v
             if isinstance(v, str):
-                try:
-                    return v.encode("utf-8")
-                except UnicodeEncodeError:
-                    raise _Slow from None
+                return v.encode("utf-8")
             raise _Slow
 
         return by
@@ -897,25 +747,6 @@ def compile_type_validator(tp: Any):
     return validate
 
 
-def _nan_refused(bounds: tuple[Any, ...]) -> bool:
-    """A NaN can't be compared with a ``Decimal`` limit. Inside ``Annotated`` no limit takes it."""
-    if any(isinstance(bound, Decimal) for bound in bounds):
-        return True
-    return _CHECKING.get() and any(bound is not None for bound in bounds)
-
-
-def _exact(bound: Any) -> Any:
-    """A float limit as the decimal it was written as: 0.1, not 0.1000000000000000055."""
-    return Decimal(str(bound)) if isinstance(bound, float) and math.isfinite(bound) else bound
-
-
-def _divides(val: int, step: Any) -> bool:
-    try:
-        return (val % step) == 0
-    except OverflowError:  # too large to divide by a float
-        return False
-
-
 def _validate_literal(val: Any, tp: Any, loc: list[Any]):
     allowed = get_args(tp)
     if val not in allowed:
@@ -978,15 +809,6 @@ def _validate_union(val: Any, tp: Any, loc: list[Any], fi: Optional[FieldInfo] =
 
 def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc: Optional[list[Any]] = None):
     path = list(loc or [name])
-    # ``Annotated[int, ...]`` inside a list, dict or ``Optional``, or on a dataclass or typed dict
-    # field, isn't checked unless the app asks with ``validate_annotated=True``: checking it by default
-    # would start refusing requests that are accepted today. It covers plain values in a JSON body, and
-    # hands them on as sent. Replies, text values and unions of several types are left as they are.
-    if _CHECK_ANNOTATED.get() and get_origin(tp) is Annotated and not (_REPLY.get() or _IN_UNION.get() or _TEXT_BODY.get() or path[0] in _TEXT_SOURCES):
-        wrapped = _plain_inside(tp)
-        if wrapped is not None:
-            _check_annotated(name, val, wrapped[0], fi or wrapped[1], path)
-            return val
     if isinstance(tp, type):
         typed = _TYPE_VALIDATORS.get(tp)
         if typed:
@@ -1010,21 +832,8 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
 
     origin = get_origin(tp)
     args = get_args(tp)
-    union = _union_args(tp)
-    if union:
-        if not _CHECK_ANNOTATED.get():
-            return _validate_union(val, tp, path, fi=fi)
-        members = [a for a in union if a is not type(None)]
-        if len(members) == 1:
-            # ``Optional[Annotated[int, ...]]`` takes null, as it did while the int went unchecked.
-            if val is None and len(union) > 1 and (_CHECKING.get() or get_origin(members[0]) is Annotated):
-                return None
-            return _validate_union(val, tp, path, fi=fi)
-        token = _IN_UNION.set(True)
-        try:
-            return _validate_union(val, tp, path, fi=fi)
-        finally:
-            _IN_UNION.reset(token)
+    if _union_args(tp):
+        return _validate_union(val, tp, path, fi=fi)
     if origin is Literal:
         return _validate_literal(val, tp, path)
     if origin is list:
@@ -1074,10 +883,7 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
         if isinstance(val, bytes):
             return val
         if isinstance(val, str):
-            try:
-                return val.encode("utf-8")
-            except UnicodeEncodeError:  # half of a surrogate pair
-                pass
+            return val.encode("utf-8")
         _validation_error(path, "Input should be bytes", "type_error.bytes")
 
     if tp is int:
@@ -1092,7 +898,7 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
                 _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
             if fi.lt is not None and val >= fi.lt:
                 _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
-            if fi.multiple_of is not None and not _divides(val, fi.multiple_of):
+            if fi.multiple_of is not None and (val % fi.multiple_of) != 0:
                 _validation_error(path, "Value is not a multiple", "value_error.number.multiple_of", {"multiple_of": fi.multiple_of})
         out = val
         if isinstance(tp, type):
@@ -1108,23 +914,15 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
     if tp is float:
         if not isinstance(val, (int, float)) or isinstance(val, bool):
             _validation_error(path, "Input should be a valid number", "type_error.number")
-        try:
-            num = float(val)
-        except OverflowError:
-            _validation_error(path, "Input should be a valid number", "type_error.number")
+        num = float(val)
         if fi:
-            ge, le, gt, lt = fi.ge, fi.le, fi.gt, fi.lt
-            if num != num and _nan_refused((ge, le, gt, lt)):
-                _validation_error(path, "Input should be a valid number", "type_error.number")
-            if _CHECKING.get():  # 0.1 is within a limit of Decimal("0.1")
-                ge, le, gt, lt = (float(b) if isinstance(b, Decimal) else b for b in (ge, le, gt, lt))
-            if ge is not None and num < ge:
+            if fi.ge is not None and num < fi.ge:
                 _validation_error(path, "Value too small", "value_error.number.not_ge", {"ge": fi.ge})
-            if le is not None and num > le:
+            if fi.le is not None and num > fi.le:
                 _validation_error(path, "Value too large", "value_error.number.not_le", {"le": fi.le})
-            if gt is not None and num <= gt:
+            if fi.gt is not None and num <= fi.gt:
                 _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
-            if lt is not None and num >= lt:
+            if fi.lt is not None and num >= fi.lt:
                 _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
             if fi.multiple_of is not None and (num / fi.multiple_of) % 1 != 0:
                 _validation_error(path, "Value is not a multiple", "value_error.number.multiple_of", {"multiple_of": fi.multiple_of})
@@ -1145,23 +943,14 @@ def validate_value(name: str, val: Any, tp: Any, fi: Optional[FieldInfo], *, loc
         except (InvalidOperation, ValueError):
             _validation_error(path, "Input should be a valid decimal", "type_error.decimal")
         if fi:
-            try:
-                num = float(dec)
-            except (ValueError, OverflowError):  # a signaling NaN
-                _validation_error(path, "Input should be a valid decimal", "type_error.decimal")
-            ge, le, gt, lt = fi.ge, fi.le, fi.gt, fi.lt
-            if dec.is_nan() and _nan_refused((ge, le, gt, lt)):
-                _validation_error(path, "Input should be a valid decimal", "type_error.decimal")
-            if _CHECKING.get() and dec.is_finite():  # exactly: as floats, "0.1" would be above Decimal("0.1")
-                num = dec
-                ge, le, gt, lt = (_exact(bound) for bound in (ge, le, gt, lt))
-            if ge is not None and num < ge:
+            num = float(dec)
+            if fi.ge is not None and num < fi.ge:
                 _validation_error(path, "Value too small", "value_error.number.not_ge", {"ge": fi.ge})
-            if le is not None and num > le:
+            if fi.le is not None and num > fi.le:
                 _validation_error(path, "Value too large", "value_error.number.not_le", {"le": fi.le})
-            if gt is not None and num <= gt:
+            if fi.gt is not None and num <= fi.gt:
                 _validation_error(path, "Value too small", "value_error.number.not_gt", {"gt": fi.gt})
-            if lt is not None and num >= lt:
+            if fi.lt is not None and num >= fi.lt:
                 _validation_error(path, "Value too large", "value_error.number.not_lt", {"lt": fi.lt})
         out = dec
         if isinstance(tp, type):
@@ -1444,8 +1233,6 @@ def _validate_typed_dict(val: Any, tp: Any, loc: list[Any]):
             if k in required:
                 _validation_error([*loc, k], "Field required", "value_error.missing")
             continue
-        if _CHECK_ANNOTATED.get() and not (_REPLY.get() or _IN_UNION.get() or _TEXT_BODY.get() or loc[0] in _TEXT_SOURCES):
-            ann = _key_type(ann)
         out[k] = validate_value(k, val[k], ann, None, loc=[*loc, k])
     return out
 
@@ -1474,11 +1261,7 @@ def _validate_dataclass(val: Any, tp: Any, loc: list[Any]):
                 kwargs[f.name] = f.default_factory()
                 continue
             _validation_error([*loc, f.name], "Field required", "value_error.missing")
-        hint = hints.get(f.name, f.type)
-        if val[f.name] is None and f.default is None and get_origin(hint) is Annotated:
-            kwargs[f.name] = None  # null for ``Annotated[int, ...] = None`` says "no value"
-            continue
-        kwargs[f.name] = validate_value(f.name, val[f.name], hint, None, loc=[*loc, f.name])
+        kwargs[f.name] = validate_value(f.name, val[f.name], hints.get(f.name, f.type), None, loc=[*loc, f.name])
     return tp(**kwargs)
 
 
