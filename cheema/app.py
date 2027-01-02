@@ -14,7 +14,7 @@ import traceback
 import types
 import warnings
 from collections import abc, deque
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
@@ -29,6 +29,7 @@ from typing import (
     Optional,
     TypedDict,
     Union,
+    cast,
     get_args,
     get_origin,
 )
@@ -125,6 +126,7 @@ from .request import Request, State, WebSocket
 from .resilience import holds_slot
 from .response import (
     APP_ENCODERS,
+    ClientWatch,
     EventSourceResponse,
     FileResponse,
     HTMLResponse,
@@ -135,6 +137,7 @@ from .response import (
     StreamingResponse,
     TextResponse,
     _find_encoder,
+    close_content,
     stream_until_disconnect,
 )
 from .response_filter import (
@@ -382,8 +385,61 @@ def _object_validator(validator: Callable[..., Any]) -> Callable[..., Any]:
     return check
 
 
-async def _disconnected() -> dict[str, Any]:
-    return {"type": "http.disconnect"}
+# How long a stream runs before the app looks whether its client is still there.
+_LOOK_AFTER = 0.25
+# From what size on the app watches whether the client of a file is still there.
+_BIG_FILE = 1_000_000
+# How many streams may run on after their clients have left, if ``max_concurrency`` is less.
+_MIN_ABANDONED = 100
+# How long one may that keeps a database connection.
+_KEEPS_CONNECTION = 30.0
+
+
+class _Abandoned:
+    """A stream that runs on after its client has left."""
+
+    __slots__ = ("loop", "stop", "timer")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, stop: Callable[[], None]):
+        self.loop = loop
+        self.stop = stop
+        self.timer: Optional[asyncio.TimerHandle] = None
+
+
+class _Slot:
+    """One of the app's ``max_concurrency`` request slots, given back once."""
+
+    __slots__ = ("_sem",)
+
+    def __init__(self, sem: asyncio.Semaphore):
+        self._sem: Optional[asyncio.Semaphore] = sem
+
+    def release(self) -> None:
+        sem, self._sem = self._sem, None
+        if sem is not None:
+            sem.release()
+
+
+def _pace(running: Any, plain: bool) -> Callable[[], Any]:
+    """What a stream without a client waits on after each chunk. Nothing slows its sending any more,
+    so content that never waits would take all the time there is: together they get about a quarter.
+    ``plain`` is content that isn't async, so all the time it takes is taken from others."""
+    since = time.perf_counter()
+    owed = 0.0
+
+    async def pace() -> None:
+        nonlocal since, owed
+        took = time.perf_counter() - since
+        owed = owed + 3 * took * max(len(running), 1) if plain or took < 0.005 else 0.0
+        if owed > 0.005:
+            pause, owed = owed, 0.0
+            await asyncio.sleep(pause)
+        else:
+            await asyncio.sleep(0)
+        since = time.perf_counter()
+
+    return pace
+
 
 def _stream_item(annotation: Any) -> Any:
     """``Item`` from ``AsyncIterator[Item]`` and the like, else ``None``."""
@@ -759,7 +815,7 @@ def _wraps_an_app(mw: Any) -> bool:
 
 
 class Cheema:
-    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: bool = False, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False):
+    def __init__(self, *, request_timeout:float=10.0, max_body_bytes:int=1_000_000, max_concurrency:int=200, title:str="py-cheema-api", version:str="0.1.0", multipart_max_fields:int=1000, multipart_max_file_size:int=10_000_000, multipart_spool_threshold:int=1_000_000, multipart_max_part_size:int=10_000_000, redirect_slashes: bool = True, redirect_status_code: int = 307, openapi_url: Optional[str] = "/openapi.json", docs_url: Optional[str] = "/docs", redoc_url: Optional[str] = "/redoc", swagger_js_url: str = DEFAULT_SWAGGER_JS_URL, swagger_css_url: str = DEFAULT_SWAGGER_CSS_URL, redoc_js_url: str = DEFAULT_REDOC_JS_URL, docs_auth: Optional[Callable[..., Any]] = None, operation_id_strategy: str = "function", operation_id_generator: Optional[Callable[..., str]] = None, shutdown_drain_timeout: float = 10.0, dependencies: Optional[list[Any]] = None, problem_details: bool = False, lifespan: Optional[Callable[["Cheema"], Any]] = None, description: Optional[str] = None, summary: Optional[str] = None, terms_of_service: Optional[str] = None, contact: Optional[dict[str, Any]] = None, license_info: Optional[dict[str, Any]] = None, openapi_tags: Optional[list[dict[str, Any]]] = None, servers: Optional[list[dict[str, Any]]] = None, log_format: Optional[str] = None, log_level: int | str = "INFO", access_log: Optional[bool] = None, cache: Optional[CacheBackend] = None, banner: Any = None, production: Optional[bool] = None, security: Optional[SecurityPolicy] = None, redact_secrets: bool = False, filter_response_containers: bool = True, response_model_from_annotation: bool = False, typed_params: bool = False, dependency_cleanup: bool = False, stop_streams_on_disconnect: Optional[bool] = None, resolve_later_response_models: bool = True, validate_dependency_bodies: bool = False, reject_unknown_results: bool = False, strict_json: bool = False, method_not_allowed: bool = False, require_content_type: bool = False, openapi_version: str = "3.0.3", default_response_class: Optional[type] = None, utf8_filenames: bool = False, abandoned_stream_timeout: Optional[float] = 300.0):
         self.router=Router()
         # list[Out], Out | None and other shapes around a model send only the model's fields.
         self.filter_response_containers = bool(filter_response_containers)
@@ -771,8 +827,11 @@ class Cheema:
         #: ``response_model`` given as a name, or naming a class defined later, filters replies too.
         self.resolve_later_response_models = bool(resolve_later_response_models)
         self._unsettled: list[_Unsettled] = []
-        #: A streaming reply stops when its client leaves, instead of running on.
-        self.stop_streams_on_disconnect = bool(stop_streams_on_disconnect)
+        #: ``True``: a streaming reply stops as soon as its client leaves. ``None``: it may run on for
+        #: ``abandoned_stream_timeout`` seconds, without its request slot. ``False``: it runs on, in its slot.
+        self.stop_streams_on_disconnect = None if stop_streams_on_disconnect is None else bool(stop_streams_on_disconnect)
+        self.abandoned_stream_timeout = abandoned_stream_timeout
+        self._abandoned: dict[Any, _Abandoned] = {}  # streams that run on without a client, oldest first
         self.validate_dependency_bodies = bool(validate_dependency_bodies)
         self.reject_unknown_results = bool(reject_unknown_results)
         self.strict_json = bool(strict_json)
@@ -814,6 +873,7 @@ class Cheema:
         }
         self._static_mounts: list[StaticMount] = []
         self._warned_upload_limit = False
+        self._warned_streams: set[Any] = set()  # routes of which a stream was stopped
         self._subapps: list[tuple[str, Any]] = []
         self._host_mounts: list[tuple[str, Any]] = []
         self.redirect_slashes = bool(redirect_slashes)
@@ -2922,24 +2982,28 @@ class Cheema:
         max_body_bytes = self.max_body_bytes
         if route is not None:
             if route.max_body_bytes is not None:
-                max_body_bytes = route.max_body_bytes
+                max_body_bytes = req.scope["cheema.max_body_bytes"] = route.max_body_bytes
             if route.max_file_size is not None:
                 size = int(route.max_file_size)
                 req.multipart_limits = {**(req.multipart_limits or {}), "max_file_size": size, "max_part_size": size}
                 # A file that size has to fit in the body, with the multipart lines around it,
                 # unless the route names its own body limit.
                 if route.max_body_bytes is None and (self._request_header(req, b"content-type") or "").lower().startswith("multipart/form-data"):
-                    max_body_bytes = max(max_body_bytes, size + 64 * 1024)
+                    max_body_bytes = req.scope["cheema.max_body_bytes"] = max(max_body_bytes, size + 64 * 1024)
 
         async def guarded_receive():
             nonlocal total
-            gone = req.scope.get("cheema.client_gone")
-            if gone is not None:
-                # A stream's watcher is reading now, and some servers tell of a disconnect only once.
-                await gone.wait()
-                return {"type": "http.disconnect"}
+            scope = req.scope
             while True:
-                event=await receive()
+                watch = scope.get("cheema.client_watch")
+                if watch is not None:  # a stream's watch is reading what the server has, and keeps the body for us
+                    event = await watch.receive()
+                else:
+                    scope["cheema.reading"] = True  # no watch may start now: it would take what we wait for
+                    try:
+                        event = await receive()
+                    finally:
+                        scope["cheema.reading"] = False
                 if event.get("type")=="http.request":
                     b = event.get("body", b"")
                     total += len(b)
@@ -3492,7 +3556,10 @@ class Cheema:
         self._drain_event.clear()
         try:
             # A tool call from the MCP endpoint already holds a slot; taking a second could stall it.
-            async with (nullcontext() if "cheema.mcp_call" in scope else self._sem):
+            slot = None if "cheema.mcp_call" in scope else _Slot(self._sem)
+            if slot is not None:
+                await self._sem.acquire()
+            try:
                 failed: Optional[BaseException] = None
                 clock = None
                 try:
@@ -3524,15 +3591,13 @@ class Cheema:
                         resp = Response(status=409, headers=[(b"content-length", b"0")], body=b"")
                     if scope.get("cheema.head_only") or (isinstance(resp, FileResponse) and req.method == "HEAD"):
                         resp = _head_only(resp)
-                    stop = await self._stops_with_client(resp, req, receive) if isinstance(resp, StreamingResponse) else None
-                    if stop is None:
-                        await resp.send(send)
+                    if isinstance(resp, StreamingResponse):
+                        await self._send_stream(resp, req, receive, send, slot)
+                    elif type(resp) is FileResponse and resp.file_size > _BIG_FILE:
+                        # Nobody gets the rest once the client has left, and reading it takes time from others.
+                        await self._send_abandonable(resp, req, receive, send, slot, at_once=True)
                     else:
-                        watch, quiet, linger = stop
-                        gone = None
-                        if watch is not None:
-                            gone = scope["cheema.client_gone"] = asyncio.Event()
-                        await stream_until_disconnect(resp, send, watch, quiet=quiet, linger=linger, gone=gone)
+                        await resp.send(send)
                 except BaseException as exc:
                     failed = exc
                     raise
@@ -3542,48 +3607,145 @@ class Cheema:
                         await run_cleanups(deferred, failed)
                     # It holds on to the request, and so would keep its uploaded files on disk until the next garbage collection.
                     scope.pop("cheema.receive", None)
+                    scope.pop("cheema.client_watch", None)
+            finally:
+                if slot is not None:
+                    slot.release()
         finally:
             # Also for a request cancelled while it waits for a slot: shutdown must not wait for it.
             self._inflight_http -= 1
             if self._inflight_http <= 0:
                 self._drain_event.set()
 
-    async def _stops_with_client(self, resp: StreamingResponse, req: Request, receive) -> Optional[tuple[Any, float, float]]:
-        """Whether to stop ``resp`` when its client leaves. ``None`` is no. Else what to watch the
-        client with (``None`` if it can't be), how long the content must also have been quiet, and how
-        long a quiet event stream stays once the server is told to stop (0: not ended for that)."""
-        if type(resp).send is not StreamingResponse.send:  # a subclass that sends its own way
-            return None
+    async def _send_stream(self, resp: StreamingResponse, req: Request, receive, send, slot: Optional["_Slot"]) -> None:
+        """Send a streaming reply, and see to it when its client leaves.
+
+        It is stopped at once if the reply or the app says so, or if it holds something that others
+        wait for. Else it may run on, but without its request slot and not for good: clients that
+        open endless streams and leave would otherwise take every slot."""
         wanted = resp.stop_on_disconnect
-        if wanted is None:
+        whole = type(resp).send is StreamingResponse.send  # not a subclass that sends its own way
+        if wanted is None and whole:
             rows = getattr(getattr(resp, "_rows", None), "source", None)  # what a CSV or NDJSON reply reads
             if req.scope.get("cheema.reply_holds_connection") or any(holds_slot(s) for s in (resp.content, rows, req.scope.get("cheema.handler_result"))):
                 wanted = True
+        if wanted is None:
+            wanted = self.stop_streams_on_disconnect
+            runs_on = wanted is None or (wanted and not whole)
+        else:
+            runs_on = False
         # A quiet event stream sends only pings, so nothing else would ever end it once its client
-        # has gone, and it would hold its request slot for good.
+        # has gone. It is also ended, quiet that long, once the server is told to stop.
         pings = 0.0
-        if wanted is not False and isinstance(resp, EventSourceResponse) and hasattr(resp.content, "__aiter__"):
+        if whole and resp.stop_on_disconnect is not False and isinstance(resp, EventSourceResponse) and hasattr(resp.content, "__aiter__"):
             pings = max(float(resp.ping_interval or 0), 0.0)
-        quiet = 0.0
-        if not (self.stop_streams_on_disconnect if wanted is None else wanted):
-            if not pings:
-                return None
-            quiet = pings
-        # Watching reads from the client, so the body has to be read first. One that the handler
-        # left unread may still be wanted by the content, and then the stream is left alone.
-        if req._body is None and req._form_multi is None:
-            length = self._request_header(req, b"content-length")
-            if self._request_header(req, b"transfer-encoding") or (length or "0") != "0":
-                return (None, pings, pings) if pings else None
-            # HTTP/2 and later can send a body without saying how long it is.
-            if length is None and not str(req.scope.get("http_version", "1.1")).startswith("1") and req.method not in ("GET", "HEAD"):
-                return (None, pings, pings) if pings else None
+        if runs_on and not pings:
+            await self._send_abandonable(resp, req, receive, send, slot)
+        elif whole and (wanted or pings):
+            watch = self._watch_client(req, receive)
+            entry = object()
             try:
-                await req.body(receive)  # nothing to read: keeps a later read from waiting on us
-            except HTTPError:  # the client has left already
-                receive = _disconnected
+                await stream_until_disconnect(
+                    resp, send, watch, quiet=0.0 if wanted else pings, linger=pings,
+                    abandoned=(lambda stop: self._abandon(entry, resp, req, slot, stop)) if runs_on else None,
+                )
+            finally:
+                self._not_abandoned(entry)
+        else:
+            await resp.send(send)
+
+    def _watch_client(self, req: Request, receive) -> ClientWatch:
+        watch = ClientWatch(req, receive, req.scope.get("cheema.max_body_bytes", self.max_body_bytes))
+        req.scope["cheema.client_watch"] = watch
         req.scope["cheema.wait_for_disconnect"] = True  # for the test client, as a server behaves
-        return receive, quiet, pings
+        return watch
+
+    async def _send_abandonable(self, resp: Response, req: Request, receive, send, slot: Optional["_Slot"], *, at_once: bool = False) -> None:
+        """Send ``resp`` and watch its client, which the reply may outlive for a while unless ``at_once``."""
+        loop = asyncio.get_running_loop()
+        whole = isinstance(resp, StreamingResponse) and type(resp).send is StreamingResponse.send
+        watch: Optional[ClientWatch] = None
+        sent = cut = False
+
+        async def last_seen(message):  # a subclass may also run its background task in send(), which isn't the stream
+            nonlocal sent
+            await send(message)
+            if message.get("type") == "http.response.body" and not message.get("more_body"):
+                sent = True
+                self._not_abandoned(entry)
+
+        def stop() -> None:
+            if not sent:
+                clock.reschedule(loop.time())
+
+        def left(task: "asyncio.Task[None]") -> None:
+            if task.cancelled() or task.exception() is not None or sent:
+                return
+            if at_once:
+                stop()
+            else:
+                self._abandon(entry, resp, req, slot, stop)
+
+        def look() -> None:
+            nonlocal watch
+            watch = self._watch_client(req, receive)
+            watch.start().add_done_callback(left)
+
+        entry = object()
+        # Most streams have ended by then, and cost no more than this timer.
+        timer = loop.call_later(_LOOK_AFTER, look)
+        clock = asyncio.timeout(None)
+        try:
+            async with clock:
+                if whole:
+                    await cast(StreamingResponse, resp)._stream(send)
+                else:
+                    await resp.send(last_seen)
+                sent = True
+        except TimeoutError:
+            if not clock.expired():
+                raise
+            cut = True
+            await close_content(getattr(resp, "content", None))
+        finally:
+            timer.cancel()
+            self._not_abandoned(entry)
+            if watch is not None:
+                await watch.stop()
+        if whole or cut:
+            await resp._run_background()
+
+    def _abandon(self, entry: Any, resp: Any, req: Request, slot: Optional["_Slot"], stop: Callable[[], None]) -> None:
+        """The client of ``resp`` has left: give its slot back, and let it run on for a while."""
+        if slot is not None:
+            slot.release()
+        loop = asyncio.get_running_loop()
+        route = req.scope.get("cheema.route")
+        self._abandoned[entry] = run = _Abandoned(loop, stop)
+        resp._pace = _pace(self._abandoned, not hasattr(getattr(resp, "content", None), "__aiter__"))
+        limit = self.abandoned_stream_timeout
+        if limit is not None and limit > 0:
+            if req.scope.get("cheema.reply_keeps_connection"):  # others may be waiting for it
+                limit = min(limit, _KEEPS_CONNECTION)
+            run.timer = loop.call_later(limit, self._stop_abandoned, entry, route, f"its client left {limit:g} seconds ago")
+        if len(self._abandoned) > max(self._max_concurrency, _MIN_ABANDONED):
+            self._stop_abandoned(next(iter(self._abandoned)), route, "too many streams run on without a client")
+
+    def _stop_abandoned(self, entry: Any, route: Any, why: str) -> None:
+        run = self._not_abandoned(entry)
+        if run is None:
+            return
+        if route not in self._warned_streams:
+            self._warned_streams.add(route)
+            log_event("stream.stopped", level=30, route=route, reason=why)
+        with suppress(RuntimeError):  # its event loop, if not this one, is closed
+            run.loop.call_soon_threadsafe(run.stop)
+
+    def _not_abandoned(self, entry: Any) -> Optional[_Abandoned]:
+        run = self._abandoned.pop(entry, None)
+        if run is not None and run.timer is not None:
+            run.timer.cancel()
+        return run
 
     async def _final_handler(self, req:Request, receive, send)->Response:
         return await self._handle(req, receive, send)

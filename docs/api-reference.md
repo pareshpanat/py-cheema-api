@@ -121,7 +121,8 @@ Cheema(
     response_model_from_annotation=False,
     typed_params=False,
     dependency_cleanup=False,
-    stop_streams_on_disconnect=False,
+    stop_streams_on_disconnect=None,
+    abandoned_stream_timeout=300.0,
     resolve_later_response_models=True,
     validate_dependency_bodies=False,
     reject_unknown_results=False,
@@ -420,15 +421,15 @@ Key properties:
 - `cookies`
 - `request_id`
 - `csrf_token`
-- `session`
+- `session`: the visitor's session, a dict to read. A change made in it (`request.session["cart"] = ...`) is **not** saved: use `set_session_value()` or `set_session()`. The first such change is logged as `session.change_lost`.
 - `base_url`
 
 Methods:
 
 - `url_for(name, **path_params)` (absolute URL), `url_path_for(name, **path_params)` (path)
 - `await body()`, `await json()`, `await form()`, `await form_multi()`, `async for chunk in stream()`, `await parse_payload(media_type=None)`. They read the request the app is answering. Code that runs before the app does, such as an ASGI middleware with a `Request(scope)` of its own, passes the ASGI `receive` function: `body(receive)`. Read `body()` before a multipart form, which isn't kept as raw bytes.
-- `set_session(data)`
-- `set_session_value(key, value)`
+- `set_session(data)`: replace what the session holds, and save it
+- `set_session_value(key, value)`: set one value, and save the session. Also for a value you changed in place: `cart = req.session.get("cart", []); cart.append(item); req.set_session_value("cart", cart)`
 - `rotate_session()`: give the visitor a new session id, keeping the data, and drop the old id from a server-side `backend`. Call it when someone signs in. See [Sign-in security](login-security.md).
 - `clear_session()`
 
@@ -543,25 +544,39 @@ Property:
 
 `FileResponse` answers `If-None-Match`, a single byte range and `If-Range`; for several ranges it sends the whole file.
 
-A streaming reply (`StreamingResponse`, `EventSourceResponse`, the row responses below and a handler
-that uses `yield`) runs on after its client has left. An endless one then runs for good and holds one
-of the `max_concurrency` slots. An event stream with pings (`ping_interval`) is the exception: once
-its client has gone and no event has come for that long, it is stopped. For a request whose body
-nothing has read, where the client can't be watched, it ends after that quiet time in any case.
+While its client is connected, a streaming reply (`StreamingResponse`, `EventSourceResponse`, the row
+responses below and a handler that uses `yield`) holds one of the `max_concurrency` slots. If many
+visitors keep a live stream open at once, set `max_concurrency` well above their number, or other
+requests have to wait.
 
-A server waits for open requests before it stops. On SIGINT or SIGTERM, an event stream with pings
+What happens once the client has left:
+
+- The stream gives its slot back and may run on, so that it can finish its work, such as saving what it
+  sent. After `abandoned_stream_timeout` seconds (300) it is stopped. One that keeps a database
+  connection is stopped after 30 seconds at most.
+- At most `max_concurrency` such streams run on at once (100 if that is less). The oldest is stopped first.
+- An event stream with pings (`ping_interval`) is stopped as soon as no event has come for that long.
+- A reply that is the rows of a database query, or that a `@bulkhead` function with `yield` makes,
+  is stopped at once, because others wait for what it holds. So is a file.
+
+A stopped stream's generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the
+last chunk doesn't run then; background tasks and dependency cleanup do. The first stream of a route
+that is stopped by a limit is logged as `stream.stopped`.
+
+To choose yourself:
+
+- `Cheema(abandoned_stream_timeout=900)` allows more time, and `None` sets no limit.
+- `Cheema(stop_streams_on_disconnect=True)` stops every streaming reply as soon as its client leaves.
+  `False` lets them run on for as long as they like, each in its slot, as before 1.5.3: endless
+  streams then use up the slots.
+- `response.stop_on_disconnect`, `True` or `False`, does the same for one reply. `False` also keeps a
+  quiet event stream running.
+
+A server waits for open requests before it stops, a stream that runs on without its client included. On SIGINT or SIGTERM, an event stream with pings
 that has been quiet for `ping_interval` is ended, client or not, unless the reply sets
 `stop_on_disconnect` to `False`. A stream that keeps sending events is left alone, as is any other
 streaming reply: give the server its own limit, such as `uvicorn --timeout-graceful-shutdown`.
 hypercorn's workers aren't sent the signal, so there its own graceful timeout applies.
-
-`Cheema(stop_streams_on_disconnect=True)` stops any streaming reply as soon as its client leaves: the
-generator is cancelled or closed, so put cleanup in `try`/`finally`. Code after the last chunk
-doesn't run for a stopped stream; background tasks and dependency cleanup do. A reply made by a
-`@bulkhead` function with `yield` is stopped this way without the setting, because it holds a slot. Set
-`response.stop_on_disconnect` to `True` or `False` to choose for one reply; `False` also keeps a
-quiet event stream running. A request body that nothing has read is left for the generator, and such
-a stream isn't stopped this way.
 
 ### Rows and tables
 

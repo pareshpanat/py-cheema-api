@@ -111,6 +111,78 @@ def check_long_path() -> None:
             assert seconds(lambda path=path: server.request(path)) < 1, path[:20]
 
 
+def check_streams_whose_clients_left() -> None:
+    """With default settings, 250 clients that leave endless streams don't keep others waiting"""
+    source = """
+        import asyncio
+
+        from cheema import Cheema, EventSourceResponse, Request, StreamingResponse
+
+        app, child = Cheema(), Cheema()
+        running = 0
+
+        async def endless(item, wait):
+            global running
+            running += 1
+            try:
+                while True:
+                    yield item
+                    await asyncio.sleep(wait)
+            finally:
+                running -= 1
+
+        def plain():
+            while True:
+                yield "x" * 100
+
+        @app.get("/running")
+        async def count():
+            return running
+
+        @app.get("/events")
+        async def events():
+            return EventSourceResponse(endless({"data": "x"}, 0.1))
+
+        @app.get("/stream")
+        async def stream():
+            return StreamingResponse(endless("x", 0.1))
+
+        @app.get("/never-waits")
+        async def never_waits():
+            return StreamingResponse(endless("x", 0))
+
+        @app.get("/plain")
+        async def plain_generator():
+            return StreamingResponse(plain())
+
+        @app.get("/handler")
+        async def handler():
+            while True:
+                yield {"n": 1}
+                await asyncio.sleep(0.1)
+
+        @app.post("/unread")
+        async def unread(req: Request):
+            return StreamingResponse(endless("x", 0.1))
+
+        child.get("/stream")(stream)
+        child.get("/running")(count)
+        app.mount("/child", child)
+    """
+    with start_server(source) as server:
+        for path in ("/events", "/stream", "/never-waits", "/plain", "/handler", "/unread", "/child/stream"):
+            method, body = ("POST", b"z" * 5000) if path == "/unread" else ("GET", b"")
+            socks = [open_stream(server.url + path, method, body=body) for _ in range(250)]
+            time.sleep(0.5)
+            for sock in socks:
+                sock.close()
+            time.sleep(1)
+            for count in ("/running", "/child/running"):
+                took = seconds(lambda url=count: server.request(url))
+                assert took < 1, f"{path}: another request took {took:.1f} seconds"
+        assert int(server.request("/running").text) <= 400  # 200 of each app, the oldest stopped first
+
+
 def check_big_files() -> None:
     """HEAD of a big file, or a client that leaves in the middle of it, holds up nobody else"""
     source = """

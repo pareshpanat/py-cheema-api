@@ -126,7 +126,7 @@ keeps one slow dependency from tying up every worker. `Bulkhead(...)` also works
 A function with `yield` holds its slot until its stream ends. When a route sends that stream as its
 reply, the stream also stops once its client has left, so an endless one gives its slot back. Set
 `response.stop_on_disconnect = False` on a `StreamingResponse` to let it run on; it then keeps its
-slot until it ends.
+slots, of the bulkhead and of the app, until it ends.
 
 `Cheema(max_concurrency=...)` limits requests to the whole app; a bulkhead limits one call or route.
 

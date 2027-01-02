@@ -71,7 +71,7 @@ async def _keep_for_reply(req: Request, conn: Any) -> None:
     """Give ``conn`` back once the reply has been sent, instead of now."""
     db = conn._db  # the database added to the app may be a wrapper of its own around this one
     await db._lend(conn._link)
-    conn._kept = True
+    conn._kept = req.scope["cheema.reply_keeps_connection"] = True
     reads = [ref() for ref in conn._reads]
     if any(_is_read_later(s) or any(s is rows for rows in reads) for s in _sources(req.scope["cheema.handler_result"]) if s is not None):
         # The reply is these rows and nothing else, so the app may stop it once the client has left.
@@ -127,6 +127,8 @@ def use_database(name: str = "main", *, transaction: bool = False):
         if transaction and getattr(db, "kind", "") in _NO_TRANSACTIONS:
             raise RuntimeError(f"use_database({name!r}, transaction=True): a {db.kind} client has no transaction that spans a request; leave transaction out")
         async with db.acquire() as conn:
+            if getattr(req.scope.get("app"), "dependency_cleanup", False):  # the app ends this only after the reply
+                req.scope["cheema.reply_keeps_connection"] = True
             if not transaction or not hasattr(conn, "transaction"):
                 try:
                     yield conn

@@ -196,6 +196,10 @@ will notice a change.
 - `Annotated[Item, "a note"]` no longer turns off validation of a parameter or body, and declared limits
   are enforced where they were skipped without a word (`Decimal` and number enum parameters; sets,
   unions, `bytes` and dicts in models). Validators written above `@classmethod` run.
+- Visitors who open live streams and leave can't stop the server any more. With default settings, 200
+  endless streams left open that way took every request slot for good. A stream now gives its slot back
+  when its client leaves, and is stopped after 5 minutes if it is still running then
+  (`Cheema(abandoned_stream_timeout=...)`). Files are no longer read on for a client that has left.
 - Requests that could hold up the whole server are answered quickly: long paths on routes with several
   parameters in one part, deeply nested unions, hostile text with `redact_secrets=True`, large form
   headers, ZIP files that lie about their size, long MCP resource addresses.
@@ -263,6 +267,8 @@ say now happens:
 | DuckDB `transaction()` | did nothing | real, so two writers can conflict | Retry on a conflict |
 | `conn.raw` writes on MySQL, SQL Server and Oracle without a commit | sometimes saved by a later request | rolled back | Call `conn.raw.commit()` |
 | `@bulkhead` and `CircuitBreaker` on a function with `yield` | had no effect | limit it; a `@bulkhead` stream stops when its client leaves | Take the decorator off if you don't want the limit |
+| A stream still running after its client left | ran on for good, in its request slot | runs on without the slot, and is stopped after 5 minutes (30 seconds if it keeps a database connection), or when more than `max_concurrency` of them run | `Cheema(abandoned_stream_timeout=...)` for more time; `response.stop_on_disconnect = False` for one that has to finish |
+| A quiet event stream on a request whose body the app never read | ended after `ping_interval` | stays open while its client is there | Nothing |
 | A job without a handler | failed at once | waits, with a warning, and fails after 7 days | Nothing |
 | Stopping with a broker handler running | cut off at once | waits up to 30 seconds | `stop_timeout=0` on the broker |
 | `CORSMiddleware` | `Vary: Origin`, or `Access-Control-Allow-Origin: *`, on some replies | on every reply | Nothing |
