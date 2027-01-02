@@ -227,8 +227,9 @@ def _plain_inside(tp: Any) -> Optional[tuple[Any, Optional[FieldInfo]]]:
     except TypeError:  # it holds something unhashable
         keep = False
     inner, fi = _split_annotated(tp)
+    counted = fi is not None and not (fi.min_items is None and fi.max_items is None)
     # Of a bare list or dict only the length can be checked.
-    out = (inner, fi) if _is_plain(inner) and (fi is not None or inner not in (list, dict)) else None
+    out = (inner, fi) if _is_plain(inner) and (counted or unwrap_optional(inner) not in (list, dict)) else None
     if keep:
         _PLAIN_INSIDE[tp] = out
     return out

@@ -37,6 +37,7 @@ from .coerce import (
 )
 from .errors import HTTPError
 from .models import (
+    _TEXT_BODY,
     _exact,
     compile_model_validator,
     compile_type_validator,
@@ -672,6 +673,7 @@ async def _read_param_value(spec: ParamSpec, *, req: Request, receive, path: Dic
             else:
                 media_type = spec.param.media_type if (spec.kind == "param" and spec.param is not None) else None
                 body_cache_ref["value"] = await req.parse_payload(receive, media_type=media_type)
+                body_cache_ref["text"] = _TEXT_BODY.get()
         body = body_cache_ref["value"]
         if body is None:
             if required:
@@ -980,6 +982,7 @@ async def resolve_callable(fn: Callable[..., Any], *, req, query_multi: Dict[str
             else:
                 value = await _read_param_value(spec, req=req, receive=receive, path=path, query_multi=query_multi, headers_multi=headers_multi, cookies=cookies, path_param_names=path_param_names, validate_body_fn=None, body_param_name=None, body_param_names=None, body_cache_ref=body_cache_ref)
                 if validate_bodies and spec.kind == "param" and spec.param is not None and spec.param.source == "body" and spec.annotation is not inspect._empty and value is not None:
+                    _TEXT_BODY.set(body_cache_ref.get("text", False))  # a dependency in between may have read it as raw bytes
                     value = _validate_body_value(spec.annotation, value)
             if spec.check is not None and value is not None:
                 spec.check(value)

@@ -868,6 +868,24 @@ def test_a_call_to_another_app_inside_a_dependency_changes_nothing(inner):
     assert client.post("/v", json={"a": {}, "v": [1]}).status_code == 200
 
 
+def test_a_dependency_that_reads_the_raw_body_in_between_changes_nothing():
+    async def raw(data: bytes = Body(media_type="application/octet-stream")):
+        return data
+
+    async def reads(a: dict = Body(), _=Depends(raw), v: list[Annotated[int, field(ge=1)]] = Body()):
+        return v
+
+    app = Cheema(validate_annotated=True, validate_dependency_bodies=True)
+
+    @app.post("/v")
+    async def v(data=Depends(reads)):
+        return data
+
+    client = TestClient(app)
+    assert client.post("/v", json={"a": {}, "v": [0]}).status_code == 422
+    assert client.post("/v", json={"a": {}, "v": [1]}).json() == [1]
+
+
 def test_the_notice_leaves_out_what_the_option_does_not_check():
     @dataclasses.dataclass
     class Made:
@@ -888,11 +906,19 @@ def test_the_notice_leaves_out_what_the_option_does_not_check():
     async def bare(data: list[Annotated[list, "numbers"]] = Body()):
         return "ok"
 
+    @app.post("/maybe")
+    async def maybe(data: list[Annotated[Optional[dict], field(alias="numbers")]] = Body()):
+        return "ok"
+
+    @app.post("/blank")
+    async def blank(data: Noted = Body(media_type=" ")):
+        return "ok"
+
     @app.post("/custom")
     async def custom(data: Noted = Body(media_type="application/vnd.api+json")):
         return "ok"
 
-    assert [item.split("  ")[0] for item in _notice(app)] == ["POST /custom"]
+    assert [item.split("  ")[0] for item in _notice(app)] == ["POST /blank", "POST /custom"]
 
 
 def test_with_require_content_type_a_form_cannot_go_around_the_check():

@@ -265,7 +265,7 @@ def _json_body_types(app: Any, route: Any, *, json_only: bool = False) -> Iterat
 
     def skip(spec: Any) -> bool:
         declared = getattr(spec.param, "media_type", None) if json_only and spec.kind == "param" else None
-        essence = (declared or "application/json").split(";")[0].strip().lower()
+        essence = (declared or "").split(";")[0].strip().lower() or "application/json"
         return not (essence == "application/json" or essence.endswith("+json"))
 
     names = route.request_body_param_names or {route.request_body_param_name}
@@ -283,6 +283,7 @@ def _json_body_types(app: Any, route: Any, *, json_only: bool = False) -> Iterat
         if id(call) in seen:
             continue
         seen.add(id(call))
+        lead = None  # a dependency reads the body once, as its first ``Body()`` says
         for spec in callable_plan(call):
             if spec.kind == "dep":
                 pending.append(spec.dep.call)
@@ -292,7 +293,9 @@ def _json_body_types(app: Any, route: Any, *, json_only: bool = False) -> Iterat
                 and spec.name not in route.path_param_names and is_body_type(spec.annotation)
             )
             marked_body = app.validate_dependency_bodies and spec.kind == "param" and spec.param.source == "body"
-            if (model_body or marked_body) and not skip(spec):
+            if marked_body and lead is None:
+                lead = spec
+            if (model_body or marked_body) and not skip(lead if marked_body else spec):
                 base = strip_type(spec.annotation)
                 yield base if isinstance(base, type) and is_model_type(base) else spec.annotation
 
